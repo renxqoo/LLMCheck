@@ -1,0 +1,1676 @@
+import { describe, expect, test } from "bun:test";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import {
+  ALL_PROTOCOLS,
+  ChannelCheckSchema,
+  LongTaskTemplateSchema,
+  ModalityIdSchema,
+  PresetIdSchema,
+  RunPlanInputSchema,
+  SequenceAnalyzeInputSchema,
+  TargetCreateInputSchema,
+  type MonitorHeatmap,
+  type RunDetail,
+  type RunEvent,
+  type TargetSummary,
+} from "@llmcheck/spec";
+import { ApiError } from "../src/api/client.ts";
+import {
+  buildUniqueCandidateLabels,
+  compactPastedSequenceOutput,
+  formatFollowupReasons,
+  formatForensicEvent,
+  verdictAlertVariant,
+} from "../src/features/detector/detectorHelpers.ts";
+import {
+  buildDetectorHtmlReport,
+  buildDetectorMarkdownReport,
+} from "../src/features/detector/detectorHistory.ts";
+import {
+  buildRunHtmlReport,
+  buildRunMarkdownReport,
+} from "../src/features/runs/runReportRenderer.ts";
+import {
+  computeCaseKvSummary,
+  computeEffectiveInputTokens,
+  computeEnrichedRunMetrics,
+  extractAgentStepTelemetry,
+  resolveCaseWaterfall,
+} from "../src/features/runs/runMetricsHelper.ts";
+import {
+  formatLanguageCode,
+  formatModality,
+  formatSequenceProtocol,
+  formatThinkingEffort,
+  localizeAbilitySummary,
+  localizeDetectorEvidence,
+  localizeRunText,
+} from "../src/shared/i18n/formatters.ts";
+import {
+  buildDiscoveryConnection,
+  buildDiscoveryEndpointKey,
+  isAutoDiscoverableUrl,
+  parseCsvModels,
+  toggleCsvModel,
+} from "../src/shared/ui/ModelDiscoveryPicker.tsx";
+import { I18nProvider } from "../src/shared/i18n/index.tsx";
+import {
+  resolveSelectedTargetName,
+  shouldAutoSelectFirstTarget,
+} from "../src/shared/ui/TargetEndpointFields.tsx";
+import {
+  formatByteSize,
+  parseDownloadFilename,
+} from "../src/shared/utils/download.ts";
+import { toErrorMessage } from "../src/shared/utils/errors.ts";
+import { sanitizePdfTitle } from "../src/shared/utils/pdf.ts";
+import {
+  MAX_CHECK_CHANNELS,
+  MAX_CHECK_MODELS,
+  MAX_CHECK_RUNS,
+  mergeSelectedModels,
+  parseManualModels,
+  validateChannelCheck,
+  type ChannelCheckValidationInput,
+} from "../src/features/channel-checks/validation.ts";
+import {
+  CreateMonitorCard,
+  deriveMonitorTargetName,
+  sanitizeTargetName,
+} from "../src/features/monitors/CreateMonitorCard.tsx";
+import { buildMonitorTrendBuckets } from "../src/features/monitors/MonitorTrend.tsx";
+import { formatWorkbenchRunEvent } from "../src/features/workbench/LiveTelemetryCard.tsx";
+import {
+  CONTEXT_DEPTHS,
+  CURSOR_LONG_TASK_TEMPLATES,
+  MODALITY_OPTIONS,
+  PRESET_OPTIONS,
+  STANDARD_LONG_TASK_TEMPLATES,
+  buildRunPayload,
+  createInitialWorkbenchState,
+  isCursorChainActive,
+  matchesCursorPreset,
+  parseScenarioJson,
+  workbenchReducer,
+} from "../src/features/workbench/buildRunPayload.ts";
+
+function createValidCheckInput(
+  overrides: Partial<ChannelCheckValidationInput> = {},
+): ChannelCheckValidationInput {
+  return {
+    saved: ["relay-a"],
+    temporary: false,
+    url: "",
+    key: "",
+    models: ["claude-opus-4-6"],
+    manual: "",
+    level: "quick",
+    protocols: ["openai-chat"],
+    agents: [],
+    tasks: ["cursor-chain"],
+    steps: 30,
+    rounds: 1,
+    maxUsd: 1,
+    ...overrides,
+  };
+}
+
+describe("Workbench buildRunPayload & workbenchReducer", () => {
+  test("option constants derive directly from @llmcheck/spec schemas without drift", () => {
+    expect(PRESET_OPTIONS).toEqual(PresetIdSchema.options);
+    expect(MODALITY_OPTIONS).toEqual(ModalityIdSchema.options);
+    expect([
+      ...CURSOR_LONG_TASK_TEMPLATES,
+      ...STANDARD_LONG_TASK_TEMPLATES,
+    ]).toEqual([...LongTaskTemplateSchema.options]);
+  });
+
+  test("builds valid default preset payload with saved target and shared CONTEXT_DEPTHS", () => {
+    const state = createInitialWorkbenchState("prod-relay");
+    const payload = buildRunPayload(state);
+
+    expect(RunPlanInputSchema.safeParse(payload).success).toBe(true);
+    expect(payload.targetName).toBe("prod-relay");
+    expect(payload.baseUrl).toBeUndefined();
+    expect(payload.apiKey).toBeUndefined();
+    expect(payload.suites).toBeUndefined();
+    expect(payload.scenarios).toBeUndefined();
+    expect(payload.fingerprint?.contextDepths).toEqual([
+      ...CONTEXT_DEPTHS.standard,
+    ]);
+    expect(payload.fingerprint?.depth).toBe("standard");
+    expect(payload.thinking?.enabled).toBe(true);
+    expect(payload.budget?.timeoutMs).toBe(300_000);
+    expect(payload.longTask?.stepTimeoutMs).toBe(45_000);
+  });
+
+  test("builds direct endpoint payload, trims models, maps context profiles & multimodal options", () => {
+    const base = createInitialWorkbenchState();
+    const state = workbenchReducer(base, {
+      type: "PATCH",
+      patch: {
+        targetName: "",
+        baseUrl: "  https://relay.example.com  ",
+        apiKey: "sk-test-123",
+        modelsText: " gpt-5.4 , claude-opus-4-6 , ",
+        preset: "forensic",
+        contextProfile: "extreme",
+        thinkingEffort: "none",
+        modalities: ["image-vision", "audio-realtime"],
+      },
+    });
+
+    const payload = buildRunPayload(state);
+    expect(RunPlanInputSchema.safeParse(payload).success).toBe(true);
+    expect(payload.targetName).toBeUndefined();
+    expect(payload.baseUrl).toBe("https://relay.example.com");
+    expect(payload.apiKey).toBe("sk-test-123");
+    expect(payload.models).toEqual(["gpt-5.4", "claude-opus-4-6"]);
+    expect(payload.fingerprint?.depth).toBe("forensic");
+    expect(payload.fingerprint?.contextProfile).toBe("extreme");
+    expect(payload.fingerprint?.contextDepths).toEqual([
+      ...CONTEXT_DEPTHS.extreme,
+    ]);
+    expect(payload.thinking?.enabled).toBe(false);
+    expect(payload.multimodal?.modalities).toEqual([
+      "image-vision",
+      "audio-realtime",
+    ]);
+  });
+
+  test("enforces cursor-chain constraints via reducer and adjusts timeouts", () => {
+    let state = createInitialWorkbenchState("prod-relay");
+    state = workbenchReducer(state, {
+      type: "SELECT_CURSOR_CHAIN",
+      agents: ["codex-sdk", "claude-agent-sdk"],
+    });
+
+    expect(isCursorChainActive(state)).toBe(true);
+    expect(state.customSuites).toEqual(["long-task"]);
+    expect(state.templates).toEqual(["cursor-chain"]);
+    expect(state.selectedDrivers).toEqual(["codex-sdk", "claude-agent-sdk"]);
+    expect(state.protocols).toEqual(["openai-responses", "anthropic-messages"]);
+    expect(state.crossProtocol).toBe(false);
+    expect(state.steps).toBe(30);
+
+    // Non-cursor drivers are ignored while cursor-chain is active
+    const ignored = workbenchReducer(state, {
+      type: "TOGGLE_DRIVER",
+      driver: "raw",
+    });
+    expect(ignored.selectedDrivers).toEqual(["codex-sdk", "claude-agent-sdk"]);
+
+    // Toggling one cursor driver off updates protocol mapping; last cursor driver cannot be removed
+    const oneAgent = workbenchReducer(state, {
+      type: "TOGGLE_DRIVER",
+      driver: "claude-agent-sdk",
+    });
+    expect(oneAgent.selectedDrivers).toEqual(["codex-sdk"]);
+    expect(oneAgent.protocols).toEqual(["openai-responses"]);
+
+    const stillOne = workbenchReducer(oneAgent, {
+      type: "TOGGLE_DRIVER",
+      driver: "codex-sdk",
+    });
+    expect(stillOne.selectedDrivers).toEqual(["codex-sdk"]);
+
+    const payload = buildRunPayload(oneAgent);
+    expect(RunPlanInputSchema.safeParse(payload).success).toBe(true);
+    expect(payload.budget?.timeoutMs).toBe(1_200_000);
+    expect(payload.longTask?.stepTimeoutMs).toBe(65_000);
+
+    // Selecting a standard template exits cursor-chain mode and restores raw driver
+    const exited = workbenchReducer(oneAgent, {
+      type: "TOGGLE_STANDARD_TEMPLATE",
+      template: "repo-bugfix",
+    });
+    expect(isCursorChainActive(exited)).toBe(false);
+    expect(exited.selectedDrivers).toEqual(["raw"]);
+    expect(exited.templates).toEqual(["repo-bugfix"]);
+  });
+
+  test("matchesCursorPreset highlights only the exact active Cursor-Chain preset when switching", () => {
+    let state = createInitialWorkbenchState("prod-relay");
+    state = workbenchReducer(state, {
+      type: "SELECT_CURSOR_CHAIN",
+      agents: ["pi-agent"],
+    });
+    expect(matchesCursorPreset(state, ["pi-agent"])).toBe(true);
+    expect(matchesCursorPreset(state, ["codex-sdk"])).toBe(false);
+    expect(
+      matchesCursorPreset(state, ["codex-sdk", "claude-agent-sdk", "pi-agent"]),
+    ).toBe(false);
+
+    state = workbenchReducer(state, {
+      type: "SELECT_CURSOR_CHAIN",
+      agents: ["codex-sdk", "claude-agent-sdk", "pi-agent"],
+    });
+    expect(matchesCursorPreset(state, ["pi-agent"])).toBe(false);
+    expect(
+      matchesCursorPreset(state, ["codex-sdk", "claude-agent-sdk", "pi-agent"]),
+    ).toBe(true);
+
+    state = workbenchReducer(state, {
+      type: "SELECT_CURSOR_CHAIN",
+      agents: ["codex-sdk"],
+    });
+    expect(matchesCursorPreset(state, ["codex-sdk"])).toBe(true);
+    expect(matchesCursorPreset(state, ["claude-agent-sdk"])).toBe(false);
+    expect(state.protocols).toEqual(["openai-responses"]);
+
+    state = workbenchReducer(state, {
+      type: "SELECT_CURSOR_CHAIN",
+      agents: ["claude-agent-sdk"],
+    });
+    expect(matchesCursorPreset(state, ["claude-agent-sdk"])).toBe(true);
+    expect(matchesCursorPreset(state, ["codex-sdk"])).toBe(false);
+    expect(state.protocols).toEqual(["anthropic-messages"]);
+  });
+
+  test("combines scenario suite with cursor-chain and strips cursor drivers if long-task is removed", () => {
+    let state = createInitialWorkbenchState("prod-relay");
+    state = workbenchReducer(state, {
+      type: "TOGGLE_SUITE",
+      suite: "scenario",
+    });
+    state = workbenchReducer(state, {
+      type: "SELECT_CURSOR_CHAIN",
+      agents: ["pi-agent"],
+    });
+
+    expect(state.customSuites).toEqual(["scenario", "long-task"]);
+    expect(state.selectedDrivers).toEqual(["raw", "pi-agent"]);
+    expect(state.protocols).toEqual([...ALL_PROTOCOLS]);
+
+    // Removing long-task while cursor template remains drops longTask and filters cursor drivers
+    const scenarioOnly = workbenchReducer(state, {
+      type: "TOGGLE_SUITE",
+      suite: "long-task",
+    });
+    expect(isCursorChainActive(scenarioOnly)).toBe(false);
+
+    const payload = buildRunPayload(scenarioOnly);
+    expect(payload.longTask).toBeUndefined();
+    expect(payload.drivers).toEqual(["raw"]);
+    expect(payload.scenarios?.cases).toHaveLength(1);
+  });
+
+  test("parses scenario JSON cleanly and formats readable syntax and schema errors", () => {
+    const valid = parseScenarioJson(
+      JSON.stringify({
+        cases: [{ id: "smoke", prompt: "Say OK", expectedText: "OK" }],
+      }),
+    );
+    expect(valid.cases[0]?.id).toBe("smoke");
+
+    expect(() => parseScenarioJson("{not valid json")).toThrow(
+      /^Invalid scenario JSON:/,
+    );
+
+    expect(() => parseScenarioJson(JSON.stringify({ cases: [] }))).toThrow(
+      /^Invalid scenario config: cases:/,
+    );
+
+    expect(() =>
+      parseScenarioJson(JSON.stringify({ cases: [{ id: "bad" }] })),
+    ).toThrow(/cases\.0\.prompt/);
+
+    // Invalid scenario text does not throw when scenario suite is not selected
+    const nonScenario = workbenchReducer(createInitialWorkbenchState("r"), {
+      type: "PATCH",
+      patch: { scenarioText: "{broken" },
+    });
+    expect(() => buildRunPayload(nonScenario)).not.toThrow();
+
+    // Selecting scenario suite triggers readable error during payload build
+    const withScenario = workbenchReducer(nonScenario, {
+      type: "TOGGLE_SUITE",
+      suite: "scenario",
+    });
+    expect(() => buildRunPayload(withScenario)).toThrow(
+      /^Invalid scenario JSON:/,
+    );
+  });
+
+  test("formatWorkbenchRunEvent supports both Chinese and English SSE log formats", () => {
+    const stepEv: RunEvent = {
+      seq: 2,
+      runId: "r1",
+      timestamp: "2026-01-01T00:00:00.000Z",
+      type: "step.completed",
+      caseId: "lt-1",
+      stepIndex: 0,
+      totalSteps: 5,
+      summary: "fetched cursor page 1",
+      durationMs: 420,
+    };
+    expect(formatWorkbenchRunEvent(stepEv, "zh")).toContain("步骤 1/5");
+    expect(formatWorkbenchRunEvent(stepEv, "en")).toContain("step 1/5");
+  });
+});
+
+describe("Channel Checks validation", () => {
+  test("parses manual models across ASCII/Chinese commas and whitespace, deduplicating cleanly", () => {
+    expect(
+      parseManualModels("gpt-5, claude-opus-4-6，gemini-2.5\n o3 "),
+    ).toEqual(["gpt-5", "claude-opus-4-6", "gemini-2.5", "o3"]);
+    expect(
+      mergeSelectedModels(["gpt-5", "claude-opus-4-6"], "gpt-5, gemini-2.5"),
+    ).toEqual(["gpt-5", "claude-opus-4-6", "gemini-2.5"]);
+  });
+
+  test("accepts valid non-agent and agent-only checks that satisfy ChannelCheckSchema", () => {
+    const quick = validateChannelCheck(createValidCheckInput());
+    expect(quick.valid).toBe(true);
+    expect(quick.ready).toBe(true);
+    expect(quick.issues).toEqual([]);
+    expect(ChannelCheckSchema.safeParse(quick.payload).success).toBe(true);
+
+    const agentOnly = validateChannelCheck(
+      createValidCheckInput({
+        level: "agent",
+        protocols: ["openai-chat"],
+        agents: ["pi-agent"],
+      }),
+    );
+    expect(agentOnly.valid).toBe(true);
+    expect(agentOnly.payload.protocols).toEqual([]);
+    expect(ChannelCheckSchema.safeParse(agentOnly.payload).success).toBe(true);
+  });
+
+  test("enforces channel count, temporary credentials, and model count boundaries", () => {
+    const noChannel = validateChannelCheck(
+      createValidCheckInput({ saved: [], temporary: false }),
+    );
+    expect(noChannel.valid).toBe(false);
+    expect(noChannel.ready).toBe(false);
+    expect(noChannel.issues).toContain("no_channel");
+
+    const incompleteTemp = validateChannelCheck(
+      createValidCheckInput({
+        saved: [],
+        temporary: true,
+        url: "https://relay.example.com",
+        key: "   ",
+      }),
+    );
+    expect(incompleteTemp.valid).toBe(false);
+    expect(incompleteTemp.ready).toBe(false);
+    expect(incompleteTemp.issues).toContain("incomplete_temporary_channel");
+
+    const tooManyChannels = validateChannelCheck(
+      createValidCheckInput({
+        saved: Array.from(
+          { length: MAX_CHECK_CHANNELS + 1 },
+          (_, i) => `ch-${i}`,
+        ),
+      }),
+    );
+    expect(tooManyChannels.valid).toBe(false);
+    expect(tooManyChannels.issues).toContain("too_many_channels");
+
+    const noModels = validateChannelCheck(
+      createValidCheckInput({ models: [], manual: "  ,  " }),
+    );
+    expect(noModels.valid).toBe(false);
+    expect(noModels.issues).toContain("no_model");
+
+    const tooManyModels = validateChannelCheck(
+      createValidCheckInput({
+        models: Array.from(
+          { length: MAX_CHECK_MODELS + 1 },
+          (_, i) => `model-${i}`,
+        ),
+      }),
+    );
+    expect(tooManyModels.valid).toBe(false);
+    expect(tooManyModels.issues).toContain("too_many_models");
+  });
+
+  test("enforces protocol/agent requirements, rounds/steps/budget bounds, and 100-run product cap", () => {
+    const noProtocol = validateChannelCheck(
+      createValidCheckInput({ level: "standard", protocols: [] }),
+    );
+    expect(noProtocol.valid).toBe(false);
+    expect(noProtocol.issues).toContain("no_protocol");
+
+    const noAgent = validateChannelCheck(
+      createValidCheckInput({ level: "agent", agents: [] }),
+    );
+    expect(noAgent.valid).toBe(false);
+    expect(noAgent.issues).toContain("no_agent");
+
+    const badBounds = validateChannelCheck(
+      createValidCheckInput({
+        rounds: 11,
+        steps: 0,
+        maxUsd: 0.001,
+        tasks: [],
+      }),
+    );
+    expect(badBounds.valid).toBe(false);
+    expect(badBounds.issues).toEqual(
+      expect.arrayContaining([
+        "invalid_rounds",
+        "invalid_steps",
+        "invalid_budget",
+        "no_task",
+      ]),
+    );
+
+    // Exactly 100 runs (5 channels * 4 models * 5 rounds = 100) is valid
+    const atLimit = validateChannelCheck(
+      createValidCheckInput({
+        saved: ["c1", "c2", "c3", "c4", "c5"],
+        models: ["m1", "m2", "m3", "m4"],
+        rounds: 5,
+      }),
+    );
+    expect(atLimit.totalRuns).toBe(MAX_CHECK_RUNS);
+    expect(atLimit.valid).toBe(true);
+
+    // 105 runs exceeds MAX_CHECK_RUNS
+    const overLimit = validateChannelCheck(
+      createValidCheckInput({
+        saved: ["c1", "c2", "c3", "c4", "c5"],
+        models: ["m1", "m2", "m3"],
+        rounds: 7,
+      }),
+    );
+    expect(overLimit.totalRuns).toBe(105);
+    expect(overLimit.valid).toBe(false);
+    expect(overLimit.issues).toContain("exceeds_max_runs");
+  });
+});
+
+describe("MonitorTrend bucket alignment", () => {
+  test("preserves empty buckets along the full range timeline so latency aligns with availability", () => {
+    const nowMs = Date.UTC(2026, 4, 15, 12, 30, 0);
+    const endHourMs = Date.UTC(2026, 4, 15, 12, 0, 0);
+    const sixHoursAgoIso = new Date(endHourMs - 6 * 3_600_000).toISOString();
+    const latestIso = new Date(endHourMs).toISOString();
+
+    const heatmap: MonitorHeatmap = {
+      monitorId: "mon-1",
+      range: "24h",
+      overallAvailability: 0.95,
+      totalChecks: 10,
+      buckets: [
+        {
+          bucketStart: sixHoursAgoIso,
+          totalChecks: 5,
+          availableChecks: 5,
+          availabilityRate: 1,
+          p95LatencyMs: 820,
+          avgTtftMs: 210,
+        },
+        {
+          bucketStart: latestIso,
+          totalChecks: 5,
+          availableChecks: 4,
+          availabilityRate: 0.8,
+          p95LatencyMs: 1450,
+          avgTtftMs: 390,
+        },
+      ],
+    };
+
+    const series = buildMonitorTrendBuckets(heatmap, "en", nowMs);
+    expect(series.unitHours).toBe(1);
+    expect(series.rows).toHaveLength(25);
+    expect(series.maxP95).toBe(1450);
+
+    // Observations sit at exact timeline indices (18 and 24), with empty buckets in between preserved
+    expect(series.rows[18]?.bucket?.p95LatencyMs).toBe(820);
+    expect(series.rows[19]?.bucket).toBeUndefined();
+    expect(series.rows[24]?.bucket?.p95LatencyMs).toBe(1450);
+    expect(series.rows.filter((r) => r.bucket !== undefined)).toHaveLength(2);
+    expect(series.rows[0]?.timeLabel.length).toBeGreaterThan(0);
+  });
+});
+
+describe("Detector v3 helpers & regressions", () => {
+  test("compactPastedSequenceOutput shrinks huge reasoning SSE streams while preserving SSE framing, text, and usage", () => {
+    const reasoningFrames = Array.from(
+      { length: 1800 },
+      (_, i) =>
+        `data: ${JSON.stringify({
+          id: "chunk-1",
+          model: "gpt-6.3-astra",
+          choices: [
+            {
+              index: 0,
+              delta: {
+                content: null,
+                reasoning_content: `step ${i} thinking tokens...`,
+              },
+            },
+          ],
+        })}`,
+    );
+    const contentFrames = [
+      `data: ${JSON.stringify({
+        id: "chunk-2",
+        model: "gpt-6.3-astra",
+        choices: [{ index: 0, delta: { content: "[42, 118, 255, " } }],
+      })}`,
+      `data: ${JSON.stringify({
+        id: "chunk-3",
+        model: "gpt-6.3-astra",
+        choices: [{ index: 0, delta: { content: "91, 304]" } }],
+      })}`,
+      `data: ${JSON.stringify({
+        id: "chunk-4",
+        model: "gpt-6.3-astra",
+        choices: [],
+        usage: { prompt_tokens: 45, completion_tokens: 512 },
+      })}`,
+      "data: [DONE]",
+    ];
+    const hugeSse = [...reasoningFrames, ...contentFrames].join("\n\n");
+    expect(hugeSse.length).toBeGreaterThan(150_000);
+
+    const compacted = compactPastedSequenceOutput(hugeSse);
+    expect(compacted.length).toBeLessThan(2_000);
+    expect(compacted).toContain("data: ");
+    expect(compacted).toContain("[42, 118, 255, ");
+    expect(compacted).toContain("91, 304]");
+    expect(compacted).toContain("gpt-6.3-astra");
+    expect(compacted).toContain('"completion_tokens":512');
+    expect(compacted).toContain("data: [DONE]");
+
+    // Backend spec schema also accepts raw large SSE outputs up to 2MB
+    expect(
+      SequenceAnalyzeInputSchema.safeParse({
+        protocol: "adaptive128-v2",
+        outputs: [{ text: hugeSse }],
+      }).success,
+    ).toBe(true);
+  });
+
+  test("buildUniqueCandidateLabels disambiguates sibling models sharing truncated prefixes", () => {
+    const labels = buildUniqueCandidateLabels(
+      [
+        "deepseek-v4.1-flash-1214",
+        "deepseek-v4.1-flash-1017",
+        "gemini-3.6-flash",
+        "deepseek-v4.1-flash",
+        "deepseek-v4-pro-0813",
+      ],
+      15,
+    );
+    expect(new Set(labels).size).toBe(5);
+    expect(labels[0]).toContain("1214");
+    expect(labels[1]).toContain("1017");
+    expect(labels[3]).toContain("flash");
+  });
+
+  test("resolveSelectedTargetName resets deleted saved targets to Direct Base URL mode", () => {
+    const targets: TargetSummary[] = [
+      {
+        id: "tgt-1",
+        name: "prod-relay",
+        baseUrl: "https://relay.example.com/v1",
+        apiKeyPreview: "sk-***",
+        protocols: ["openai-chat"],
+        authOverrides: {},
+        headers: {},
+        queryParams: {},
+        createdAt: "2026-01-01T00:00:00Z",
+        updatedAt: "2026-01-01T00:00:00Z",
+      },
+    ];
+    expect(resolveSelectedTargetName("prod-relay", targets)).toBe("prod-relay");
+    expect(resolveSelectedTargetName("deleted-target", targets)).toBe("");
+    expect(resolveSelectedTargetName("prod-relay", [])).toBe("");
+  });
+
+  test("unified ModelDiscoveryPicker helpers build connections, validate URLs, and toggle CSV models cleanly", () => {
+    expect(
+      buildDiscoveryConnection({
+        targetName: "prod-relay",
+        baseUrl: "http://ignored",
+        apiKey: "ignored",
+      }),
+    ).toEqual({ targetName: "prod-relay" });
+    expect(
+      buildDiscoveryConnection({
+        baseUrl: "  http://127.0.0.1:8080/v1 ",
+        apiKey: " sk-test-123456 ",
+      }),
+    ).toEqual({
+      baseUrl: "http://127.0.0.1:8080/v1",
+      apiKey: "sk-test-123456",
+    });
+    expect(
+      buildDiscoveryConnection({ baseUrl: "http://127.0.0.1:8080/v1" }),
+    ).toBeNull();
+
+    expect(isAutoDiscoverableUrl("http://127.0.0.1:8080/v1")).toBe(true);
+    expect(isAutoDiscoverableUrl("https://api.vendor.com")).toBe(true);
+    expect(isAutoDiscoverableUrl("ftp://example.com")).toBe(false);
+    expect(isAutoDiscoverableUrl("not-a-url")).toBe(false);
+
+    // Endpoint keys deduplicate strictly by target/baseUrl+apiKey (protocol-agnostic)
+    expect(buildDiscoveryEndpointKey({ targetName: "prod-relay" })).toBe(
+      "target:prod-relay",
+    );
+    const k1 = buildDiscoveryEndpointKey({
+      baseUrl: "https://api.vendor.com/v1",
+      apiKey: "sk-1234567890",
+    });
+    const k2 = buildDiscoveryEndpointKey({
+      baseUrl: "https://api.vendor.com/v1",
+      apiKey: "sk-1234567890",
+    });
+    const k3 = buildDiscoveryEndpointKey({
+      baseUrl: "https://api.other.com/v1",
+      apiKey: "sk-1234567890",
+    });
+    expect(k1).toBe(k2);
+    expect(k1).not.toBe(k3);
+
+    expect(parseCsvModels("gpt-5, claude-opus-4-6，gpt-5\ngemini-3")).toEqual([
+      "gpt-5",
+      "claude-opus-4-6",
+      "gemini-3",
+    ]);
+    expect(toggleCsvModel("gpt-5, claude-opus-4-6", "gemini-3")).toBe(
+      "gpt-5, claude-opus-4-6, gemini-3",
+    );
+    expect(toggleCsvModel("gpt-5, claude-opus-4-6", "gpt-5")).toBe(
+      "claude-opus-4-6",
+    );
+  });
+
+  test("formatForensicEvent renders meaningful latency, status, and cost lines instead of raw event types", () => {
+    const wireEv: RunEvent = {
+      seq: 3,
+      runId: "run_1",
+      timestamp: "2026-12-28T07:00:00Z",
+      type: "wire.captured",
+      caseId: "fingerprint.openai-chat.five_layer",
+      wireId: "wire_1",
+      statusCode: 200,
+      ttftMs: 526.4,
+      totalMs: 855.7,
+    };
+    const budgetEv: RunEvent = {
+      seq: 4,
+      runId: "run_1",
+      timestamp: "2026-12-28T07:00:01Z",
+      type: "budget.updated",
+      estimatedCostUsd: 0.1234,
+      budgetLimitUsd: 1,
+      totalTokens: 1200,
+    };
+
+    expect(formatForensicEvent(wireEv, "zh")).toContain("HTTP 200");
+    expect(formatForensicEvent(wireEv, "zh")).toContain("526ms");
+    expect(formatForensicEvent(budgetEv, "zh")).toContain("$0.1234");
+    expect(formatForensicEvent(budgetEv, "zh")).toContain("1200 词元");
+    expect(formatForensicEvent(budgetEv, "en")).toContain("1200 tokens");
+  });
+
+  test("toErrorMessage surfaces Zod validation details from ApiError", () => {
+    const err = new ApiError("Request validation failed", 400, {
+      code: "VALIDATION_ERROR",
+      details: {
+        issues: [
+          {
+            path: ["outputs", 1, "text"],
+            message: "Too big: expected string to have <=120000 characters",
+          },
+        ],
+      },
+    });
+    expect(toErrorMessage(err)).toContain("outputs.1.text");
+    expect(toErrorMessage(err)).toContain("<=120000 characters");
+  });
+
+  test("formatFollowupReasons and verdictAlertVariant map semantics cleanly", () => {
+    expect(formatFollowupReasons(["narrow-margin", "insufficient"], "zh")).toBe(
+      "Top-1 与 Top-2 分差偏小、有效样本数不足",
+    );
+    expect(verdictAlertVariant("verified_genuine")).toBe("ok");
+    expect(verdictAlertVariant("suspicious")).toBe("warn");
+    expect(verdictAlertVariant("confirmed_tampered_or_substituted")).toBe(
+      "err",
+    );
+  });
+
+  test("parseDownloadFilename & formatByteSize handle Content-Disposition headers and sizes", () => {
+    expect(
+      parseDownloadFilename(
+        'attachment; filename="llmcheck-run_123.html"',
+        "fallback.html",
+      ),
+    ).toBe("llmcheck-run_123.html");
+    expect(
+      parseDownloadFilename(
+        "attachment; filename*=UTF-8''report%20test.md",
+        "fallback.md",
+      ),
+    ).toBe("report test.md");
+    expect(parseDownloadFilename(null, "fallback.json")).toBe("fallback.json");
+    expect(formatByteSize(512)).toBe("512 B");
+    expect(formatByteSize(2048)).toBe("2.0 KB");
+    expect(formatByteSize(2 * 1024 * 1024)).toBe("2.00 MB");
+  });
+
+  test("buildDetectorMarkdownReport & buildDetectorHtmlReport escape content and include top matches", () => {
+    const sample = {
+      createdAt: "2026-12-28T08:00:00Z",
+      mode: "api" as const,
+      endpointLabel: "http://127.0.0.1:8080/v1",
+      protocol: "openai-chat",
+      claimedModel: "claude-opus-5.6",
+      analysis: {
+        schema: "llmcheck-detector-v3" as const,
+        protocol: "adaptive128-v2" as const,
+        claimedModel: "claude-opus-5.6",
+        decision: "ranked" as const,
+        usedOutputs: 3,
+        sequenceShape: null,
+        diagnostics: [
+          {
+            index: 0,
+            parsedNumbers: 128,
+            expectedCount: 128,
+            minimumNumbers: 80,
+            accepted: true,
+            usedNumbers: 128,
+            extraNumbers: 0,
+            rawOutOfRangeCount: 0,
+            unwrappedFormat: "plain" as const,
+          },
+        ],
+        primaryCandidates: [
+          {
+            modelId: "deepseek-v4.1-flash-1214",
+            displayName: "deepseek-v4.1-flash-1214",
+            family: "deepseek",
+            familyName: "DeepSeek",
+            score: 2.7,
+            similarity: 1,
+            probability: 0.92,
+          },
+        ],
+        supplementalCandidates: [],
+        topMargin: 0.8,
+        probabilityScope: "reference-closed-set" as const,
+        followup: { recommended: false, reasons: [] },
+        coverage: {
+          status: "enrolled" as const,
+          bankSource: "synced-open" as const,
+          bankVersion: "shared-v2-2026-12-27",
+          bankModelCount: 90,
+          claimedEnrolled: true,
+        },
+        verdict: "confirmed_tampered_or_substituted" as const,
+        confidence: 0.94,
+        evidence: ["Primary Top-1: <script>alert(1)</script>"],
+      },
+    };
+    const md = buildDetectorMarkdownReport(sample, "zh");
+    expect(md).toContain("claude-opus-5.6");
+    expect(md).toContain("deepseek-v4.1-flash-1214");
+    expect(md).toContain("92.0%");
+    expect(md).toContain("执行结论");
+    expect(md).toContain("通过");
+    expect(md).not.toContain("format=plain");
+
+    const html = buildDetectorHtmlReport(sample, "zh");
+    expect(html).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
+    expect(html).not.toContain("<script>alert(1)</script>");
+    expect(html).toContain("@media print");
+    expect(html).toContain("size: A4");
+    expect(html).toContain("window.print()");
+    expect(html).toContain("执行结论");
+    expect(html).toContain("候选模型匹配排名");
+    expect(html).toContain("导出 PDF / 打印");
+
+    const embeddedHtml = buildDetectorHtmlReport(sample, "zh", {
+      embedded: true,
+    });
+    expect(embeddedHtml).toContain('class="embedded"');
+  });
+
+  test("Chinese i18n formatters localize detector evidence, ability checks, run text, and PDF titles", () => {
+    expect(
+      localizeDetectorEvidence(
+        "[synced-open/adaptive128-v2] Primary Top-1: gpt-5 (score=2.81, closed-set p=96.4%), margin=1.12, baseline Top-1: gpt-5",
+        "zh",
+      ),
+    ).toContain("主引擎首选：gpt-5");
+    expect(
+      localizeDetectorEvidence(
+        "Sequence shape passed LLM check (autocorr=0.14, smallStep=0.22, nearby=0.08, used=3/3)",
+        "zh",
+      ),
+    ).toContain("序列形态通过语言模型真实性门禁");
+    expect(
+      localizeAbilitySummary(
+        "Solved unique 5-task CSP schedule (6/6 constraints)",
+        "zh",
+      ),
+    ).toContain("成功求解 5 任务唯一排程约束");
+    expect(
+      localizeAbilitySummary("Passed all 4 SVG geometric checks", "zh"),
+    ).toContain("通过全部 4 项 SVG");
+    expect(
+      localizeRunText("Interrupted (CANCELLED): Cancelled via API", "zh"),
+    ).toBe("任务已中断（手动取消）");
+    expect(formatLanguageCode("en", "zh")).toBe("英文");
+    expect(formatThinkingEffort("high", "zh")).toBe("高");
+    expect(formatModality("image", "zh")).toBe("图像");
+    expect(formatSequenceProtocol("adaptive128-v2", "zh")).toContain(
+      "极速 128",
+    );
+    expect(sanitizePdfTitle("LLMCheck / 审计报告: test.pdf")).toBe(
+      "LLMCheck - 审计报告- test",
+    );
+  });
+
+  test("buildRunHtmlReport & buildRunMarkdownReport produce localized A4 print-ready audit reports", () => {
+    const sampleDetail: RunDetail = {
+      id: "run_test_01",
+      targetName: "super-token-gateway",
+      status: "completed",
+      createdAt: "2026-12-28T08:00:00Z",
+      startedAt: "2026-12-28T08:00:00Z",
+      finishedAt: "2026-12-28T08:01:00Z",
+      preset: "standard",
+      rubricId: "relay-production",
+      rubricVersion: "1.0.0",
+      gatePassed: true,
+      gateFailures: [],
+      models: ["gpt-5.4"],
+      protocols: ["openai-chat"],
+      suites: ["protocol"],
+      traceMode: "compact",
+      budgetLimitUsd: 5,
+      errorBreakdown: {},
+      totalInputTokens: 1200,
+      totalOutputTokens: 340,
+      estimatedCostUsd: 0.0123,
+      caseTotal: 2,
+      casePassed: 2,
+      caseFailed: 0,
+      caseWarned: 0,
+      caseFlaky: 0,
+      config: {
+        baseUrl: "http://127.0.0.1:8080/v1",
+        models: ["gpt-5.4"],
+        protocols: ["openai-chat"],
+        crossProtocolMatrix: false,
+        drivers: ["raw"],
+        preset: "standard",
+        rubric: "relay-production",
+        traceMode: "compact",
+        concurrency: 2,
+      },
+      scorecard: {
+        overall: 94,
+        grade: "A",
+        stability: {
+          score: 96,
+          passedCount: 2,
+          testedCount: 2,
+          highlights: [],
+        },
+        protocolCompliance: {
+          score: 92,
+          passedCount: 2,
+          testedCount: 2,
+          highlights: [],
+        },
+        billingIntegrity: {
+          score: 0,
+          passedCount: 0,
+          testedCount: 0,
+          highlights: [],
+        },
+        modelAuthenticity: {
+          score: 0,
+          passedCount: 0,
+          testedCount: 0,
+          highlights: [],
+        },
+      },
+      cases: [
+        {
+          id: "c1",
+          runId: "run_test_01",
+          seq: 1,
+          caseId: "protocol.openai-chat.basic",
+          suiteId: "protocol",
+          title: "Non-stream connectivity, anti-fake-alive & schema compliance",
+          model: "gpt-5.4",
+          protocol: "openai-chat",
+          driver: "raw",
+          status: "passed",
+          severity: "info",
+          durationMs: 850,
+          attempts: 1,
+          createdAt: "2026-12-28T08:00:05Z",
+          assertions: [
+            {
+              id: "a1",
+              name: "Case execution completed",
+              passed: true,
+              severity: "info",
+              message: "HTTP 200 OK",
+            },
+          ],
+          diagnostics: [],
+          metrics: {},
+          wireIds: [],
+        },
+      ],
+      fingerprintReports: [],
+    };
+
+    const zhHtml = buildRunHtmlReport(sampleDetail, { locale: "zh" });
+    expect(zhHtml).toContain("综合审计报告");
+    expect(zhHtml).toContain("执行摘要");
+    expect(zhHtml).toContain("维度评分卡");
+    expect(zhHtml).toContain("中转站生产可用标准");
+    expect(zhHtml).toContain("非流式连通性、防假活与响应结构合规");
+    expect(zhHtml).toContain("@media print");
+    expect(zhHtml).toContain("size: A4");
+    expect(zhHtml).toContain("导出 PDF / 打印");
+
+    const enHtml = buildRunHtmlReport(sampleDetail, { locale: "en" });
+    expect(enHtml).toContain("Forensic Audit");
+    expect(enHtml).toContain("Executive Summary");
+    expect(enHtml).toContain("Export PDF / Print");
+
+    const zhMd = buildRunMarkdownReport(sampleDetail, "zh");
+    expect(zhMd).toContain("LLMCheck 综合审计与取证报告");
+    expect(zhMd).toContain("维度评分卡");
+    expect(zhMd).toContain("中转站生产可用标准");
+  });
+
+  test("runMetricsHelper computes protocol-aware KV cache hit rates and backfills Agent TTFT/TPS from wires", () => {
+    // 1. pi-agent on Responses API (cacheRead > inputTokens -> exclusive accounting)
+    expect(
+      computeEffectiveInputTokens(
+        { inputTokens: 6108, cacheReadInputTokens: 35328, outputTokens: 1238 },
+        "openai-responses",
+      ),
+    ).toBe(41436);
+
+    // 2. OpenAI Chat standard inclusive cached_tokens (cacheRead <= inputTokens)
+    expect(
+      computeEffectiveInputTokens(
+        { inputTokens: 706, cacheReadInputTokens: 384, outputTokens: 127 },
+        "openai-chat",
+      ),
+    ).toBe(706);
+
+    // 3. Anthropic Messages exclusive cache accounting
+    expect(
+      computeEffectiveInputTokens(
+        {
+          inputTokens: 445,
+          cacheReadInputTokens: 256,
+          cacheCreationInputTokens: 100,
+          outputTokens: 101,
+        },
+        "anthropic-messages",
+      ),
+    ).toBe(801);
+
+    // 4. OpenAI Responses inclusive cache_write + cache_read (e.g. Codex SDK)
+    expect(
+      computeEffectiveInputTokens(
+        {
+          inputTokens: 102505,
+          cacheReadInputTokens: 93840,
+          cacheCreationInputTokens: 1200,
+          outputTokens: 287,
+        },
+        "openai-responses",
+      ),
+    ).toBe(102505);
+
+    // 5. Gemini thinking + caching (thoughtsTokenCount excluded from candidatesTokenCount, cached included in promptTokenCount)
+    expect(
+      computeEffectiveInputTokens(
+        {
+          inputTokens: 1000,
+          cacheReadInputTokens: 400,
+          outputTokens: 200,
+          reasoningTokens: 500,
+          totalTokens: 1700,
+        },
+        "gemini-generate",
+      ),
+    ).toBe(1000);
+
+    // 6. Non-finite/negative tokens safely clamp to 0
+    expect(
+      computeEffectiveInputTokens(
+        {
+          inputTokens: Number.NaN,
+          cacheReadInputTokens: Number.POSITIVE_INFINITY,
+          outputTokens: -10,
+        },
+        "openai-responses",
+      ),
+    ).toBe(0);
+
+    const agentDetail: RunDetail = {
+      id: "run_agent_kv",
+      targetName: "127.0.0.1:8080",
+      status: "completed",
+      createdAt: "2026-12-28T08:57:18Z",
+      startedAt: "2026-12-28T08:57:18Z",
+      finishedAt: "2026-12-28T08:57:36Z",
+      preset: "standard",
+      rubricId: "relay-production",
+      rubricVersion: "1.0.0",
+      gatePassed: true,
+      gateFailures: [],
+      models: ["claude-opus-5.6"],
+      protocols: ["openai-responses"],
+      suites: ["long-task"],
+      traceMode: "compact",
+      budgetLimitUsd: 1,
+      errorBreakdown: {},
+      totalInputTokens: 41436,
+      totalOutputTokens: 1238,
+      estimatedCostUsd: 0.2375,
+      config: {
+        baseUrl: "http://127.0.0.1:8080/v1",
+        models: ["claude-opus-5.6"],
+        protocols: ["openai-responses"],
+        crossProtocolMatrix: false,
+        drivers: ["pi-agent"],
+        preset: "standard",
+        rubric: "relay-production",
+        traceMode: "compact",
+        concurrency: 1,
+      },
+      caseTotal: 1,
+      casePassed: 1,
+      caseFailed: 0,
+      caseWarned: 0,
+      caseFlaky: 0,
+      scorecard: {
+        overall: 100,
+        grade: "A",
+        stability: {
+          score: 100,
+          passedCount: 1,
+          testedCount: 1,
+          highlights: [],
+        },
+        protocolCompliance: {
+          score: 0,
+          passedCount: 0,
+          testedCount: 0,
+          highlights: [],
+        },
+        billingIntegrity: {
+          score: 0,
+          passedCount: 0,
+          testedCount: 0,
+          highlights: [],
+        },
+        modelAuthenticity: {
+          score: 0,
+          passedCount: 0,
+          testedCount: 0,
+          highlights: [],
+        },
+      },
+      cases: [
+        {
+          id: "c_agent",
+          runId: "run_agent_kv",
+          seq: 0,
+          caseId: "long_task.openai-responses.pi-agent.cursor-chain",
+          suiteId: "long-task",
+          title: "Long task cursor-chain",
+          model: "claude-opus-5.6",
+          protocol: "openai-responses",
+          driver: "pi-agent",
+          status: "passed",
+          severity: "info",
+          durationMs: 18149,
+          attempts: 1,
+          createdAt: "2026-12-28T08:57:36Z",
+          usage: {
+            inputTokens: 6108,
+            outputTokens: 1238,
+            reasoningTokens: 34,
+            cacheCreationInputTokens: 0,
+            cacheReadInputTokens: 35328,
+            totalTokens: 7346,
+          },
+          assertions: [],
+          diagnostics: [],
+          metrics: {
+            steps: [
+              {
+                stepIndex: 0,
+                durationMs: 708,
+                ok: true,
+                summary: "Matched cursor 1",
+                usage: {
+                  inputTokens: 261,
+                  outputTokens: 67,
+                  cacheReadInputTokens: 128,
+                },
+              },
+              {
+                stepIndex: 1,
+                durationMs: 539,
+                ok: true,
+                summary: "Matched cursor 2",
+                usage: {
+                  inputTokens: 221,
+                  outputTokens: 47,
+                  cacheReadInputTokens: 256,
+                },
+              },
+            ],
+          },
+          wireIds: ["w1", "w2"],
+        },
+      ],
+      fingerprintReports: [],
+    };
+
+    const wires = [
+      {
+        id: "w1",
+        runId: "run_agent_kv",
+        caseId: "long_task.openai-responses.pi-agent.cursor-chain",
+        protocol: "openai-responses" as const,
+        traceMode: "compact" as const,
+        method: "POST",
+        urlRedacted: "http://127.0.0.1:8080/v1/responses",
+        requestHeaders: {},
+        requestBodyPreview: "",
+        requestBodyTruncated: false,
+        requestByteLength: 100,
+        statusCode: 200,
+        responseHeaders: {},
+        responseBodyPreview: "",
+        responseBodyTruncated: false,
+        responseByteLength: 400,
+        sseFrames: [],
+        sseStats: {
+          isEventStream: true,
+          frameCount: 38,
+          commentCount: 0,
+          hasDoneSentinel: false,
+          utf8ReplacementCount: 0,
+          invalidJsonFrames: 0,
+          stallCount: 0,
+          totalStallMs: 0,
+          abortedByClient: false,
+          abortedMidStream: false,
+        },
+        timings: {
+          startedAtMs: 0,
+          completedAtMs: 686,
+          totalMs: 686,
+          chunkCount: 12,
+          ttfbMs: 366,
+          ttftMs: 367,
+          maxItlMs: 113,
+          avgItlMs: 8.6,
+          p50ItlMs: 0,
+          p95ItlMs: 87.8,
+        },
+        createdAt: "2026-12-28T08:57:19Z",
+      },
+      {
+        id: "w2",
+        runId: "run_agent_kv",
+        caseId: "long_task.openai-responses.pi-agent.cursor-chain",
+        protocol: "openai-responses" as const,
+        traceMode: "compact" as const,
+        method: "POST",
+        urlRedacted: "http://127.0.0.1:8080/v1/responses",
+        requestHeaders: {},
+        requestBodyPreview: "",
+        requestBodyTruncated: false,
+        requestByteLength: 100,
+        statusCode: 200,
+        responseHeaders: {},
+        responseBodyPreview: "",
+        responseBodyTruncated: false,
+        responseByteLength: 300,
+        sseFrames: [],
+        sseStats: {
+          isEventStream: true,
+          frameCount: 18,
+          commentCount: 0,
+          hasDoneSentinel: false,
+          utf8ReplacementCount: 0,
+          invalidJsonFrames: 0,
+          stallCount: 0,
+          totalStallMs: 0,
+          abortedByClient: false,
+          abortedMidStream: false,
+        },
+        timings: {
+          startedAtMs: 700,
+          completedAtMs: 1231,
+          totalMs: 531,
+          chunkCount: 6,
+          ttfbMs: 277,
+          ttftMs: 278,
+          maxItlMs: 131,
+          avgItlMs: 14.9,
+          p50ItlMs: 0,
+          p95ItlMs: 131,
+        },
+        createdAt: "2026-12-28T08:57:20Z",
+      },
+    ];
+
+    const kv = computeCaseKvSummary(agentDetail.cases[0]!);
+    expect(kv.cacheRead).toBe(35328);
+    expect(kv.cacheHitRatePct).toBe(85.3);
+
+    const wf = resolveCaseWaterfall(agentDetail.cases[0]!, wires);
+    expect(wf?.ttftMs).toBe(322.5);
+    expect(wf?.e2eTps).toBeGreaterThan(0);
+    expect(wf?.prefillTps).toBeGreaterThan(0);
+
+    const enriched = computeEnrichedRunMetrics(agentDetail, wires);
+    expect(enriched.ttftDistribution?.count).toBe(2);
+    expect(enriched.cacheHitRatePct).toBe(85.3);
+    expect(enriched.cacheSavingsPct).toBe(76.8);
+    expect(enriched.totalCacheReadTokens).toBe(35328);
+    expect(enriched.protocolBreakdown).toHaveLength(1);
+
+    const steps = extractAgentStepTelemetry(agentDetail.cases);
+    expect(steps).toHaveLength(2);
+    expect(steps[1]?.cacheReadTokens).toBe(256);
+
+    const withCacheCheck = validateChannelCheck(
+      createValidCheckInput({ includePromptCache: true }),
+    );
+    expect(withCacheCheck.valid).toBe(true);
+    expect(withCacheCheck.payload.includePromptCache).toBe(true);
+    expect(ChannelCheckSchema.safeParse(withCacheCheck.payload).success).toBe(
+      true,
+    );
+  });
+
+  test("protocolBreakdown does not mix E2E TPS into decode TPS averages and HTML report distinguishes non-streaming cases", () => {
+    const detail: RunDetail = {
+      id: "run_report_tps_stream",
+      targetId: null,
+      targetName: "api.example.com",
+      preset: "standard",
+      models: ["gpt-6.3-astra"],
+      protocols: ["openai-chat", "openai-responses"],
+      suites: ["scenario", "long-task"],
+      status: "completed",
+      budgetLimitUsd: 1,
+      estimatedCostUsd: 0.005,
+      totalInputTokens: 722,
+      totalOutputTokens: 70,
+      caseTotal: 5,
+      casePassed: 4,
+      caseFailed: 1,
+      caseWarned: 0,
+      caseFlaky: 0,
+      rubricId: "relay-production",
+      rubricVersion: "1.0.0",
+      traceMode: "compact",
+      errorBreakdown: {},
+      scorecard: {
+        overall: 55,
+        grade: "D",
+        stability: { score: 0, testedCount: 1, passedCount: 0, highlights: [] },
+        protocolCompliance: {
+          score: 100,
+          testedCount: 4,
+          passedCount: 4,
+          highlights: [],
+        },
+        billingIntegrity: {
+          score: 0,
+          testedCount: 0,
+          passedCount: 0,
+          highlights: [],
+        },
+        modelAuthenticity: {
+          score: 0,
+          testedCount: 0,
+          passedCount: 0,
+          highlights: [],
+        },
+      },
+      gatePassed: false,
+      gateFailures: ["Failed cases 1 > maxFailedCases 0"],
+      gateFailureCodes: ["MAX_FAILED_CASES"],
+      startedAt: "2026-12-28T10:43:25Z",
+      finishedAt: "2026-12-28T10:43:49Z",
+      createdAt: "2026-12-28T10:43:25Z",
+      config: {
+        baseUrl: "https://api.example.com",
+        preset: "standard",
+        models: ["gpt-6.3-astra"],
+        protocols: ["openai-chat", "openai-responses"],
+        crossProtocolMatrix: true,
+        drivers: ["codex-sdk", "raw"],
+        rubric: "relay-production",
+        traceMode: "compact",
+        concurrency: 1,
+      },
+      cases: [
+        {
+          id: "c_fail",
+          runId: "run_report_tps_stream",
+          seq: 0,
+          suiteId: "long-task",
+          caseId: "long_task.openai-responses.codex-sdk.cursor-chain",
+          title: "cursor-chain",
+          protocol: "openai-responses",
+          driver: "codex-sdk",
+          model: "gpt-6.3-astra",
+          status: "failed",
+          severity: "critical",
+          attempts: 1,
+          durationMs: 4192,
+          assertions: [],
+          diagnostics: [],
+          metrics: {},
+          wireIds: [],
+          createdAt: "2026-12-28T10:43:29Z",
+        },
+        {
+          id: "c_chat_json",
+          runId: "run_report_tps_stream",
+          seq: 1,
+          suiteId: "scenario",
+          caseId: "scenario.openai-chat.raw.answer.json",
+          title: "answer json",
+          protocol: "openai-chat",
+          driver: "raw",
+          model: "gpt-6.3-astra",
+          status: "passed",
+          severity: "info",
+          attempts: 1,
+          durationMs: 2153,
+          ttftMs: 2151,
+          waterfall: {
+            ttfbMs: 2151,
+            ttftMs: 2151,
+            ttfcMs: 2151,
+            decodeDurationMs: 0.18,
+            totalMs: 2151.32,
+            e2eTps: 2.32,
+            prefillTps: 9.3,
+            stallCount: 0,
+            totalStallMs: 0,
+            frameCount: 0,
+            fakeStreamingDetected: false,
+          },
+          usage: { inputTokens: 20, outputTokens: 5, totalTokens: 25 },
+          assertions: [],
+          diagnostics: [],
+          metrics: {},
+          wireIds: [],
+          createdAt: "2026-12-28T10:43:31Z",
+        },
+        {
+          id: "c_chat_lookup",
+          runId: "run_report_tps_stream",
+          seq: 2,
+          suiteId: "scenario",
+          caseId: "scenario.openai-chat.raw.lookup.stream",
+          title: "lookup stream",
+          protocol: "openai-chat",
+          driver: "raw",
+          model: "gpt-6.3-astra",
+          status: "passed",
+          severity: "info",
+          attempts: 1,
+          durationMs: 5053,
+          ttftMs: 2497,
+          tps: 331,
+          waterfall: {
+            ttfbMs: 2497,
+            ttftMs: 2497,
+            ttfcMs: 2497,
+            decodeDurationMs: 54.38,
+            totalMs: 2551.35,
+            decodeTps: 331,
+            e2eTps: 7.06,
+            prefillTps: 57.27,
+            tpotMs: 3.2,
+            itlP95Ms: 54.16,
+            maxItlMs: 54.16,
+            stallCount: 0,
+            totalStallMs: 0,
+            frameCount: 7,
+            fakeStreamingDetected: false,
+          },
+          usage: { inputTokens: 321, outputTokens: 25, totalTokens: 346 },
+          assertions: [],
+          diagnostics: [],
+          metrics: {},
+          wireIds: [],
+          createdAt: "2026-12-28T10:43:38Z",
+        },
+        {
+          id: "c_resp_json",
+          runId: "run_report_tps_stream",
+          seq: 3,
+          suiteId: "scenario",
+          caseId: "scenario.openai-responses.raw.answer.json",
+          title: "responses answer json",
+          protocol: "openai-responses",
+          driver: "raw",
+          model: "gpt-6.3-astra",
+          status: "passed",
+          severity: "info",
+          attempts: 1,
+          durationMs: 2644,
+          ttftMs: 2642,
+          waterfall: {
+            ttfbMs: 2642,
+            ttftMs: 2642,
+            ttfcMs: 2642,
+            decodeDurationMs: 0.03,
+            totalMs: 2642.24,
+            e2eTps: 1.89,
+            prefillTps: 7.57,
+            stallCount: 0,
+            totalStallMs: 0,
+            frameCount: 0,
+            fakeStreamingDetected: false,
+          },
+          usage: { inputTokens: 20, outputTokens: 5, totalTokens: 25 },
+          assertions: [],
+          diagnostics: [],
+          metrics: {},
+          wireIds: [],
+          createdAt: "2026-12-28T10:43:41Z",
+        },
+        {
+          id: "c_resp_fake",
+          runId: "run_report_tps_stream",
+          seq: 4,
+          suiteId: "scenario",
+          caseId: "scenario.openai-responses.raw.fake.stream",
+          title: "fake stream",
+          protocol: "openai-responses",
+          driver: "raw",
+          model: "gpt-6.3-astra",
+          status: "passed",
+          severity: "info",
+          attempts: 1,
+          durationMs: 1200,
+          ttftMs: 1180,
+          waterfall: {
+            ttfbMs: 1180,
+            ttftMs: 1180,
+            ttfcMs: 1180,
+            decodeDurationMs: 20,
+            totalMs: 1200,
+            e2eTps: 50,
+            stallCount: 0,
+            totalStallMs: 0,
+            frameCount: 1,
+            fakeStreamingDetected: true,
+          },
+          usage: { inputTokens: 20, outputTokens: 60, totalTokens: 80 },
+          assertions: [],
+          diagnostics: [],
+          metrics: {},
+          wireIds: [],
+          createdAt: "2026-12-28T10:43:43Z",
+        },
+      ],
+      fingerprintReports: [],
+    };
+
+    const enriched = computeEnrichedRunMetrics(detail);
+    const chatProto = enriched.protocolBreakdown.find(
+      (p) => p.protocol === "openai-chat",
+    );
+    const respProto = enriched.protocolBreakdown.find(
+      (p) => p.protocol === "openai-responses",
+    );
+    // openai-chat has decodeTps=331 from lookup.stream; answer.json e2eTps=2.32 must NOT dilute it
+    expect(chatProto?.tps).toBe(331);
+    // openai-responses has no decodeTps; falls back cleanly to mean(e2eTps)
+    expect(respProto?.tps).toBe(25.9);
+
+    const htmlZh = buildRunHtmlReport(detail, { locale: "zh" });
+    expect(htmlZh).toContain("非流式");
+    expect(htmlZh).toContain("真流式");
+    expect(htmlZh).toContain("假流式");
+    // Should accurately reflect stability failure, not falsely claim authenticity tampering
+    expect(htmlZh).not.toContain("检测到严重协议故障或真伪异常");
+    expect(htmlZh).toContain("稳定性");
+
+    const htmlEn = buildRunHtmlReport(detail, { locale: "en" });
+    expect(htmlEn).toContain("Non-stream");
+    expect(htmlEn).not.toContain(
+      "Critical protocol, billing, or authenticity defects detected",
+    );
+  });
+});
+
+describe("TargetEndpointFields & CreateMonitorCard direct endpoint support", () => {
+  test("shouldAutoSelectFirstTarget stops snapping back once user chooses Direct Base URL or starts typing", () => {
+    // Initial async load of targets auto-selects first target
+    expect(
+      shouldAutoSelectFirstTarget({
+        autoSelectFirst: true,
+        userChoseDirect: false,
+        targetName: "",
+        baseUrl: "",
+        apiKey: "",
+        targetCount: 2,
+      }),
+    ).toBe(true);
+
+    // Explicitly switching to Direct Base URL must NOT snap back to saved target
+    expect(
+      shouldAutoSelectFirstTarget({
+        autoSelectFirst: true,
+        userChoseDirect: true,
+        targetName: "",
+        baseUrl: "",
+        apiKey: "",
+        targetCount: 2,
+      }),
+    ).toBe(false);
+
+    // Already typing Base URL or API Key must NOT be overwritten when targets finish loading
+    expect(
+      shouldAutoSelectFirstTarget({
+        autoSelectFirst: true,
+        userChoseDirect: false,
+        targetName: "",
+        baseUrl: "https://api.vendor.com",
+        apiKey: "",
+        targetCount: 1,
+      }),
+    ).toBe(false);
+    expect(
+      shouldAutoSelectFirstTarget({
+        autoSelectFirst: true,
+        userChoseDirect: false,
+        targetName: "",
+        baseUrl: "",
+        apiKey: "sk-live-123",
+        targetCount: 1,
+      }),
+    ).toBe(false);
+  });
+
+  test("deriveMonitorTargetName produces valid non-colliding TargetCreateInputSchema names", () => {
+    const first = deriveMonitorTargetName({
+      baseUrl: "https://api.vendor.com/v1",
+      monitorName: "主力巡检",
+      existingTargetNames: [],
+    });
+    expect(first).toBe("api.vendor.com");
+    expect(TargetCreateInputSchema.shape.name.safeParse(first).success).toBe(
+      true,
+    );
+
+    const localPort = deriveMonitorTargetName({
+      baseUrl: "http://127.0.0.1:8080/v1",
+      existingTargetNames: [],
+    });
+    expect(localPort).toBe("127.0.0.1-8080");
+    expect(
+      TargetCreateInputSchema.shape.name.safeParse(localPort).success,
+    ).toBe(true);
+
+    // Never collides with existing saved targets
+    const deduped = deriveMonitorTargetName({
+      baseUrl: "https://api.vendor.com/v1",
+      existingTargetNames: ["api.vendor.com", "api.vendor.com-2"],
+    });
+    expect(deduped).toBe("api.vendor.com-3");
+    expect(TargetCreateInputSchema.shape.name.safeParse(deduped).success).toBe(
+      true,
+    );
+
+    // Handles malformed URLs / non-ASCII cleanly with safe fallback
+    const fallback = deriveMonitorTargetName({
+      baseUrl: "not-a-url",
+      monitorName: "中文巡检",
+      existingTargetNames: [],
+    });
+    expect(fallback).toBe("relay-target");
+    expect(sanitizeTargetName("  prod / opus@1  ")).toBe("prod-opus-1");
+  });
+
+  test("CreateMonitorCard renders Direct Base URL and API Key inputs when no targets are saved", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(
+        I18nProvider,
+        null,
+        React.createElement(CreateMonitorCard, {
+          targets: [],
+          onCreated: async () => undefined,
+          onError: () => undefined,
+          onNavigateTargets: () => undefined,
+        }),
+      ),
+    );
+    expect(html).not.toContain("尚未保存任何目标");
+    expect(html).not.toContain("No targets saved");
+    expect(html).toContain('placeholder="https://api.vendor.com"');
+    expect(html).toContain('placeholder="sk-..."');
+  });
+});

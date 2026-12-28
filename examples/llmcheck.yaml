@@ -1,0 +1,44 @@
+# Example declarative LLMCheck audit matrix
+# Usage: bun run cli run.config examples/llmcheck.yaml --format md --out audit.md
+
+baseUrl: "https://api.example-relay.com"
+apiKey: "env:RELAY_API_KEY"
+models:
+  - "claude-opus-4-6"
+  - "gpt-5"
+protocols:
+  - "openai-chat"
+  - "openai-responses"
+  - "anthropic-messages"
+  - "gemini-generate"
+crossProtocolMatrix: false
+drivers:
+  - "raw"
+  - "openai-sdk"
+  - "anthropic-sdk"
+  - "gemini-sdk"
+preset: "standard"
+concurrency: 3
+budget:
+  maxUsd: 1.5
+  maxTokens: 300000
+  timeoutMs: 180000
+modelParams:
+  # Per request, including each raw long-task step. CLI flag --max-output-tokens.
+  maxTokens: 4096
+thinking:
+  enabled: true
+  lowEffort: "low"
+  highEffort: "high"
+  budgetTokens: 2048
+  verifyTamperedSignature: true
+longTask:
+  steps: 8
+  templates:
+    - "deterministic-chain"
+    - "repo-bugfix"
+  contextPressureTokens: 0
+  stepTimeoutMs: 45000
+qualityGate:
+  minOverallScore: 80
+  failOnTampered: true

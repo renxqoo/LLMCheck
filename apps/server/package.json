@@ -1,0 +1,27 @@
+{
+  "name": "@llmcheck/server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "LLMCheck Hono v5 REST/SSE API server, scheduler, remote HTTP MCP endpoint, and Web UI host.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/renxqoo/llmcheck.git",
+    "directory": "apps/server"
+  },
+  "dependencies": {
+    "@llmcheck/spec": "workspace:*",
+    "@llmcheck/core": "workspace:*",
+    "@renxqoo/toolkit": "^0.1.0",
+    "hono": "^5.0.0",
+    "zod": "^4.0.0"
+  },
+  "devDependencies": {
+    "@llmcheck/drivers": "workspace:*",
+    "@llmcheck/fingerprint": "workspace:*",
+    "@llmcheck/protocols": "workspace:*",
+    "@llmcheck/suites": "workspace:*",
+    "@llmcheck/wire-proxy": "workspace:*"
+  }
+}

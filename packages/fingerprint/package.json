@@ -1,0 +1,20 @@
+{
+  "name": "@llmcheck/fingerprint",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Multi-layer LLM model authenticity forensics, JSD distribution fingerprinting, and adaptive sequence detector.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/renxqoo/llmcheck.git",
+    "directory": "packages/fingerprint"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@llmcheck/spec": "workspace:*",
+    "@llmcheck/protocols": "workspace:*"
+  }
+}

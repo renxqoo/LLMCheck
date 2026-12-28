@@ -1,0 +1,19 @@
+{
+  "name": "@llmcheck/wire-proxy",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Zero-cert loopback wire audit proxy with credential redaction, SSRF protection, and byte-level SSE/WS inspection.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/renxqoo/llmcheck.git",
+    "directory": "packages/wire-proxy"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@llmcheck/spec": "workspace:*"
+  }
+}

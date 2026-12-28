@@ -1,0 +1,24 @@
+services:
+  llmcheck:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: llmcheck:latest
+    container_name: llmcheck
+    restart: unless-stopped
+    ports:
+      - "${LLMCHECK_PORT:-4318}:4318"
+    environment:
+      LLMCHECK_HOST: "0.0.0.0"
+      LLMCHECK_PORT: "4318"
+      LLMCHECK_DATA_DIR: "/data/llmcheck"
+      LLMCHECK_BLOCK_PRIVATE_NETWORK: "${LLMCHECK_BLOCK_PRIVATE_NETWORK:-1}"
+      # Required when exposed on 0.0.0.0 — set in your `.env` file
+      LLMCHECK_API_TOKEN: "${LLMCHECK_API_TOKEN:?Set LLMCHECK_API_TOKEN in .env}"
+      # Optional: pin a 32-byte key so encrypted secrets survive container rebuilds
+      LLMCHECK_MASTER_KEY: "${LLMCHECK_MASTER_KEY:-}"
+    volumes:
+      - llmcheck-data:/data/llmcheck
+
+volumes:
+  llmcheck-data:

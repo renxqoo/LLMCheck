@@ -1,0 +1,22 @@
+{
+  "name": "@llmcheck/web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "LLMCheck React 19 forensic workbench and monitoring dashboard.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/renxqoo/llmcheck.git",
+    "directory": "apps/web"
+  },
+  "dependencies": {
+    "@llmcheck/spec": "workspace:*",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0"
+  }
+}

@@ -1,0 +1,403 @@
+import React, { useState } from "react";
+import {
+  ALL_PROTOCOLS,
+  type MonitorMode,
+  type ProtocolId,
+  type TargetSummary,
+} from "@llmcheck/spec";
+import { api } from "../../api/index.ts";
+import { formatProtocolLabel, useI18n } from "../../shared/i18n/index.tsx";
+import {
+  Icons,
+  isAutoDiscoverableUrl,
+  ModelDiscoveryPicker,
+  resolveSelectedTargetName,
+  TargetEndpointFields,
+} from "../../shared/ui/index.ts";
+import { toErrorMessage } from "../../shared/utils/errors.ts";
+
+const TARGET_NAME_PATTERN = /^[a-zA-Z0-9._-]+$/;
+
+export function sanitizeTargetName(raw: string): string {
+  return raw
+    .trim()
+    .replace(/[^a-zA-Z0-9._-]+/g, "-")
+    .replace(/^[-.]+|[-.]+$/g, "")
+    .slice(0, 48);
+}
+
+export function deriveMonitorTargetName(params: {
+  baseUrl: string;
+  monitorName?: string;
+  existingTargetNames?: readonly string[];
+}): string {
+  const existing = new Set(params.existingTargetNames ?? []);
+  let base = "";
+
+  try {
+    const parsed = new URL(params.baseUrl.trim());
+    const hostPort = parsed.port
+      ? `${parsed.hostname}-${parsed.port}`
+      : parsed.hostname;
+    base = sanitizeTargetName(hostPort);
+  } catch {
+    // Fall back to sanitized monitor name or generic prefix
+  }
+
+  if (!base && params.monitorName) {
+    base = sanitizeTargetName(params.monitorName);
+  }
+  if (!base || !TARGET_NAME_PATTERN.test(base)) {
+    base = "relay-target";
+  }
+
+  if (!existing.has(base)) {
+    return base;
+  }
+
+  for (let i = 2; i < 1000; i += 1) {
+    const suffix = `-${i}`;
+    const candidate = `${base.slice(0, 64 - suffix.length)}${suffix}`;
+    if (!existing.has(candidate)) {
+      return candidate;
+    }
+  }
+
+  const fallbackSuffix = `-${Date.now().toString(36)}`;
+  return `${base.slice(0, 64 - fallbackSuffix.length)}${fallbackSuffix}`;
+}
+
+export interface CreateMonitorCardProps {
+  targets: TargetSummary[];
+  existingMonitorNames?: readonly string[];
+  onCreated: (message?: string) => Promise<void>;
+  onTargetsChanged?: () => Promise<void>;
+  onNavigateTargets?: () => void;
+  onError: (message: string | null) => void;
+}
+
+export function CreateMonitorCard({
+  targets,
+  existingMonitorNames = [],
+  onCreated,
+  onTargetsChanged,
+  onNavigateTargets,
+  onError,
+}: CreateMonitorCardProps) {
+  const { locale, t } = useI18n();
+  const [name, setName] = useState("");
+  const [targetName, setTargetName] = useState(targets[0]?.name ?? "");
+  const [baseUrl, setBaseUrl] = useState("");
+  const [apiKey, setApiKey] = useState("");
+  const [model, setModel] = useState("claude-opus-4-6");
+  const [protocol, setProtocol] = useState<ProtocolId>("openai-chat");
+  const [mode, setMode] = useState<MonitorMode>("availability");
+  const [driftAlertThreshold, setDriftAlertThreshold] = useState(75);
+  const [intervalSec, setIntervalSec] = useState(300);
+  const [submitting, setSubmitting] = useState(false);
+
+  const effectiveTargetName = resolveSelectedTargetName(targetName, targets);
+  const hasEndpoint =
+    Boolean(effectiveTargetName) ||
+    (Boolean(baseUrl.trim()) && Boolean(apiKey.trim()));
+  const canSubmit =
+    Boolean(name.trim()) && Boolean(model.trim()) && hasEndpoint;
+
+  const handleCreate = async () => {
+    onError(null);
+    const trimmedName = name.trim();
+    const trimmedModel = model.trim();
+    const trimmedUrl = baseUrl.trim();
+    const trimmedKey = apiKey.trim();
+
+    if (!trimmedName) {
+      onError(t("请填写巡检名称。", "Monitor name is required."));
+      return;
+    }
+    if (trimmedName.length > 64) {
+      onError(
+        t(
+          "巡检名称长度不能超过 64 个字符。",
+          "Monitor name must be 64 characters or fewer.",
+        ),
+      );
+      return;
+    }
+    if (existingMonitorNames.includes(trimmedName)) {
+      onError(
+        t(
+          `巡检名称「${trimmedName}」已存在，请更换名称。`,
+          `Monitor "${trimmedName}" already exists; choose a different name.`,
+        ),
+      );
+      return;
+    }
+    if (!trimmedModel) {
+      onError(t("请填写或选择模型 ID。", "Model ID is required."));
+      return;
+    }
+    if (
+      !Number.isInteger(intervalSec) ||
+      intervalSec < 15 ||
+      intervalSec > 86_400
+    ) {
+      onError(
+        t(
+          "巡检间隔需为 15 至 86400 之间的整数秒。",
+          "Interval must be an integer between 15 and 86400 seconds.",
+        ),
+      );
+      return;
+    }
+    if (
+      !Number.isFinite(driftAlertThreshold) ||
+      driftAlertThreshold < 0 ||
+      driftAlertThreshold > 100
+    ) {
+      onError(
+        t(
+          "漂移告警阈值需在 0 至 100 之间。",
+          "Drift alert threshold must be between 0 and 100.",
+        ),
+      );
+      return;
+    }
+    if (!effectiveTargetName) {
+      if (!trimmedUrl || !trimmedKey) {
+        onError(
+          t(
+            "请选择已保存目标，或填写 Base URL 与 API Key。",
+            "Select a saved target or enter Base URL and API Key.",
+          ),
+        );
+        return;
+      }
+      if (!isAutoDiscoverableUrl(trimmedUrl)) {
+        onError(
+          t(
+            "Base URL 需为有效的 http:// 或 https:// 地址。",
+            "Base URL must be a valid http:// or https:// URL.",
+          ),
+        );
+        return;
+      }
+    }
+
+    setSubmitting(true);
+    try {
+      let resolvedTargetName = effectiveTargetName;
+      let autoSavedTargetName: string | null = null;
+
+      if (!resolvedTargetName) {
+        const nextTargetName = deriveMonitorTargetName({
+          baseUrl: trimmedUrl,
+          monitorName: trimmedName,
+          existingTargetNames: targets.map((item) => item.name),
+        });
+        const { target: saved } = await api.addTarget({
+          name: nextTargetName,
+          baseUrl: trimmedUrl,
+          apiKeyRef: trimmedKey,
+          protocols: [protocol],
+          defaultModel: trimmedModel,
+        });
+        resolvedTargetName = saved.name;
+        autoSavedTargetName = saved.name;
+        await onTargetsChanged?.();
+        if (onTargetsChanged) {
+          setTargetName(saved.name);
+        }
+        setBaseUrl("");
+        setApiKey("");
+      }
+
+      await api.addMonitor({
+        name: trimmedName,
+        targetName: resolvedTargetName,
+        model: trimmedModel,
+        protocol,
+        mode,
+        intervalSec,
+        preset: "smoke",
+        enabled: true,
+        webhooks: [],
+        consecutiveFailureThreshold: 2,
+        driftAlertThreshold,
+      });
+      setName("");
+      const successMsg = autoSavedTargetName
+        ? t(
+            `已使用 AES-256-GCM 加密保存目标「${autoSavedTargetName}」，并创建巡检任务「${trimmedName}」。`,
+            `Saved encrypted target "${autoSavedTargetName}" and created monitor "${trimmedName}".`,
+          )
+        : t(
+            `已创建巡检任务「${trimmedName}」。`,
+            `Created monitor "${trimmedName}".`,
+          );
+      await onCreated(successMsg);
+    } catch (err) {
+      onError(toErrorMessage(err));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <section className="card">
+      <div className="card-head">
+        <div>
+          <h2 className="card-title">
+            {t("创建 SLA 或满血漂移巡检", "Create SLA or Full-Blood Monitor")}
+          </h2>
+          <p className="card-desc">
+            {t(
+              "按设定周期自动探测渠道连通性，或监控中转站是否暗中切换/降级模型。",
+              "Schedule periodic availability probes or longitudinal model authenticity drift checks.",
+            )}
+          </p>
+        </div>
+        {onNavigateTargets && (
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={onNavigateTargets}
+          >
+            <Icons.Server size={13} />
+            <span>{t("管理目标渠道", "Manage Targets")}</span>
+          </button>
+        )}
+      </div>
+
+      <TargetEndpointFields
+        targets={targets}
+        targetName={targetName}
+        onTargetNameChange={setTargetName}
+        baseUrl={baseUrl}
+        onBaseUrlChange={setBaseUrl}
+        apiKey={apiKey}
+        onApiKeyChange={setApiKey}
+        targetLabel={t("目标渠道", "Target Channel")}
+        directOptionLabel={t(
+          "直接填写 Base URL（自动加密保存）",
+          "Direct Base URL (auto-save)",
+        )}
+        apiKeyLabel={t(
+          "API Key（AES-256-GCM 加密保存）",
+          "API Key (AES-256-GCM encrypted)",
+        )}
+        rightSlot={
+          <label className="field">
+            {t("巡检名称", "Monitor Name")}
+            <input
+              type="text"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder="prod-opus-sla"
+            />
+          </label>
+        }
+      />
+
+      {!effectiveTargetName && (
+        <p className="field-hint mt-0 mb-md">
+          {t(
+            "定时巡检需持久化凭证：点击创建时将自动把上述 Base URL 与 API Key 加密保存为目标渠道，后续可在全站复用。",
+            "Scheduled monitors need persisted credentials: creating this monitor automatically saves the Base URL and API Key as an AES-256-GCM encrypted target for reuse.",
+          )}
+        </p>
+      )}
+
+      <div className="field-row-3">
+        <label className="field">
+          {t("模型 ID", "Model")}
+          <input
+            type="text"
+            className="mono"
+            value={model}
+            onChange={(e) => setModel(e.target.value)}
+          />
+        </label>
+        <label className="field">
+          {t("协议", "Protocol")}
+          <select
+            value={protocol}
+            onChange={(e) => setProtocol(e.target.value as ProtocolId)}
+          >
+            {ALL_PROTOCOLS.map((p) => (
+              <option key={p} value={p}>
+                {formatProtocolLabel(p, locale)}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="field">
+          {t("监控模式", "Monitor Mode")}
+          <select
+            value={mode}
+            onChange={(e) => setMode(e.target.value as MonitorMode)}
+          >
+            <option value="availability">
+              {t("可用率 SLA 巡检", "Availability SLA")}
+            </option>
+            <option value="full-blood-drift">
+              {t(
+                "满血漂移监测 (EWMA + CUSUM)",
+                "Full-Blood Drift (EWMA + CUSUM)",
+              )}
+            </option>
+          </select>
+        </label>
+      </div>
+
+      <div className="field-row">
+        <label className="field">
+          {t("间隔（秒）", "Interval (sec)")}
+          <input
+            type="number"
+            min="15"
+            max="86400"
+            value={intervalSec}
+            onChange={(e) => setIntervalSec(Number(e.target.value))}
+          />
+        </label>
+        <label className="field">
+          {t("漂移告警阈值", "Drift Alert")}
+          <input
+            type="number"
+            min="0"
+            max="100"
+            value={driftAlertThreshold}
+            onChange={(e) => setDriftAlertThreshold(Number(e.target.value))}
+          />
+        </label>
+      </div>
+
+      <ModelDiscoveryPicker
+        targetName={effectiveTargetName}
+        baseUrl={!effectiveTargetName ? baseUrl : ""}
+        apiKey={!effectiveTargetName ? apiKey : ""}
+        protocol={protocol}
+        mode="single"
+        compact
+        selectedModels={model.trim() ? [model.trim()] : []}
+        onSelectSingle={setModel}
+      />
+
+      <div className="btn-row">
+        <button
+          type="button"
+          className="btn btn-primary"
+          onClick={() => void handleCreate()}
+          disabled={submitting || !canSubmit}
+        >
+          <span>
+            {submitting
+              ? t("创建中…", "Creating…")
+              : t("创建巡检任务", "Create Monitor")}
+          </span>
+          {!submitting && <Icons.ArrowRight size={14} />}
+        </button>
+      </div>
+    </section>
+  );
+}

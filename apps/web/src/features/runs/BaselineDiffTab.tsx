@@ -1,0 +1,210 @@
+import React, { useState } from "react";
+import type { BaselineRecord, RunDiffReport, RunSummary } from "@llmcheck/spec";
+import { api } from "../../api/index.ts";
+import { formatStatus, useI18n } from "../../shared/i18n/index.tsx";
+import { InsetTile } from "../../shared/ui/index.ts";
+import { toErrorMessage } from "../../shared/utils/errors.ts";
+
+interface BaselineDiffTabProps {
+  runId: string;
+  runs: RunSummary[];
+  baselines: BaselineRecord[];
+  onBaselinesChanged: () => Promise<void>;
+  onError: (message: string | null) => void;
+}
+
+export function BaselineDiffTab({
+  runId,
+  runs,
+  baselines,
+  onBaselinesChanged,
+  onError,
+}: BaselineDiffTabProps) {
+  const { locale, t } = useI18n();
+  const [baselineName, setBaselineName] = useState("");
+  const [compareId, setCompareId] = useState("");
+  const [diff, setDiff] = useState<RunDiffReport | null>(null);
+
+  const handlePinBaseline = async () => {
+    if (!baselineName.trim()) return;
+    onError(null);
+    try {
+      await api.setBaseline({
+        name: baselineName.trim(),
+        runId,
+      });
+      setBaselineName("");
+      await onBaselinesChanged();
+    } catch (err) {
+      onError(toErrorMessage(err));
+    }
+  };
+
+  const handleDiff = async () => {
+    if (!compareId) return;
+    onError(null);
+    try {
+      const res = compareId.startsWith("baseline:")
+        ? await api.diffBaseline(compareId.slice("baseline:".length), runId)
+        : await api.diffRuns(
+            compareId.startsWith("run:")
+              ? compareId.slice("run:".length)
+              : compareId,
+            runId,
+          );
+      setDiff(res.diff);
+    } catch (err) {
+      onError(toErrorMessage(err));
+    }
+  };
+
+  return (
+    <section className="card">
+      <div className="card-head">
+        <div>
+          <h2 className="card-title">
+            {t("黄金基线与回归对比", "Golden Baselines & Regression Diff")}
+          </h2>
+          <p className="card-desc">
+            {t(
+              "将已确认正常的运行固定为命名基线，随时对比新运行是否出现得分或延迟回退。",
+              "Pin known-good runs as named baselines and compare any new run for score or latency regressions.",
+            )}
+          </p>
+        </div>
+      </div>
+
+      <div className="bento-2-eq">
+        <div className="inset-tile inset-tile-lg">
+          <div className="inset-tile-label mb-sm">
+            {t("固定当前运行", "Pin Current Run")}
+          </div>
+          <div className="row gap-sm">
+            <input
+              type="text"
+              placeholder={t(
+                "基线名称（如 prod-v1）",
+                "Baseline name (e.g. prod-v1)",
+              )}
+              value={baselineName}
+              onChange={(e) => setBaselineName(e.target.value)}
+            />
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => void handlePinBaseline()}
+              disabled={!baselineName.trim()}
+            >
+              {t("固定为基线", "Pin Baseline")}
+            </button>
+          </div>
+        </div>
+
+        <div className="inset-tile inset-tile-lg">
+          <div className="inset-tile-label mb-sm">
+            {t("选择对比对象", "Compare Against")}
+          </div>
+          <div className="row gap-sm">
+            <select
+              value={compareId}
+              onChange={(e) => setCompareId(e.target.value)}
+            >
+              <option value="">
+                {t("选择历史运行或基线…", "Choose run or baseline…")}
+              </option>
+              {baselines.map((b) => (
+                <option key={`bl-${b.name}`} value={`baseline:${b.name}`}>
+                  [{t("基线", "Baseline")}] {b.name} ({b.runId} ·{" "}
+                  {b.overallScore})
+                </option>
+              ))}
+              {runs
+                .filter((r) => r.id !== runId)
+                .map((r) => (
+                  <option key={r.id} value={`run:${r.id}`}>
+                    {r.id} · {r.targetName} ({r.scorecard.overall})
+                  </option>
+                ))}
+            </select>
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => void handleDiff()}
+              disabled={!compareId}
+            >
+              {t("执行对比", "Run Diff")}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {diff && (
+        <div className="mt-lg">
+          <div className="inset-grid-4 mb-md">
+            <InsetTile
+              label={t("总分变化", "Overall Delta")}
+              value={
+                diff.overallDelta >= 0
+                  ? `+${diff.overallDelta}`
+                  : `${diff.overallDelta}`
+              }
+              sub={`${diff.targetA} → ${diff.targetB}`}
+            />
+            <InsetTile
+              label={t("稳定性 / 协议", "Stability / Protocol")}
+              value={`${diff.stabilityDelta >= 0 ? "+" : ""}${diff.stabilityDelta} / ${diff.protocolDelta >= 0 ? "+" : ""}${diff.protocolDelta}`}
+              sub={t("分项变化", "Dimension delta")}
+            />
+            <InsetTile
+              label={t("回归退化", "Regressions")}
+              value={diff.regressions.length}
+              sub={t("变差用例数", "Degraded cases")}
+            />
+            <InsetTile
+              label={t("恢复改进", "Improvements")}
+              value={diff.improvements.length}
+              sub={t("修复用例数", "Recovered cases")}
+            />
+          </div>
+
+          {diff.regressions.length > 0 && (
+            <div className="table-wrap">
+              <table className="table">
+                <thead>
+                  <tr>
+                    <th>{t("回归用例", "Regressed Case")}</th>
+                    <th>{t("协议", "Protocol")}</th>
+                    <th>{t("状态变化 A → B", "Status A → B")}</th>
+                    <th>TTFT Δ</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {diff.regressions.map((item) => (
+                    <tr key={item.key}>
+                      <td className="mono">{item.caseId}</td>
+                      <td className="mono muted">{item.protocol}</td>
+                      <td className="mono">
+                        {item.statusA
+                          ? formatStatus(item.statusA, locale)
+                          : "—"}{" "}
+                        →{" "}
+                        {item.statusB
+                          ? formatStatus(item.statusB, locale)
+                          : "—"}
+                      </td>
+                      <td className="mono">
+                        {item.ttftDeltaMs !== undefined
+                          ? `${item.ttftDeltaMs >= 0 ? "+" : ""}${Math.round(item.ttftDeltaMs)}ms`
+                          : "—"}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}

@@ -1,0 +1,699 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import type { RunEvent } from "@llmcheck/spec";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import {
+  ApiError,
+  api,
+  authHeaders,
+  getToken,
+  parseSseErrorData,
+  parseSseFrameBlock,
+  reqJson,
+  setToken,
+  subscribeRunEvents,
+} from "../src/api/index.ts";
+import {
+  CONTEXT_DEPTHS,
+  CONTEXT_PROFILE_LABELS,
+  getContextDepths,
+} from "../src/shared/constants/context-depths.ts";
+import {
+  detectInitialLocale,
+  formatDateTime,
+  formatStatus,
+  I18nProvider,
+  LOCALE_STORAGE_KEY,
+  useI18n,
+} from "../src/shared/i18n/index.tsx";
+import { toneForStatus } from "../src/shared/ui/index.ts";
+import { toggleItem } from "../src/shared/utils/collections.ts";
+import { toErrorMessage } from "../src/shared/utils/errors.ts";
+import { formatHashRoute, parseHashRoute } from "../src/shared/utils/router.ts";
+
+const originalFetch = globalThis.fetch;
+const originalSessionStorage = globalThis.sessionStorage;
+const originalLocalStorage = globalThis.localStorage;
+const originalNavigator = globalThis.navigator;
+const originalEventSource = globalThis.EventSource;
+
+function mockFetch(
+  handler: (
+    input: string | URL | Request,
+    init?: RequestInit,
+  ) => Promise<Response>,
+): typeof fetch {
+  return Object.assign(handler, {
+    preconnect: () => undefined,
+  }) as typeof fetch;
+}
+
+function createMemoryStorage(): Storage {
+  const map = new Map<string, string>();
+  return {
+    get length() {
+      return map.size;
+    },
+    clear() {
+      map.clear();
+    },
+    getItem(key: string) {
+      return map.get(key) ?? null;
+    },
+    key(index: number) {
+      return Array.from(map.keys())[index] ?? null;
+    },
+    removeItem(key: string) {
+      map.delete(key);
+    },
+    setItem(key: string, value: string) {
+      map.set(key, value);
+    },
+  };
+}
+
+function setGlobalStorage(
+  prop: "sessionStorage" | "localStorage",
+  value: Storage | undefined,
+): void {
+  Object.defineProperty(globalThis, prop, {
+    value,
+    configurable: true,
+    writable: true,
+  });
+}
+
+function setGlobalNavigator(value: unknown): void {
+  Object.defineProperty(globalThis, "navigator", {
+    value,
+    configurable: true,
+    writable: true,
+  });
+}
+
+afterEach(() => {
+  globalThis.fetch = originalFetch;
+  setGlobalStorage("sessionStorage", originalSessionStorage);
+  setGlobalStorage("localStorage", originalLocalStorage);
+  setGlobalNavigator(originalNavigator);
+  Object.defineProperty(globalThis, "EventSource", {
+    value: originalEventSource,
+    configurable: true,
+    writable: true,
+  });
+});
+
+describe("ApiError & reqJson", () => {
+  test("ApiError preserves status, code, details, and Error prototype", () => {
+    const err = new ApiError("Run not found", 404, {
+      code: "RUN_NOT_FOUND",
+      details: { runId: "r-1" },
+    });
+    expect(err).toBeInstanceOf(Error);
+    expect(err).toBeInstanceOf(ApiError);
+    expect(err.name).toBe("ApiError");
+    expect(err.message).toBe("Run not found");
+    expect(err.status).toBe(404);
+    expect(err.code).toBe("RUN_NOT_FOUND");
+    expect(err.details).toEqual({ runId: "r-1" });
+  });
+
+  test("GET, DELETE, and bodyless POST do NOT attach Content-Type: application/json", async () => {
+    setGlobalStorage("sessionStorage", createMemoryStorage());
+    const calls: { url: string; method?: string; headers: Headers }[] = [];
+
+    globalThis.fetch = mockFetch(async (input, init) => {
+      calls.push({
+        url: String(input),
+        method: init?.method,
+        headers: new Headers(init?.headers),
+      });
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    });
+
+    await api.health();
+    await api.deleteTarget("t-1");
+    await api.cancelRun("r-1");
+
+    expect(calls).toHaveLength(3);
+    expect(calls[0]!.headers.has("content-type")).toBe(false);
+    expect(calls[1]!.headers.has("content-type")).toBe(false);
+    expect(calls[2]!.headers.has("content-type")).toBe(false);
+  });
+
+  test("POST with JSON body attaches Content-Type: application/json, Authorization, and AbortSignal", async () => {
+    setGlobalStorage("sessionStorage", createMemoryStorage());
+    setToken("  tok-123  ");
+    expect(getToken()).toBe("tok-123");
+
+    let capturedHeaders: Headers | undefined;
+    let capturedSignal: AbortSignal | null | undefined;
+    globalThis.fetch = mockFetch(async (_input, init) => {
+      capturedHeaders = new Headers(init?.headers);
+      capturedSignal = init?.signal;
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    });
+
+    const ac = new AbortController();
+    await reqJson("/api/test", {
+      method: "POST",
+      body: JSON.stringify({ hello: "world" }),
+      signal: ac.signal,
+    });
+
+    expect(capturedHeaders?.get("content-type")).toBe("application/json");
+    expect(capturedHeaders?.get("authorization")).toBe("Bearer tok-123");
+    expect(capturedSignal).toBe(ac.signal);
+
+    setToken("   ");
+    expect(getToken()).toBe("");
+    expect(authHeaders()).toEqual({});
+  });
+
+  test("reqJson throws ApiError with parsed server error envelope", async () => {
+    globalThis.fetch = mockFetch(async () => {
+      return new Response(
+        JSON.stringify({
+          error: {
+            code: "AUTH_REQUIRED",
+            message: "Valid Bearer token required",
+          },
+        }),
+        { status: 401 },
+      );
+    });
+
+    try {
+      await reqJson("/api/targets");
+      expect.unreachable("Should have thrown ApiError");
+    } catch (err) {
+      expect(err).toBeInstanceOf(ApiError);
+      const apiErr = err as ApiError;
+      expect(apiErr.status).toBe(401);
+      expect(apiErr.code).toBe("AUTH_REQUIRED");
+      expect(apiErr.message).toBe("Valid Bearer token required");
+    }
+  });
+});
+
+describe("SSE parsing & subscribeRunEvents", () => {
+  test("parseSseFrameBlock parses standard events, id, retry, and multiline data", () => {
+    const frame = parseSseFrameBlock(
+      [
+        "id: 42",
+        "event: case.finished",
+        "retry: 2500",
+        "data: line-1",
+        "data:  indented-line-2",
+      ].join("\n"),
+    );
+    expect(frame).toEqual({
+      id: "42",
+      event: "case.finished",
+      retry: 2500,
+      data: "line-1\n indented-line-2",
+    });
+  });
+
+  test("parseSseFrameBlock parses event: error and ignores comments/keepalives", () => {
+    expect(parseSseFrameBlock(": keepalive\n")).toBeNull();
+    expect(parseSseFrameBlock("")).toBeNull();
+
+    const errFrame = parseSseFrameBlock(
+      'event: error\r\ndata: {"code":"RUN_NOT_FOUND","message":"Run r9 not found"}',
+    );
+    expect(errFrame).toEqual({
+      event: "error",
+      data: '{"code":"RUN_NOT_FOUND","message":"Run r9 not found"}',
+    });
+    expect(parseSseErrorData(errFrame!.data)).toEqual({
+      code: "RUN_NOT_FOUND",
+      message: "Run r9 not found",
+    });
+  });
+
+  test("subscribeRunEvents token branch handles event: error via onError and never calls onEvent", async () => {
+    setGlobalStorage("sessionStorage", createMemoryStorage());
+    setToken("secret-token");
+
+    const encoder = new TextEncoder();
+    let fetchCount = 0;
+    globalThis.fetch = mockFetch(async () => {
+      fetchCount += 1;
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(
+            encoder.encode(
+              'event: error\ndata: {"code":"RUN_NOT_FOUND","message":"Run r404 not found"}\n\n',
+            ),
+          );
+          controller.close();
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      });
+    });
+
+    const events: RunEvent[] = [];
+    const errors: Error[] = [];
+    let closed = false;
+
+    await new Promise<void>((resolve) => {
+      subscribeRunEvents(
+        "r404",
+        (ev) => events.push(ev),
+        () => {
+          closed = true;
+          resolve();
+        },
+        (err) => errors.push(err),
+        { maxReconnects: 3, baseDelayMs: 5 },
+      );
+    });
+
+    expect(fetchCount).toBe(1);
+    expect(closed).toBe(true);
+    expect(events).toHaveLength(0);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toBeInstanceOf(ApiError);
+    expect((errors[0] as ApiError).code).toBe("RUN_NOT_FOUND");
+    expect((errors[0] as ApiError).status).toBe(404);
+  });
+
+  test("subscribeRunEvents token branch tracks Last-Event-ID and reconnects on transient drop", async () => {
+    setGlobalStorage("sessionStorage", createMemoryStorage());
+    setToken("secret-token");
+
+    const encoder = new TextEncoder();
+    const sentLastEventIds: (string | null)[] = [];
+    let attempt = 0;
+
+    globalThis.fetch = mockFetch(async (_url, init) => {
+      attempt += 1;
+      sentLastEventIds.push(new Headers(init?.headers).get("last-event-id"));
+
+      if (attempt === 1) {
+        let pulled = 0;
+        const stream = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            pulled += 1;
+            if (pulled === 1) {
+              const ev: RunEvent = {
+                seq: 7,
+                runId: "r-1",
+                timestamp: "2026-01-01T00:00:00.000Z",
+                type: "run.started",
+                totalCases: 1,
+                targetName: "demo",
+              };
+              controller.enqueue(
+                encoder.encode(
+                  `id: 7\nevent: run.started\ndata: ${JSON.stringify(ev)}\n\n`,
+                ),
+              );
+            } else {
+              controller.error(new Error("network reset"));
+            }
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      }
+
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          const doneEv = {
+            seq: 8,
+            runId: "r-1",
+            timestamp: "2026-01-01T00:00:01.000Z",
+            type: "run.completed",
+            summary: {
+              status: "completed",
+              scorecard: { grade: "A", overall: 98 },
+            },
+          };
+          controller.enqueue(
+            encoder.encode(
+              `id: 8\nevent: run.completed\ndata: ${JSON.stringify(doneEv)}\n\n`,
+            ),
+          );
+          controller.close();
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      });
+    });
+
+    const events: RunEvent[] = [];
+    const errors: Error[] = [];
+
+    await new Promise<void>((resolve) => {
+      subscribeRunEvents(
+        "r-1",
+        (ev) => events.push(ev),
+        () => resolve(),
+        (err) => errors.push(err),
+        { maxReconnects: 3, baseDelayMs: 5, maxDelayMs: 20 },
+      );
+    });
+
+    expect(attempt).toBe(2);
+    expect(sentLastEventIds).toEqual([null, "7"]);
+    expect(events.map((e) => e.type)).toEqual(["run.started", "run.completed"]);
+    expect(errors).toHaveLength(0);
+  });
+
+  test("subscribeRunEvents token branch does not retry permanent 401 and stops cleanly on unsubscribe", async () => {
+    setGlobalStorage("sessionStorage", createMemoryStorage());
+    setToken("bad-token");
+
+    let fetchCalls = 0;
+    globalThis.fetch = mockFetch(async () => {
+      fetchCalls += 1;
+      return new Response(
+        JSON.stringify({
+          error: {
+            code: "AUTH_REQUIRED",
+            message: "Valid Bearer token required",
+          },
+        }),
+        { status: 401 },
+      );
+    });
+
+    const errors: Error[] = [];
+    let closed = false;
+    await new Promise<void>((resolve) => {
+      subscribeRunEvents(
+        "r-auth",
+        () => undefined,
+        () => {
+          closed = true;
+          resolve();
+        },
+        (err) => errors.push(err),
+        { maxReconnects: 3, baseDelayMs: 5 },
+      );
+    });
+
+    expect(fetchCalls).toBe(1);
+    expect(closed).toBe(true);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toBeInstanceOf(ApiError);
+    expect((errors[0] as ApiError).status).toBe(401);
+    expect((errors[0] as ApiError).code).toBe("AUTH_REQUIRED");
+    expect(errors[0]!.message).toBe("Valid Bearer token required");
+
+    // Explicit unsubscribe aborts pending fetch without firing onError/onClose
+    let aborted = false;
+    globalThis.fetch = mockFetch(
+      async (_input, init) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            aborted = true;
+            reject(new DOMException("Aborted", "AbortError"));
+          });
+        }),
+    );
+
+    let unsubErrors = 0;
+    let unsubCloses = 0;
+    const unsub = subscribeRunEvents(
+      "r-abort",
+      () => undefined,
+      () => {
+        unsubCloses += 1;
+      },
+      () => {
+        unsubErrors += 1;
+      },
+    );
+    unsub();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(aborted).toBe(true);
+    expect(unsubErrors).toBe(0);
+    expect(unsubCloses).toBe(0);
+  });
+
+  test("subscribeRunEvents EventSource branch handles structured server error frames", () => {
+    setGlobalStorage("sessionStorage", createMemoryStorage());
+    setToken("");
+
+    type Listener = (ev: Event | MessageEvent) => void;
+    const created: FakeEventSource[] = [];
+
+    class FakeEventSource {
+      static readonly CONNECTING = 0;
+      static readonly OPEN = 1;
+      static readonly CLOSED = 2;
+
+      readonly CONNECTING = 0;
+      readonly OPEN = 1;
+      readonly CLOSED = 2;
+      readyState = 1;
+      closed = false;
+      listeners = new Map<string, Listener[]>();
+      url: string;
+
+      constructor(url: string) {
+        this.url = url;
+        created.push(this);
+      }
+
+      addEventListener(type: string, fn: Listener) {
+        const list = this.listeners.get(type) ?? [];
+        list.push(fn);
+        this.listeners.set(type, list);
+      }
+
+      emit(type: string, ev: Event | MessageEvent) {
+        for (const fn of this.listeners.get(type) ?? []) {
+          fn(ev);
+        }
+      }
+
+      close() {
+        this.closed = true;
+        this.readyState = FakeEventSource.CLOSED;
+      }
+    }
+
+    Object.defineProperty(globalThis, "EventSource", {
+      value: FakeEventSource,
+      configurable: true,
+      writable: true,
+    });
+
+    const events: RunEvent[] = [];
+    const errors: Error[] = [];
+    let closedCount = 0;
+
+    subscribeRunEvents(
+      "r-missing",
+      (ev) => events.push(ev),
+      () => {
+        closedCount += 1;
+      },
+      (err) => errors.push(err),
+    );
+
+    const instance = created[0];
+    expect(instance).toBeDefined();
+
+    // Transient transport error while CONNECTING should NOT close
+    instance!.readyState = FakeEventSource.CONNECTING;
+    instance!.emit("error", new Event("error"));
+    expect(instance!.closed).toBe(false);
+    expect(closedCount).toBe(0);
+    expect(errors).toHaveLength(0);
+
+    // Structured server `event: error` frame MUST trigger onError and close
+    instance!.readyState = FakeEventSource.OPEN;
+    instance!.emit(
+      "error",
+      new MessageEvent("error", {
+        data: JSON.stringify({
+          code: "RUN_NOT_FOUND",
+          message: "Run r-missing not found",
+        }),
+      }),
+    );
+
+    expect(instance!.closed).toBe(true);
+    expect(closedCount).toBe(1);
+    expect(events).toHaveLength(0);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toBeInstanceOf(ApiError);
+    expect((errors[0] as ApiError).code).toBe("RUN_NOT_FOUND");
+  });
+});
+
+describe("i18n locale detection & formatters", () => {
+  test("detectInitialLocale respects zh/en navigator.language and localStorage override", () => {
+    const storage = createMemoryStorage();
+    setGlobalStorage("localStorage", storage);
+
+    setGlobalNavigator({ language: "en-US" });
+    expect(detectInitialLocale()).toBe("en");
+
+    setGlobalNavigator({ language: "fr-FR" });
+    expect(detectInitialLocale()).toBe("en");
+
+    setGlobalNavigator({ language: "zh-CN" });
+    expect(detectInitialLocale()).toBe("zh");
+
+    setGlobalNavigator({ language: "zh-TW" });
+    expect(detectInitialLocale()).toBe("zh");
+
+    storage.setItem(LOCALE_STORAGE_KEY, "en");
+    expect(detectInitialLocale()).toBe("en");
+
+    setGlobalNavigator({ language: "en-US" });
+    storage.setItem(LOCALE_STORAGE_KEY, "zh");
+    expect(detectInitialLocale()).toBe("zh");
+  });
+
+  test("I18nProvider defaults to en when navigator.language is en-US", () => {
+    setGlobalStorage("localStorage", createMemoryStorage());
+    setGlobalNavigator({ language: "en-US" });
+
+    function Probe() {
+      const { locale } = useI18n();
+      return React.createElement("span", null, locale);
+    }
+
+    const html = renderToStaticMarkup(
+      React.createElement(I18nProvider, null, React.createElement(Probe)),
+    );
+    expect(html).toBe("<span>en</span>");
+  });
+
+  test("formatStatus maps degrading, aborted_on_restart, Detector v3 statuses, and readable English labels", () => {
+    expect(formatStatus("degrading", "zh")).toBe("性能下降");
+    expect(formatStatus("degrading", "en")).toBe("Degrading");
+    expect(formatStatus("degraded", "zh")).toBe("性能下降");
+    expect(formatStatus("aborted_on_restart", "zh")).toBe("重启中断");
+    expect(formatStatus("aborted_on_restart", "en")).toBe("Aborted on Restart");
+    expect(formatStatus("budget_exceeded", "en")).toBe("Budget Exceeded");
+
+    const detectorStatuses = [
+      "synced-open",
+      "custom-enrolled",
+      "builtin-starter",
+      "accept_same",
+      "reject_different",
+      "continue",
+      "ranked",
+      "partial",
+      "not_model",
+      "unscorable",
+      "out_of_bank",
+    ];
+    for (const status of detectorStatuses) {
+      expect(formatStatus(status, "zh")).not.toBe(status);
+      expect(formatStatus(status, "en")).not.toBe(status);
+    }
+  });
+
+  test("formatDateTime formats valid ISO strings and falls back gracefully on invalid input", () => {
+    const iso = "2026-05-15T08:30:00.000Z";
+    expect(formatDateTime(iso, "zh").length).toBeGreaterThan(0);
+    expect(formatDateTime(iso, "en").length).toBeGreaterThan(0);
+    expect(formatDateTime("not-a-date", "en")).toBe("not-a-date");
+  });
+});
+
+describe("toneForStatus, CONTEXT_DEPTHS, utils & router", () => {
+  test("toneForStatus maps degrading -> warn, aborted_on_restart -> err, and preserves fallbacks", () => {
+    expect(toneForStatus("degrading")).toBe("warn");
+    expect(toneForStatus("degraded")).toBe("warn");
+    expect(toneForStatus("aborted_on_restart")).toBe("err");
+    expect(toneForStatus("budget_exceeded")).toBe("err");
+    expect(toneForStatus("drifted")).toBe("err");
+    expect(toneForStatus("stable")).toBe("ok");
+    expect(toneForStatus("synced-open")).toBe("ok");
+    expect(toneForStatus("builtin-starter")).toBe("warn");
+    expect(toneForStatus("not_model")).toBe("err");
+    expect(toneForStatus("unknown_xyz")).toBe("neutral");
+  });
+
+  test("CONTEXT_DEPTHS defines valid ascending ladders and getContextDepths returns a fresh copy", () => {
+    const profiles = ["standard", "extended", "ultra", "extreme"] as const;
+    for (const profile of profiles) {
+      const depths = CONTEXT_DEPTHS[profile];
+      expect(depths.length).toBeGreaterThanOrEqual(3);
+      expect(CONTEXT_PROFILE_LABELS[profile].length).toBeGreaterThan(0);
+      for (let i = 0; i < depths.length; i += 1) {
+        expect(depths[i]).toBeGreaterThanOrEqual(64);
+        expect(depths[i]).toBeLessThanOrEqual(1_000_000);
+        if (i > 0) {
+          expect(depths[i]!).toBeGreaterThan(depths[i - 1]!);
+        }
+      }
+    }
+
+    const copy = getContextDepths("standard");
+    copy.push(999999);
+    expect(CONTEXT_DEPTHS.standard).toEqual([2048, 8192, 16384]);
+  });
+
+  test("toErrorMessage normalizes Error, string, and unknown values", () => {
+    expect(toErrorMessage(new Error("boom"))).toBe("boom");
+    expect(toErrorMessage(new ApiError("denied", 403))).toBe("denied");
+    expect(toErrorMessage("plain message")).toBe("plain message");
+    expect(toErrorMessage(42)).toBe("42");
+  });
+
+  test("toggleItem adds, removes, respects min bound, and never mutates input", () => {
+    const base = ["a", "b"];
+    expect(toggleItem(base, "c")).toEqual(["a", "b", "c"]);
+    expect(toggleItem(base, "a")).toEqual(["b"]);
+    expect(toggleItem(["a"], "a")).toEqual([]);
+    expect(toggleItem(["a"], "a", { min: 1 })).toEqual(["a"]);
+    expect(base).toEqual(["a", "b"]);
+  });
+
+  test("parseHashRoute and formatHashRoute handle all tabs, run IDs, and fallbacks", () => {
+    expect(parseHashRoute("")).toEqual({ tab: "workbench", runId: null });
+    expect(parseHashRoute("#")).toEqual({ tab: "workbench", runId: null });
+    expect(parseHashRoute("#invalid")).toEqual({
+      tab: "workbench",
+      runId: null,
+    });
+    expect(parseHashRoute("#checks")).toEqual({ tab: "checks", runId: null });
+    expect(parseHashRoute("#detector")).toEqual({
+      tab: "detector",
+      runId: null,
+    });
+    expect(parseHashRoute("#monitors")).toEqual({
+      tab: "monitors",
+      runId: null,
+    });
+    expect(parseHashRoute("#targets")).toEqual({ tab: "targets", runId: null });
+    expect(parseHashRoute("#standards")).toEqual({
+      tab: "standards",
+      runId: null,
+    });
+    expect(parseHashRoute("#runs")).toEqual({ tab: "runs", runId: null });
+    expect(parseHashRoute("#runs/run_42")).toEqual({
+      tab: "runs",
+      runId: "run_42",
+    });
+    expect(parseHashRoute("#runs/run%2Fspecial")).toEqual({
+      tab: "runs",
+      runId: "run/special",
+    });
+
+    expect(formatHashRoute({ tab: "detector", runId: null })).toBe("#detector");
+    expect(formatHashRoute({ tab: "runs", runId: null })).toBe("#runs");
+    expect(formatHashRoute({ tab: "runs", runId: "run/special" })).toBe(
+      "#runs/run%2Fspecial",
+    );
+  });
+});

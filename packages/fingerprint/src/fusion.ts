@@ -1,0 +1,320 @@
+import type {
+  FingerprintLayerEvidence,
+  FingerprintReport,
+  FingerprintStatisticalSummary,
+  FingerprintVerdictLevel,
+  ModelFingerprintProfile,
+  ModelMatchCandidate,
+  ProtocolId,
+} from "@llmcheck/spec";
+import { jsdToSimilarity } from "./jsd.ts";
+import { round4 } from "./stats.ts";
+
+/**
+ * Multi-engine candidate ranker combining L0 (logprobs), L3 (single-token JSD),
+ * L2 (tokenizer delta vector), and L4b (behavioral/stylistic features) into a
+ * calibrated Top-K candidate list with softmax posterior probabilities.
+ */
+export function rankCandidatesMultiEngine(params: {
+  readonly profiles: readonly ModelFingerprintProfile[];
+  readonly logprobScores: ReadonlyMap<string, number>;
+  readonly singleTokenScores: ReadonlyMap<string, number>;
+  readonly sequenceScores?: ReadonlyMap<string, number>;
+  readonly tokenizerScores: ReadonlyMap<string, number>;
+  readonly behavioralScores: ReadonlyMap<string, number>;
+  readonly singleTokenJsdByModel?: ReadonlyMap<string, number>;
+  readonly topK?: number;
+}): ModelMatchCandidate[] {
+  const weights = {
+    logprob: 0.35,
+    sequence: 0.3,
+    singleToken: 0.18,
+    tokenizer: 0.1,
+    behavioral: 0.07,
+  };
+
+  const rows: Array<{
+    profile: ModelFingerprintProfile;
+    combinedSim: number;
+    jsdDistance: number;
+    engineScores: NonNullable<ModelMatchCandidate["engineScores"]>;
+  }> = [];
+
+  for (const profile of params.profiles) {
+    const lp = params.logprobScores.get(profile.modelId);
+    const sq = params.sequenceScores?.get(profile.modelId);
+    const st = params.singleTokenScores.get(profile.modelId);
+    const tk = params.tokenizerScores.get(profile.modelId);
+    const bh = params.behavioralScores.get(profile.modelId);
+
+    let wSum = 0;
+    let sSum = 0;
+    const engineScores: NonNullable<ModelMatchCandidate["engineScores"]> = {};
+    if (lp !== undefined) {
+      wSum += weights.logprob;
+      sSum += lp * weights.logprob;
+      engineScores.logprob = lp;
+    }
+    if (sq !== undefined) {
+      wSum += weights.sequence;
+      sSum += sq * weights.sequence;
+      engineScores.sequence = sq;
+    }
+    if (st !== undefined) {
+      wSum += weights.singleToken;
+      sSum += st * weights.singleToken;
+      engineScores.singleToken = st;
+    }
+    if (tk !== undefined) {
+      wSum += weights.tokenizer;
+      sSum += tk * weights.tokenizer;
+      engineScores.tokenizer = tk;
+    }
+    if (bh !== undefined) {
+      wSum += weights.behavioral;
+      sSum += bh * weights.behavioral;
+      engineScores.behavioral = bh;
+    }
+    if (wSum <= 0) continue;
+
+    const combinedSim = round4(Math.max(0, Math.min(1, sSum / wSum)));
+    // Preserve exact L3 JSD when singleToken is the only engine; otherwise derive coherent JSD distance
+    const exactStJsd = params.singleTokenJsdByModel?.get(profile.modelId);
+    const jsdDistance =
+      lp === undefined &&
+      sq === undefined &&
+      tk === undefined &&
+      bh === undefined &&
+      exactStJsd !== undefined
+        ? exactStJsd
+        : round4(Math.pow(1 - combinedSim, 2));
+
+    rows.push({
+      profile,
+      combinedSim,
+      jsdDistance,
+      engineScores,
+    });
+  }
+
+  rows.sort(
+    (a, b) => b.combinedSim - a.combinedSim || a.jsdDistance - b.jsdDistance,
+  );
+
+  const tau = 0.16;
+  const maxSim = rows[0]?.combinedSim ?? 0;
+  const exps = rows.map((r) => Math.exp((r.combinedSim - maxSim) / tau));
+  const expSum = exps.reduce((a, b) => a + b, 0) || 1;
+
+  const limit = params.topK ?? 5;
+  return rows.slice(0, limit).map((r, i) => ({
+    modelId: r.profile.modelId,
+    family: r.profile.family,
+    jsdDistance: r.jsdDistance,
+    similarity: jsdToSimilarity(r.jsdDistance),
+    posteriorProbability: round4(exps[i]! / expSum),
+    engineScores: r.engineScores,
+  }));
+}
+
+/**
+ * Computes a 0-100 "Full-Blood Score" combining authenticity, context integrity,
+ * quantization stability, and anti-memorization capability pass rate.
+ */
+export function computeFullBloodScore(params: {
+  readonly authenticityScore: number;
+  readonly flags: readonly string[];
+  readonly quantizationConsistency?: number;
+  readonly capabilityPassRate?: number;
+}): number {
+  let score = params.authenticityScore;
+  const flagSet = new Set(params.flags);
+
+  if (flagSet.has("quantization_jitter_detected")) score -= 18;
+  if (flagSet.has("quantization_margin_collapse")) score -= 14;
+  if (flagSet.has("quantization_precision_loss")) score -= 12;
+  if (flagSet.has("companion_ability_degraded")) score -= 15;
+  if (flagSet.has("multihop_context_degradation")) score -= 15;
+  if (flagSet.has("temporal_override_failed")) score -= 12;
+  if (flagSet.has("probabilistic_mixing")) score -= 20;
+
+  if (
+    params.quantizationConsistency !== undefined &&
+    params.quantizationConsistency < 0.9
+  ) {
+    score -= Math.round((0.9 - params.quantizationConsistency) * 25);
+  }
+  if (
+    params.capabilityPassRate !== undefined &&
+    params.capabilityPassRate < 1
+  ) {
+    score -= Math.round((1 - params.capabilityPassRate) * 20);
+  }
+
+  return Math.max(0, Math.min(100, Math.round(score)));
+}
+
+/**
+ * Multi-layer evidence fusion enforcing hard counter-proof vetoes and ADR-04
+ * statistical honesty (uncalibrated models cannot receive verified_genuine).
+ */
+export function fuseFingerprintVerdict(
+  claimedModel: string,
+  protocol: ProtocolId,
+  layers: FingerprintLayerEvidence[],
+  topCandidates: ModelMatchCandidate[],
+  flags: string[],
+  extra?: {
+    readonly statisticalSummary?: FingerprintStatisticalSummary;
+    readonly quantizationConsistency?: number;
+    readonly capabilityPassRate?: number;
+  },
+): FingerprintReport {
+  const uniqueFlags = Array.from(new Set(flags));
+  const hardTamperFlags = new Set([
+    "tampered_signature_accepted",
+    "signature_dropped",
+    "behavioral_substitution_detected",
+    "sequence_shape_not_model",
+    "sequence_substitution_detected",
+    "logprob_distribution_mismatch",
+    "mid_conversation_swap_detected",
+    "tokenizer_family_incompatible",
+  ]);
+  const hasHardTamper = uniqueFlags.some((f) => hardTamperFlags.has(f));
+  const hasMediumFraudFlag =
+    uniqueFlags.includes("context_truncated") ||
+    uniqueFlags.includes("context_linearity_cliff") ||
+    uniqueFlags.includes("probabilistic_mixing") ||
+    uniqueFlags.includes("quantization_jitter_detected") ||
+    uniqueFlags.includes("quantization_margin_collapse");
+
+  const activeLayers = layers.filter((l) => l.status !== "skipped");
+  if (activeLayers.length === 0) {
+    if (hasHardTamper) {
+      return {
+        claimedModel,
+        protocol,
+        verdict: "confirmed_tampered_or_substituted",
+        confidence: 0.75,
+        authenticityScore: 22,
+        fullBloodScore: computeFullBloodScore({
+          authenticityScore: 22,
+          flags: uniqueFlags,
+          quantizationConsistency: extra?.quantizationConsistency,
+          capabilityPassRate: extra?.capabilityPassRate,
+        }),
+        statisticalSummary: extra?.statisticalSummary,
+        topCandidates,
+        layers,
+        flags: uniqueFlags,
+      };
+    }
+    if (hasMediumFraudFlag) {
+      return {
+        claimedModel,
+        protocol,
+        verdict: "suspicious",
+        confidence: 0.55,
+        authenticityScore: 48,
+        fullBloodScore: computeFullBloodScore({
+          authenticityScore: 48,
+          flags: uniqueFlags,
+          quantizationConsistency: extra?.quantizationConsistency,
+          capabilityPassRate: extra?.capabilityPassRate,
+        }),
+        statisticalSummary: extra?.statisticalSummary,
+        topCandidates,
+        layers,
+        flags: uniqueFlags,
+      };
+    }
+    return {
+      claimedModel,
+      protocol,
+      verdict: "inconclusive",
+      confidence: 0.1,
+      authenticityScore: 50,
+      fullBloodScore: 50,
+      statisticalSummary: extra?.statisticalSummary,
+      topCandidates,
+      layers,
+      flags: uniqueFlags,
+    };
+  }
+
+  let weightSum = 0;
+  let scoreSum = 0;
+  let confSum = 0;
+  for (const layer of activeLayers) {
+    const layerScore =
+      layer.status === "pass" ? 100 : layer.status === "warn" ? 60 : 10;
+    weightSum += layer.weight;
+    scoreSum += layerScore * layer.weight;
+    confSum += layer.confidence * layer.weight;
+  }
+
+  const hasPrimaryIdentityLayer = activeLayers.some(
+    (l) =>
+      (l.layer === "L0_logprob_distribution" ||
+        l.layer === "L1_crypto_signature" ||
+        l.layer === "L3_single_token_jsd" ||
+        (l.layer === "L3s_sequence_fingerprint" &&
+          l.details?.bankSource !== "builtin-starter")) &&
+      l.status === "pass",
+  );
+
+  let score = weightSum > 0 ? Math.round(scoreSum / weightSum) : 50;
+  let confidence =
+    weightSum > 0 ? Math.round((confSum / weightSum) * 100) / 100 : 0.3;
+
+  if (hasHardTamper) {
+    score = Math.min(score, 22);
+  }
+  if (
+    uniqueFlags.includes("context_truncated") ||
+    uniqueFlags.includes("context_linearity_cliff") ||
+    uniqueFlags.includes("probabilistic_mixing")
+  ) {
+    score = Math.min(score, 48);
+  }
+
+  let verdict: FingerprintVerdictLevel;
+  if (hasHardTamper || score <= 30) {
+    verdict = "confirmed_tampered_or_substituted";
+  } else if (score <= 58 || uniqueFlags.length >= 2) {
+    verdict = "suspicious";
+  } else if (!hasPrimaryIdentityLayer) {
+    // ADR-04: Never stamp an uncalibrated/unknown model as genuine without at least one
+    // primary identity layer (L0 logprobs, L1 crypto signature, or L3 behavioral baseline) passing.
+    verdict = "inconclusive";
+    confidence = Math.min(confidence, 0.44);
+    score = Math.min(score, 65);
+  } else if (confidence < 0.45) {
+    verdict = "inconclusive";
+  } else if (score >= 86 && confidence >= 0.72 && uniqueFlags.length === 0) {
+    verdict = "verified_genuine";
+  } else {
+    verdict = "likely_genuine";
+  }
+
+  const fullBloodScore = computeFullBloodScore({
+    authenticityScore: score,
+    flags: uniqueFlags,
+    quantizationConsistency: extra?.quantizationConsistency,
+    capabilityPassRate: extra?.capabilityPassRate,
+  });
+
+  return {
+    claimedModel,
+    protocol,
+    verdict,
+    confidence,
+    authenticityScore: score,
+    fullBloodScore,
+    statisticalSummary: extra?.statisticalSummary,
+    topCandidates,
+    layers,
+    flags: uniqueFlags,
+  };
+}

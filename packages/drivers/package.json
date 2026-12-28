@@ -1,0 +1,51 @@
+{
+  "name": "@llmcheck/drivers",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "LLMCheck execution drivers for raw HTTP/SSE/WS, official provider SDKs, and optional coding agent SDKs.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/renxqoo/llmcheck.git",
+    "directory": "packages/drivers"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@llmcheck/spec": "workspace:*",
+    "@llmcheck/protocols": "workspace:*",
+    "openai": "^7.74.1",
+    "@anthropic-ai/sdk": "^1.21.0",
+    "@google/genai": "^3.9.0"
+  },
+  "peerDependencies": {
+    "@anthropic-ai/claude-agent-sdk": "*",
+    "@openai/codex-sdk": "*",
+    "@mariozechner/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "@tencent-ai/agent-sdk": "*",
+    "@tencent-ai/codebuddy-code": "*"
+  },
+  "peerDependenciesMeta": {
+    "@anthropic-ai/claude-agent-sdk": {
+      "optional": true
+    },
+    "@openai/codex-sdk": {
+      "optional": true
+    },
+    "@mariozechner/pi-ai": {
+      "optional": true
+    },
+    "@earendil-works/pi-coding-agent": {
+      "optional": true
+    },
+    "@tencent-ai/agent-sdk": {
+      "optional": true
+    },
+    "@tencent-ai/codebuddy-code": {
+      "optional": true
+    }
+  }
+}

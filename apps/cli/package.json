@@ -1,0 +1,23 @@
+{
+  "name": "@llmcheck/cli",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "LLMCheck CLI, interactive wizard, and local Stdio MCP server.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/renxqoo/llmcheck.git",
+    "directory": "apps/cli"
+  },
+  "bin": {
+    "llmcheck": "./src/index.ts"
+  },
+  "dependencies": {
+    "@llmcheck/spec": "workspace:*",
+    "@llmcheck/core": "workspace:*",
+    "@renxqoo/toolkit": "^0.1.0",
+    "yaml": "^2.7.0",
+    "zod": "^4.0.0"
+  }
+}

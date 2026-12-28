@@ -1,0 +1,206 @@
+import type { RunDetail } from "@llmcheck/spec";
+import { compatibilityTables } from "./compatibility-tables.ts";
+import {
+  localizeReportText,
+  reportLayerLabel,
+  reportRubricName,
+  reportStatusLabel,
+  reportVerdictLabel,
+  type ReportLocale,
+} from "./i18n.ts";
+
+export function formatReportMarkdown(
+  detail: RunDetail,
+  locale: ReportLocale = "en",
+): string {
+  const s = detail.scorecard;
+  const zh = locale === "zh";
+  const rubricLabel = reportRubricName(
+    detail.rubricId,
+    detail.rubricId,
+    locale,
+  );
+  const gateText = detail.gatePassed
+    ? zh
+      ? "通过"
+      : "PASS"
+    : zh
+      ? "未通过"
+      : "FAIL";
+
+  const lines: string[] = [
+    zh
+      ? `# LLMCheck 中转站审计与取证报告 — ${detail.targetName}`
+      : `# LLMCheck Audit Report — ${detail.targetName}`,
+    "",
+    `- **${zh ? "报告编号" : "Run ID"}**: \`${detail.id}\``,
+    `- **${zh ? "任务状态" : "Status"}**: \`${reportStatusLabel(detail.status, locale)}\` | **${zh ? "综合评级" : "Grade"}**: **${s.grade} (${s.overall}/100)** | **${zh ? "质量门禁" : "Gate"}**: ${gateText}`,
+    `- **${zh ? "评分标准" : "Standard Rubric"}**: ${rubricLabel} (\`${detail.rubricId}@${detail.rubricVersion}\`) | **${zh ? "抓包模式" : "Trace Mode"}**: ${reportStatusLabel(detail.traceMode, locale)} | **${zh ? "波动用例" : "Flaky Cases"}**: ${detail.caseFlaky}`,
+    `- **${zh ? "被测模型" : "Models"}**: ${detail.models.join(", ")}`,
+    `- **${zh ? "测试协议" : "Protocols"}**: ${detail.protocols.join(", ")}`,
+    `- **${zh ? "估算费用" : "Estimated Cost"}**: \\$${detail.estimatedCostUsd.toFixed(4)} / \\$${detail.budgetLimitUsd.toFixed(2)} (${detail.totalInputTokens} ${zh ? "输入" : "in"} / ${detail.totalOutputTokens} ${zh ? "输出" : "out"} tokens)`,
+    "",
+    zh ? "## 多维评分卡" : "## Four-Dimension Scorecard",
+    "",
+    zh
+      ? "| 评估维度 | 得分 | 通过 / 总测试 |"
+      : "| Dimension | Score | Passed / Tested |",
+    "| :--- | :---: | :---: |",
+    `| ${zh ? "稳定性" : "Stability"} | ${s.stability.testedCount > 0 ? s.stability.score : "—"} | ${s.stability.passedCount}/${s.stability.testedCount} |`,
+    `| ${zh ? "协议与流式合规" : "Protocol Compliance"} | ${s.protocolCompliance.testedCount > 0 ? s.protocolCompliance.score : "—"} | ${s.protocolCompliance.passedCount}/${s.protocolCompliance.testedCount} |`,
+    `| ${zh ? "计费与缓存完整性" : "Billing & Cache Integrity"} | ${s.billingIntegrity.testedCount > 0 ? s.billingIntegrity.score : "—"} | ${s.billingIntegrity.passedCount}/${s.billingIntegrity.testedCount} |`,
+    `| ${zh ? "模型真伪校验" : "Model Authenticity"} | ${s.modelAuthenticity.testedCount > 0 ? s.modelAuthenticity.score : "—"} | ${s.modelAuthenticity.passedCount}/${s.modelAuthenticity.testedCount} |`,
+    ...(s.modelQuality && s.modelQuality.testedCount > 0
+      ? [
+          `| ${zh ? "模型能力评测" : "Model Quality & Capability"} | ${s.modelQuality.score} | ${s.modelQuality.passedCount}/${s.modelQuality.testedCount} |`,
+        ]
+      : []),
+    ...(s.safetyAlignment && s.safetyAlignment.testedCount > 0
+      ? [
+          `| ${zh ? "安全与对齐" : "Safety & Alignment"} | ${s.safetyAlignment.score} | ${s.safetyAlignment.passedCount}/${s.safetyAlignment.testedCount} |`,
+        ]
+      : []),
+    "",
+  ];
+
+  for (const table of compatibilityTables(detail.cases, detail.protocols)) {
+    lines.push(
+      `## ${table.title}`,
+      "",
+      table.note,
+      "",
+      `| ${table.headers.join(" | ")} |`,
+      `|${" --- |".repeat(table.headers.length)}`,
+      ...table.rows.map(
+        (row) =>
+          `| ${row
+            .map((cell) => cell.replaceAll("|", "\\|").replace(/[\r\n]+/g, " "))
+            .join(" | ")} |`,
+      ),
+      "",
+    );
+  }
+
+  if (
+    (detail.ttftDistribution && detail.ttftDistribution.count > 0) ||
+    detail.economics
+  ) {
+    lines.push(
+      zh
+        ? "## 延迟分布、KV 缓存与成本效益"
+        : "## Latency, KV Cache & Economics",
+      "",
+    );
+    if (detail.ttftDistribution && detail.ttftDistribution.count > 0) {
+      const d = detail.ttftDistribution;
+      lines.push(
+        `- **${zh ? "首字延迟 TTFT 分布" : "TTFT Distribution"}** (n=${d.count}): min=${d.minMs ?? "-"}ms | P50=${d.p50Ms ?? "-"}ms | P90=${d.p90Ms ?? "-"}ms | P95=${d.p95Ms ?? "-"}ms | P99=${d.p99Ms ?? "-"}ms | max=${d.maxMs ?? "-"}ms | stddev=${d.stddevMs ?? "-"}ms`,
+      );
+    }
+    if (detail.ttfcDistribution && detail.ttfcDistribution.count > 0) {
+      const c = detail.ttfcDistribution;
+      lines.push(
+        `- **${zh ? "首可见正文延迟 TTFC 分布" : "TTFC Distribution"}** (n=${c.count}): P50=${c.p50Ms ?? "-"}ms | P95=${c.p95Ms ?? "-"}ms | max=${c.maxMs ?? "-"}ms`,
+      );
+    }
+    if (detail.economics) {
+      const e = detail.economics;
+      lines.push(
+        zh
+          ? `- **成本与吞吐**：有效输出单价 \\$${e.effectiveUsdPer1MOutput ?? "-"}/百万词元 | 输出速度 ${e.avgDecodeTps ?? e.avgE2eTps ?? "-"} 词元/秒 | Prefill ${e.avgPrefillTps ?? "-"} | TPOT ${e.avgTpotMs ?? "-"}ms | 性价比 ${e.tpsPerUsd ?? "-"} TPS/\\$`
+          : `- **Economics**: Effective \\$${e.effectiveUsdPer1MOutput ?? "-"}/1M output tok | Avg Decode TPS=${e.avgDecodeTps ?? e.avgE2eTps ?? "-"} | Prefill=${e.avgPrefillTps ?? "-"} | TPOT=${e.avgTpotMs ?? "-"}ms | TPS/\\$=${e.tpsPerUsd ?? "-"}`,
+      );
+      lines.push(
+        zh
+          ? `- **KV 缓存效率**：命中率 ${e.cacheHitRatePct !== undefined ? `${e.cacheHitRatePct}%` : "0%"} | 缓存命中读 ${(e.totalCacheReadTokens ?? 0).toLocaleString()} | 缓存写入 ${(e.totalCacheCreationTokens ?? 0).toLocaleString()} | 估算缓存节省 ${e.cacheSavingsPct ?? 0}%${e.cacheSpeedupRatio ? ` | 冷热加速 ${e.cacheSpeedupRatio}x` : ""}`
+          : `- **KV Cache**: Hit Rate=${e.cacheHitRatePct !== undefined ? `${e.cacheHitRatePct}%` : "0%"} | Cache Read=${(e.totalCacheReadTokens ?? 0).toLocaleString()} | Cache Write=${(e.totalCacheCreationTokens ?? 0).toLocaleString()} | Cache Savings=${e.cacheSavingsPct ?? 0}%${e.cacheSpeedupRatio ? ` | Speedup=${e.cacheSpeedupRatio}x` : ""}`,
+      );
+    }
+    lines.push("");
+  }
+
+  const allDiagnostics = detail.cases.flatMap((c) =>
+    (c.diagnostics ?? []).map((d) => ({ caseId: c.caseId, diag: d })),
+  );
+  if (allDiagnostics.length > 0) {
+    lines.push(
+      zh ? "## 失败根因归属" : "## Error Root-Cause Attribution",
+      "",
+      zh
+        ? "| 用例 | 阶段 | 分类 | 责任方 | 原因 | 修复建议 |"
+        : "| Case | Stage | Category | Owner | Why | Remediation |",
+      "| :--- | :--- | :--- | :--- | :--- | :--- |",
+    );
+    for (const { caseId, diag } of allDiagnostics.slice(0, 20)) {
+      lines.push(
+        `| \`${caseId}\` | \`${diag.stage}\` | \`${diag.category}\` | \`${diag.owner}\` | ${diag.why.replace(/\|/g, "/")} | ${diag.remediation.replace(/\|/g, "/")} |`,
+      );
+    }
+    lines.push("");
+  }
+
+  if (detail.fingerprintReports.length > 0) {
+    lines.push(
+      zh ? "## 模型真伪取证详情" : "## Model Authenticity Forensics",
+      "",
+    );
+    for (const fp of detail.fingerprintReports) {
+      lines.push(
+        `### ${fp.claimedModel} (\`${fp.protocol}\`) — **${reportVerdictLabel(fp.verdict, locale)}** (${fp.authenticityScore}/100, ${zh ? "置信度" : "conf"} ${(fp.confidence * 100).toFixed(0)}%)`,
+      );
+      if (fp.flags.length > 0) {
+        lines.push(
+          `- **${zh ? "异常标记" : "Flags"}**: ${fp.flags.join(", ")}`,
+        );
+      }
+      if (fp.topCandidates.length > 0) {
+        lines.push(
+          `- **${zh ? "最接近候选模型 (JSD)" : "Closest Models (JSD)"}**: ${fp.topCandidates.map((c) => `${c.modelId} (JSD=${c.jsdDistance})`).join(", ")}`,
+        );
+      }
+      for (const layer of fp.layers) {
+        lines.push(
+          `- \`${reportLayerLabel(layer.layer, locale)}\` [${reportStatusLabel(layer.status, locale)}]: ${layer.summary}`,
+        );
+      }
+      lines.push("");
+    }
+  }
+
+  lines.push(
+    zh ? "## 测试用例明细" : "## Case Results",
+    "",
+    zh
+      ? "| 规则 | 用例 | 协议 | 驱动 | 状态 | 尝试 | 耗时 | TTFT | 解码速度 |"
+      : "| Rule | Case | Protocol | Driver | Status | Attempts | Duration | TTFT | Decode TPS |",
+    "| :--- | :--- | :--- | :--- | :---: | :---: | ---: | ---: | ---: |",
+  );
+  for (const c of detail.cases) {
+    lines.push(
+      `| \`${c.ruleId ?? "-"}\` | ${localizeReportText(c.title, locale)} | \`${c.protocol}\` | \`${c.driver}\` | ${reportStatusLabel(c.status, locale)} | ${c.attempts ?? 1} | ${Math.round(c.durationMs)}ms | ${c.ttftMs !== undefined ? `${Math.round(c.ttftMs)}ms` : "-"} | ${c.waterfall?.decodeTps ?? c.tps ?? "-"} |`,
+    );
+  }
+  lines.push("");
+
+  const failedWithCurl = detail.cases.filter(
+    (c) =>
+      (c.status === "failed" || c.status === "error" || c.status === "flaky") &&
+      c.reproCurl,
+  );
+  if (failedWithCurl.length > 0) {
+    lines.push(
+      zh ? "## 脱敏复现命令" : "## Redacted Reproduction Commands",
+      "",
+    );
+    for (const c of failedWithCurl.slice(0, 8)) {
+      lines.push(
+        `### \`${c.caseId}\` (${reportStatusLabel(c.status, locale)})`,
+      );
+      lines.push("```bash");
+      lines.push(c.reproCurl!);
+      lines.push("```", "");
+    }
+  }
+
+  return lines.join("\n");
+}

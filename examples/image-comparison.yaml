@@ -1,0 +1,24 @@
+# Example: Image generation comparison via OpenAI SDK (/v1/images/generations)
+# Preview without credentials: bun run cli run.config examples/image-comparison.yaml --dry-run
+# Replace baseUrl, models, and set IMAGE_TEST_KEY before running live.
+baseUrl: "https://api.example-relay.com"
+apiKey: env:IMAGE_TEST_KEY
+models: [gpt-image-2.6-flare, gpt-image-2.6-sunburst]
+protocols: [openai-chat]
+drivers: [openai-sdk]
+suites: [multimodal]
+traceMode: compact
+concurrency: 2
+flakeRetries: 0
+budget: { maxUsd: 2, maxTokens: 80000, timeoutMs: 900000 }
+qualityGate: { maxFailedCases: 0 }
+multimodal:
+  modalities: [image-gen]
+  imageGeneration:
+    size: 1024x1024
+    quality: medium
+    repeats: 2
+    timeoutMs: 180000
+    prompts:
+      - "设计一张正方形中国茶饮广告海报。顶部大标题逐字写「山间春茶」，底部一行小字逐字写「限时尝鲜 19.9元」。不要引号和其他文字。中央是一只透明玻璃杯，杯中淡绿茶汤与三块清晰可数的方冰，杯外凝结水珠。背景为浅米色、远山剪影和留白，右下角一片茶叶。高端商业摄影与印刷排版，文字不得遮挡杯子。"
+      - "Square editorial macro product photograph, no text or logos. One brushed silver mechanical wristwatch with a dark green dial, cream baton indices, exactly two gold hands showing 10:10, one crown at 3 o’clock, no subdials and no numerals. Brown leather strap with fine white stitching. Resting diagonally on black volcanic stone, a single curl of fresh orange peel to its left. Raking sunlight from the upper left, coherent contact shadows, sharply resolved metal grain and restrained reflections on the crystal. Entire watch case visible."

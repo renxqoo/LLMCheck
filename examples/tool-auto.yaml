@@ -1,0 +1,44 @@
+# Example: Multi-model configurable conversation & automatic tool-calling across Chat and Responses
+# Preview without credentials: bun run cli run.config examples/tool-auto.yaml --dry-run
+# Replace baseUrl and models for your target relay before running live.
+baseUrl: "https://api.example-relay.com"
+apiKey: env:RELAY_API_KEY
+models: [gemini-4-neon, gemini-4-carbon, gemini-4-hydrogen]
+protocols: [openai-chat, openai-responses]
+drivers: [openai-sdk]
+suites: [scenario]
+concurrency: 3
+traceMode: full
+budget: { maxUsd: 5, maxTokens: 100000, timeoutMs: 600000 }
+modelParams: { maxTokens: 768 }
+qualityGate: { maxFailedCases: 0 }
+scenarios:
+  timeoutMs: 180000
+  tools:
+    - name: store_hours
+      description: Look up opening hours for a store by store ID.
+      parameters:
+        type: object
+        properties: { store_id: { type: string } }
+        required: [store_id]
+        additionalProperties: false
+    - name: parcel_pickup
+      description: Return the current private pickup code for a parcel by its parcel ID.
+      parameters:
+        type: object
+        properties: { parcel_id: { type: string } }
+        required: [parcel_id]
+        additionalProperties: false
+  cases:
+    - id: lookup
+      prompt: 我的包裹 PX-742 当前的取件码是多少？只回复取件码，不要加其他文字。
+      streams: [false, true]
+      toolChoice: auto
+      calls:
+        - name: parcel_pickup
+          arguments: { parcel_id: PX-742 }
+          output: '{"pickup_code":"{{code}}"}'
+      expectedText: "{{code}}"
+    - id: provided
+      prompt: 短信写着“包裹 PX-742 取件码为 582914”。请从这条短信中提取取件码，只回复这六位数字。
+      expectedText: "582914"

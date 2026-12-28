@@ -1,0 +1,77 @@
+# Example: Multi-model, 4-protocol, 3-thinking-mode & Pi 30-step compatibility matrix
+# Preview without credentials: bun run cli run.config examples/gpt6-compat.yaml --dry-run
+# Replace baseUrl and models for your target relay before running live.
+baseUrl: "https://api.example-relay.com"
+apiKey: env:RELAY_API_KEY
+models:
+  [
+    gpt-6-luna,
+    gpt-6.3-astra,
+    gpt-6.2-astra,
+    gpt-6.2-sol,
+    gpt-6.1-sol,
+    gpt-6.1-terra,
+    gpt-6-astra,
+    gpt-6-sol,
+  ]
+protocols: [openai-chat, openai-responses, anthropic-messages, gemini-generate]
+drivers: [raw, pi-agent]
+suites: [scenario, long-task]
+concurrency: 6
+flakeRetries: 0
+traceMode: compact
+budget: { maxUsd: 5, maxTokens: 500000, timeoutMs: 1200000 }
+qualityGate: { maxFailedCases: 0 }
+modelParams: { maxTokens: 1536 }
+thinking: { highEffort: medium, budgetTokens: 1024 }
+longTask:
+  templates: [cursor-chain]
+  steps: 30
+  stepTimeoutMs: 65000
+scenarios:
+  timeoutMs: 65000
+  tools:
+    - name: find_parcel
+      description: Fetch parcel_id for an order number.
+      parameters:
+        type: object
+        properties: { order_id: { type: string } }
+        required: [order_id]
+        additionalProperties: false
+    - name: pickup_code
+      description: Fetch the current pickup code for a parcel_id.
+      parameters:
+        type: object
+        properties: { parcel_id: { type: string } }
+        required: [parcel_id]
+        additionalProperties: false
+  cases:
+    - id: math
+      thinkingModes: [default, enabled, disabled]
+      useTools: false
+      prompt: A warehouse got 23 boxes of 184 parts each, then shipped 37 individual parts. How many parts remain? Output only the integer in decimal, no commas or words.
+      expectedText: "4195"
+    - id: parcel
+      streams: [true]
+      thinkingModes: [default, enabled, disabled]
+      prompt: For order A127, call find_parcel with order_id A127 once. Then use the parcel_id returned by that tool to call pickup_code once. After its result, reply with only the exact pickup code, without any other text. Make one call per turn, never guess a value.
+      calls:
+        - name: find_parcel
+          arguments: { order_id: A127 }
+          output: '{"parcel_id":"P{{code}}"}'
+        - name: pickup_code
+          arguments: { parcel_id: "P{{code}}" }
+          output: '{"code":"VX{{receipt}}"}'
+      expectedText: "VX{{receipt}}"
+    - id: parcel-chat-json
+      protocols: [openai-chat]
+      thinkingModes: [enabled, disabled]
+      prompt: For order A127, call find_parcel with order_id A127 once. Then use the parcel_id returned by that tool to call pickup_code once. After its result, reply with only the exact pickup code, without any other text. Make one call per turn, never guess a value.
+      calls:
+        - name: find_parcel
+          arguments: { order_id: A127 }
+          output: '{"parcel_id":"P{{code}}"}'
+        - name: pickup_code
+          arguments: { parcel_id: "P{{code}}" }
+          output: '{"code":"VX{{receipt}}"}'
+      expectedText: "VX{{receipt}}"

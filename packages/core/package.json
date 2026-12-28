@@ -1,0 +1,28 @@
+{
+  "name": "@llmcheck/core",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "LLMCheck audit orchestration engine, SQLite storage, scoring, reporting, alerts, and toolkit commands.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/renxqoo/llmcheck.git",
+    "directory": "packages/core"
+  },
+  "exports": {
+    ".": "./src/index.ts",
+    "./testing": "./src/testing/faulty-relay-mock.ts"
+  },
+  "dependencies": {
+    "@llmcheck/spec": "workspace:*",
+    "@llmcheck/wire-proxy": "workspace:*",
+    "@llmcheck/protocols": "workspace:*",
+    "@llmcheck/drivers": "workspace:*",
+    "@llmcheck/fingerprint": "workspace:*",
+    "@llmcheck/suites": "workspace:*",
+    "@llmcheck/test-fixtures": "workspace:*",
+    "@renxqoo/toolkit": "^0.1.0",
+    "zod": "^4.0.0"
+  }
+}

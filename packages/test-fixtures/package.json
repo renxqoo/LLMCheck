@@ -1,0 +1,20 @@
+{
+  "name": "@llmcheck/test-fixtures",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Zero-dependency local FaultyRelayMockServer simulating 21 relay fault modes for offline verification.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/renxqoo/llmcheck.git",
+    "directory": "packages/test-fixtures"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@llmcheck/fingerprint": "workspace:*",
+    "@llmcheck/protocols": "workspace:*"
+  }
+}

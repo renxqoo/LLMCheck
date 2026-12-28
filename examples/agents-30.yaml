@@ -1,0 +1,15 @@
+# Example: 30-step multi-Agent SDK long-task verification
+# Preview without credentials: bun run cli run.config examples/agents-30.yaml --dry-run
+# Replace baseUrl and models for your target relay before running live.
+baseUrl: "https://api.example-relay.com"
+apiKey: env:RELAY_API_KEY
+models: [gpt-6.3-astra]
+protocols: [openai-responses, anthropic-messages]
+drivers: [codex-sdk, claude-agent-sdk, pi-agent]
+suites: [long-task]
+longTask: { templates: [cursor-chain], steps: 30, stepTimeoutMs: 65000 }
+thinking: { highEffort: medium, budgetTokens: 1024 }
+concurrency: 1
+budget: { maxUsd: 5, maxTokens: 1000000, timeoutMs: 1800000 }
+flakeRetries: 0
+qualityGate: { maxFailedCases: 0 }

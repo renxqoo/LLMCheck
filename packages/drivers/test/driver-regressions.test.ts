@@ -1,0 +1,391 @@
+import {
+  chmodSync,
+  mkdirSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, spyOn, test } from "bun:test";
+import { mergeUsage as protocolMergeUsage } from "@llmcheck/protocols";
+import {
+  CodeBuddySdkDriver,
+  DriverRegistry,
+  mergeUsage,
+  OpenAiSdkDriver,
+  PiAgentDriver,
+  readSdkEvents,
+  type DriverExecutionContext,
+  type ExecutionDriver,
+} from "../src/index.ts";
+
+function makeBaseContext(
+  overrides: Partial<DriverExecutionContext> = {},
+): DriverExecutionContext {
+  return {
+    runId: "run_reg",
+    caseId: "case_reg",
+    protocol: "openai-chat",
+    proxyBaseUrl: "http://127.0.0.1:4567",
+    apiKey: "sk-test-secret",
+    model: "gpt-5",
+    signal: new AbortController().signal,
+    ...overrides,
+  };
+}
+
+describe("@llmcheck/drivers bugfix regressions", () => {
+  test("Bug 1: OpenAI streaming TTFT ignores leading empty metadata chunks (content: '' / null)", async () => {
+    const delayMs = 80;
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch() {
+        const encoder = new TextEncoder();
+        const stream = new ReadableStream({
+          async start(controller) {
+            const send = (payload: unknown) => {
+              controller.enqueue(
+                encoder.encode(`data: ${JSON.stringify(payload)}\n\n`),
+              );
+            };
+            const base = {
+              id: "chatcmpl-ttft",
+              object: "chat.completion.chunk",
+              created: 1,
+              model: "gpt-5",
+            };
+            // Empty role/metadata frames before any actual token output
+            send({
+              ...base,
+              choices: [
+                {
+                  index: 0,
+                  delta: { role: "assistant", content: "" },
+                  finish_reason: null,
+                },
+              ],
+            });
+            send({
+              ...base,
+              choices: [
+                {
+                  index: 0,
+                  delta: { content: null },
+                  finish_reason: null,
+                },
+              ],
+            });
+
+            await Bun.sleep(delayMs);
+
+            send({
+              ...base,
+              choices: [
+                {
+                  index: 0,
+                  delta: { content: "Hi" },
+                  finish_reason: null,
+                },
+              ],
+            });
+            send({
+              ...base,
+              choices: [
+                {
+                  index: 0,
+                  delta: {},
+                  finish_reason: "stop",
+                },
+              ],
+            });
+            controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+            controller.close();
+          },
+        });
+        return new Response(stream, {
+          headers: { "content-type": "text/event-stream" },
+        });
+      },
+    });
+
+    try {
+      const res = await new OpenAiSdkDriver().executePrompt(
+        makeBaseContext({
+          protocol: "openai-chat",
+          proxyBaseUrl: server.url.origin,
+        }),
+        {
+          protocol: "openai-chat",
+          model: "gpt-5",
+          stream: true,
+          messages: [{ role: "user", content: "Say Hi" }],
+        },
+      );
+      expect(res.ok).toBe(true);
+      expect(res.text).toBe("Hi");
+      expect(res.ttftMs).toBeDefined();
+      expect(res.ttftMs!).toBeGreaterThanOrEqual(65);
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("Bug 2: PiAgentDriver.executePrompt safely handles malformed argumentsRaw in multi-turn history", async () => {
+    let capturedContext: Record<string, unknown> | undefined;
+    const driver = new PiAgentDriver(async (pkg) => {
+      if (pkg !== "@mariozechner/pi-ai") return null;
+      return {
+        complete: async (
+          _model: Record<string, unknown>,
+          context: Record<string, unknown>,
+        ) => {
+          capturedContext = context;
+          return {
+            content: [{ type: "text", text: "Recovered cleanly" }],
+            usage: { input: 10, output: 3, total: 13 },
+          };
+        },
+      };
+    });
+
+    const res = await driver.executePrompt(makeBaseContext(), {
+      protocol: "openai-chat",
+      model: "gpt-5",
+      messages: [
+        { role: "user", content: "Run tools" },
+        {
+          role: "assistant",
+          content: "",
+          toolCalls: [
+            {
+              id: "call_bad",
+              name: "broken_tool",
+              argumentsRaw: "{broken",
+              jsonValid: false,
+            },
+            {
+              id: "call_ok",
+              name: "good_tool",
+              argumentsRaw: '{"city":"Tokyo"}',
+              jsonValid: true,
+            },
+          ],
+        },
+        {
+          role: "tool",
+          toolCallId: "call_bad",
+          toolName: "broken_tool",
+          content: '{"error":"bad args"}',
+        },
+        {
+          role: "tool",
+          toolCallId: "call_ok",
+          toolName: "good_tool",
+          content: '{"temp":22}',
+        },
+      ],
+    });
+
+    expect(res.ok).toBe(true);
+    expect(res.text).toBe("Recovered cleanly");
+    const messages = capturedContext?.messages as Array<{
+      role: string;
+      content: Array<{ type: string; id?: string; arguments?: unknown }>;
+    }>;
+    const assistantMsg = messages.find((m) => m.role === "assistant");
+    const badCall = assistantMsg?.content.find(
+      (b) => b.type === "toolCall" && b.id === "call_bad",
+    );
+    const okCall = assistantMsg?.content.find(
+      (b) => b.type === "toolCall" && b.id === "call_ok",
+    );
+    expect(badCall?.arguments).toEqual({});
+    expect(okCall?.arguments).toEqual({ city: "Tokyo" });
+  });
+
+  test("Bug 3: CodeBuddySdkDriver CLI fallback injects CODEBUDDY_CONFIG_DIR and CODEBUDDY_API_KEY", async () => {
+    const outerTmp = join(
+      tmpdir(),
+      `rp-cb-cli-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    );
+    mkdirSync(outerTmp, { recursive: true });
+    const canonicalTmp = realpathSync(outerTmp);
+    const binDir = join(canonicalTmp, "bin");
+    const sandboxesDir = join(canonicalTmp, "sandboxes");
+    mkdirSync(binDir, { recursive: true });
+    mkdirSync(sandboxesDir, { recursive: true });
+
+    const fakeBin = join(binDir, "codebuddy");
+    writeFileSync(
+      fakeBin,
+      [
+        "#!/bin/sh",
+        'MODELS_EXISTS="no"',
+        'if [ -n "$CODEBUDDY_CONFIG_DIR" ] && [ -f "$CODEBUDDY_CONFIG_DIR/models.json" ]; then MODELS_EXISTS="yes"; fi',
+        'printf \'{"configDir":"%s","apiKey":"%s","disableTraffic":"%s","cwd":"%s","modelsExists":"%s"}\\n\' \\',
+        '  "$CODEBUDDY_CONFIG_DIR" \\',
+        '  "$CODEBUDDY_API_KEY" \\',
+        '  "$CODEBUDDY_DISABLE_NONESSENTIAL_TRAFFIC" \\',
+        '  "$(pwd)" \\',
+        '  "$MODELS_EXISTS"',
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    chmodSync(fakeBin, 0o755);
+
+    const whichSpy = spyOn(Bun, "which").mockImplementation((cmd) =>
+      cmd === "codebuddy" ? fakeBin : null,
+    );
+    try {
+      const driver = new CodeBuddySdkDriver(async () => null);
+      const res = await driver.executeLongTask(
+        makeBaseContext({
+          sandboxesDir,
+          proxyBaseUrl: "http://127.0.0.1:18080",
+        }),
+        {
+          template: "long-output",
+          steps: 1,
+          contextPressureTokens: 0,
+          thinkingEnabled: false,
+          thinkingEffort: "none",
+          thinkingBudgetTokens: 1024,
+          stepTimeoutMs: 5000,
+        },
+      );
+
+      expect(res.stepsExecuted).toBe(1);
+      expect(res.steps[0]?.action).toBe("codebuddy_cli_headless");
+      expect(res.steps[0]?.ok).toBe(true);
+
+      const output = res.artifact?.turns[0]?.content ?? "";
+      const observed = JSON.parse(output) as {
+        configDir: string;
+        apiKey: string;
+        disableTraffic: string;
+        cwd: string;
+        modelsExists: string;
+      };
+      expect(observed.cwd.startsWith(sandboxesDir)).toBe(true);
+      expect(observed.configDir).toBe(join(observed.cwd, ".codebuddy"));
+      expect(observed.apiKey).toBe("lc-proxy-managed");
+      expect(observed.disableTraffic).toBe("1");
+      expect(observed.modelsExists).toBe("yes");
+    } finally {
+      whichSpy.mockRestore();
+      rmSync(outerTmp, { recursive: true, force: true });
+    }
+  });
+
+  test("readSdkEvents measures TTFT at first non-empty output frame rather than empty metadata", async () => {
+    async function* syntheticEvents() {
+      yield {
+        id: "chatcmpl-direct",
+        object: "chat.completion.chunk",
+        created: 1,
+        model: "gpt-5",
+        choices: [
+          {
+            index: 0,
+            delta: { role: "assistant", content: "" },
+            finish_reason: null,
+          },
+        ],
+      };
+      await Bun.sleep(60);
+      yield {
+        id: "chatcmpl-direct",
+        object: "chat.completion.chunk",
+        created: 1,
+        model: "gpt-5",
+        choices: [
+          {
+            index: 0,
+            delta: { content: "Hi" },
+            finish_reason: null,
+          },
+        ],
+      };
+      yield {
+        id: "chatcmpl-direct",
+        object: "chat.completion.chunk",
+        created: 1,
+        model: "gpt-5",
+        choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+      };
+    }
+
+    const startedAt = performance.now();
+    const res = await readSdkEvents(
+      syntheticEvents(),
+      makeBaseContext({ protocol: "openai-chat" }),
+      startedAt,
+    );
+    expect(res.ok).toBe(true);
+    expect(res.text).toBe("Hi");
+    expect(res.ttftMs).toBeDefined();
+    expect(res.ttftMs!).toBeGreaterThanOrEqual(50);
+  });
+
+  test("DriverRegistry.register() supports extending and overriding drivers while preserving defaults", async () => {
+    const registry = new DriverRegistry({ optionalLoader: async () => null });
+    const initialCount = registry.all().length;
+    expect(initialCount).toBeGreaterThanOrEqual(8);
+
+    const customDriver: ExecutionDriver = {
+      id: "pi-agent",
+      kind: "agent-sdk",
+      supportedProtocols: ["openai-chat"],
+      async checkAvailability() {
+        return {
+          id: "pi-agent",
+          kind: "agent-sdk",
+          available: true,
+          version: "custom-override-1.0",
+          supportedProtocols: ["openai-chat"],
+        };
+      },
+      async executePrompt(ctx) {
+        return {
+          protocol: ctx.protocol,
+          statusCode: 200,
+          ok: true,
+          text: "from-registered-driver",
+          toolCalls: [],
+          usage: {},
+          rawBodyText: "from-registered-driver",
+          headers: {},
+          totalMs: 1,
+          aborted: false,
+        };
+      },
+    };
+
+    registry.register(customDriver);
+    expect(registry.all().length).toBe(initialCount);
+    expect(registry.get("pi-agent")).toBe(customDriver);
+
+    const avail = await registry.listAvailability();
+    const piAvail = avail.find((a) => a.id === "pi-agent");
+    expect(piAvail).toMatchObject({
+      available: true,
+      version: "custom-override-1.0",
+      supportedProtocols: ["openai-chat"],
+    });
+
+    const resp = await registry
+      .get("pi-agent")
+      .executePrompt(makeBaseContext(), {
+        protocol: "openai-chat",
+        model: "gpt-5",
+        messages: [{ role: "user", content: "ping" }],
+      });
+    expect(resp.text).toBe("from-registered-driver");
+  });
+
+  test("re-exports canonical mergeUsage directly from @llmcheck/protocols", () => {
+    expect(mergeUsage).toBe(protocolMergeUsage);
+  });
+});

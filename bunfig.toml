@@ -1,0 +1,7 @@
+[test]
+root = "."
+timeout = 30000
+preload = []
+
+[install]
+exact = false

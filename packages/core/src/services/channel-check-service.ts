@@ -1,0 +1,365 @@
+import { randomUUID } from "node:crypto";
+import type { DriverAvailability } from "@llmcheck/drivers";
+import {
+  ChannelCheckSchema,
+  LLMCheckError,
+  type ChannelCheckInput,
+  type ChannelCheckLevel,
+  type ChannelReport,
+  type ChannelReportStatus,
+  type CheckSample,
+  type PlannedRun,
+  type RunDetail,
+  type RunPlanInput,
+  type TargetSummary,
+} from "@llmcheck/spec";
+import {
+  channelPlan,
+  rankChannels,
+  recordCheck,
+} from "./channel-check-scoring.ts";
+import type { RunHandle } from "./run-orchestrator.ts";
+
+export { channelPlan, rankChannels, recordCheck };
+
+export interface ChannelCheckEnginePort {
+  listTargets(): TargetSummary[];
+  listDrivers(): Promise<DriverAvailability[]>;
+  plan(input: RunPlanInput): Promise<PlannedRun>;
+  startRun(
+    input: RunPlanInput,
+    opts?: { allowEnvRefs?: boolean },
+  ): Promise<RunHandle>;
+  getRun(runId: string): RunDetail | null;
+}
+
+export interface ChannelCheckPlanPreview {
+  readonly runs: number;
+  readonly cases: number;
+  readonly budget: number;
+}
+
+export interface ChannelReportSummary {
+  readonly id: string;
+  readonly status: ChannelReportStatus;
+  readonly createdAt: string;
+  readonly level: ChannelCheckLevel;
+}
+
+export interface ChannelCheckServiceOptions {
+  readonly allowEnvRefs?: boolean;
+  readonly maxConcurrentBatches?: number;
+  readonly maxRetainedBatches?: number;
+}
+
+interface ActiveChannelBatch {
+  readonly report: ChannelReport;
+  readonly handles: Set<RunHandle>;
+  done: Promise<void>;
+}
+
+const DEFAULT_MAX_CONCURRENT_BATCHES = 2;
+const DEFAULT_MAX_RETAINED_BATCHES = 32;
+const DEFAULT_PER_WAVE_CONCURRENCY = 2;
+
+async function watchProgress(
+  handle: RunHandle,
+  sample: CheckSample,
+): Promise<void> {
+  let current = "";
+  for await (const event of handle.events) {
+    if (event.type === "case.started") {
+      current = event.title;
+      sample.progress = current;
+    }
+    if (event.type === "step.completed") {
+      sample.progress = `${current} · ${event.stepIndex + 1}/${event.totalSteps} 轮`;
+    }
+    if (event.type === "budget.updated") {
+      sample.usd = event.estimatedCostUsd;
+    }
+    if (event.type === "case.finished") {
+      if (event.result.status === "passed") sample.passed++;
+      if (event.result.status === "warning") sample.warnings++;
+      if (event.result.status === "failed" || event.result.status === "error") {
+        sample.failures++;
+      }
+    }
+  }
+}
+
+export class ChannelCheckService {
+  private readonly batches = new Map<string, ActiveChannelBatch>();
+  private readonly allowEnvRefs: boolean;
+  private readonly maxConcurrentBatches: number;
+  private readonly maxRetainedBatches: number;
+  private activeBatchSlots = 0;
+  private closed = false;
+
+  constructor(
+    private readonly engine: ChannelCheckEnginePort,
+    options: ChannelCheckServiceOptions = {},
+  ) {
+    this.allowEnvRefs = options.allowEnvRefs ?? false;
+    this.maxConcurrentBatches =
+      options.maxConcurrentBatches ?? DEFAULT_MAX_CONCURRENT_BATCHES;
+    this.maxRetainedBatches =
+      options.maxRetainedBatches ?? DEFAULT_MAX_RETAINED_BATCHES;
+  }
+
+  async plan(body: unknown): Promise<ChannelCheckPlanPreview> {
+    const input = ChannelCheckSchema.parse(body);
+    const { perRun } = await this.validateAndPlan(input);
+    const runs = input.connections.length * input.rounds * input.models.length;
+    return {
+      runs,
+      cases: runs * perRun.caseCount,
+      budget: input.maxUsd * runs,
+    };
+  }
+
+  async start(
+    body: unknown,
+    opts?: { allowEnvRefs?: boolean },
+  ): Promise<ChannelReport> {
+    if (this.closed) {
+      throw new LLMCheckError("CANCELLED", "Channel check service is closed");
+    }
+    const input = ChannelCheckSchema.parse(body);
+    const saved = this.validateTargetsSync(input);
+
+    // Reserve concurrency slot synchronously BEFORE any `await` to eliminate
+    // race windows where concurrent requests slip past `maxConcurrentBatches`.
+    if (this.activeBatchSlots >= this.maxConcurrentBatches) {
+      throw new LLMCheckError(
+        "RATE_LIMITED",
+        this.maxConcurrentBatches === 2
+          ? "Two checks are already running"
+          : `Maximum concurrent checks (${this.maxConcurrentBatches}) reached`,
+      );
+    }
+    this.activeBatchSlots += 1;
+
+    let perRun: PlannedRun;
+    try {
+      const validated = await this.validateAndPlan(input, saved);
+      if (this.closed) {
+        throw new LLMCheckError("CANCELLED", "Channel check service is closed");
+      }
+      perRun = validated.perRun;
+    } catch (err) {
+      this.activeBatchSlots = Math.max(0, this.activeBatchSlots - 1);
+      throw err;
+    }
+
+    this.evictFinishedBatches();
+
+    const id = randomUUID();
+    const samples: CheckSample[] = [];
+    const batch: ActiveChannelBatch = {
+      report: {
+        id,
+        createdAt: new Date().toISOString(),
+        status: "running",
+        level: input.level,
+        rounds: input.rounds,
+        samples,
+        rankings: [],
+      },
+      handles: new Set(),
+      done: Promise.resolve(),
+    };
+    this.batches.set(id, batch);
+
+    const allowEnvRefs = opts?.allowEnvRefs ?? this.allowEnvRefs;
+    const jobs: Array<() => Promise<void>> = [];
+
+    for (let round = 1; round <= input.rounds; round++) {
+      for (const model of input.models) {
+        for (const c of input.connections) {
+          const sample: CheckSample = {
+            channel: "targetName" in c ? c.targetName : "临时渠道",
+            model,
+            round,
+            state: "pending",
+            passed: 0,
+            total: perRun.caseCount,
+            failures: 0,
+            warnings: 0,
+            agents: [],
+            usd: 0,
+          };
+          samples.push(sample);
+          const isBatchCancelled = () => batch.report.status === "cancelled";
+          jobs.push(async () => {
+            if (isBatchCancelled()) {
+              sample.state = "cancelled";
+              return;
+            }
+            let handle: RunHandle | undefined;
+            try {
+              if ("targetName" in c) {
+                const initial = saved.find((t) => t.name === c.targetName)!;
+                const current = this.engine
+                  .listTargets()
+                  .find((t) => t.name === c.targetName);
+                if (
+                  current?.id !== initial.id ||
+                  current.updatedAt !== initial.updatedAt ||
+                  current.baseUrl !== initial.baseUrl
+                ) {
+                  throw new LLMCheckError(
+                    "TARGET_CONFLICT",
+                    "Channel changed during acceptance",
+                  );
+                }
+              }
+              sample.state = "running";
+              handle = await this.engine.startRun(
+                channelPlan(input, c, model),
+                { allowEnvRefs },
+              );
+              batch.handles.add(handle);
+              sample.runId = handle.runId;
+              if (isBatchCancelled()) {
+                await handle.cancel("Channel check cancelled");
+              }
+              await Promise.all([handle.done, watchProgress(handle, sample)]);
+              const detail = this.engine.getRun(handle.runId);
+              if (detail) {
+                recordCheck(sample, detail);
+              }
+            } catch (e) {
+              sample.state = "failed";
+              sample.reason =
+                e instanceof LLMCheckError ? e.code : "运行未完成";
+              sample.reasonCode =
+                e instanceof LLMCheckError ? e.code : "EXECUTION_FAILED";
+            } finally {
+              delete sample.progress;
+              if (handle) batch.handles.delete(handle);
+            }
+          });
+        }
+      }
+    }
+
+    batch.done = (async () => {
+      try {
+        for (let i = 0; i < jobs.length && batch.report.status === "running";) {
+          const size = Math.min(
+            DEFAULT_PER_WAVE_CONCURRENCY,
+            input.connections.length - (i % input.connections.length),
+          );
+          await Promise.all(jobs.slice(i, i + size).map((job) => job()));
+          i += size;
+        }
+        if (batch.report.status === "running") {
+          batch.report.status = "completed";
+        }
+      } finally {
+        this.activeBatchSlots = Math.max(0, this.activeBatchSlots - 1);
+      }
+    })();
+
+    return this.report(id);
+  }
+
+  report(id: string): ChannelReport {
+    return this.buildReport(this.find(id).report);
+  }
+
+  async cancel(id: string): Promise<ChannelReport> {
+    const batch = this.find(id);
+    await this.cancelBatch(batch);
+    return this.buildReport(batch.report);
+  }
+
+  list(): ChannelReportSummary[] {
+    return [...this.batches.values()].reverse().map(({ report: r }) => ({
+      id: r.id,
+      status: r.status,
+      createdAt: r.createdAt,
+      level: r.level,
+    }));
+  }
+
+  async close(): Promise<void> {
+    this.closed = true;
+    const snapshot = [...this.batches.values()];
+    await Promise.all(snapshot.map((b) => this.cancelBatch(b)));
+    this.batches.clear();
+  }
+
+  private buildReport(r: ChannelReport): ChannelReport {
+    return { ...r, rankings: rankChannels(r.samples, r.rounds) };
+  }
+
+  private async cancelBatch(batch: ActiveChannelBatch): Promise<void> {
+    if (batch.report.status === "running") {
+      batch.report.status = "cancelled";
+      for (const s of batch.report.samples) {
+        if (s.state === "pending") s.state = "cancelled";
+      }
+      await Promise.allSettled(
+        [...batch.handles].map((h) => h.cancel("Channel check cancelled")),
+      );
+      await batch.done;
+    } else if (batch.report.status === "cancelled") {
+      await batch.done;
+    }
+  }
+
+  private find(id: string): ActiveChannelBatch {
+    const batch = this.batches.get(id);
+    if (!batch) {
+      throw new LLMCheckError("RUN_NOT_FOUND", "Channel check not found");
+    }
+    return batch;
+  }
+
+  private validateTargetsSync(input: ChannelCheckInput): TargetSummary[] {
+    const saved = this.engine.listTargets();
+    for (const c of input.connections) {
+      if ("targetName" in c && !saved.some((t) => t.name === c.targetName)) {
+        throw new LLMCheckError(
+          "TARGET_NOT_FOUND",
+          `Unknown target ${c.targetName}`,
+        );
+      }
+    }
+    return saved;
+  }
+
+  private async validateAndPlan(
+    input: ChannelCheckInput,
+    preloadedTargets?: TargetSummary[],
+  ): Promise<{ saved: TargetSummary[]; perRun: PlannedRun }> {
+    const saved = preloadedTargets ?? this.validateTargetsSync(input);
+    if (input.agents.length) {
+      const available = await this.engine.listDrivers();
+      for (const agent of input.agents) {
+        if (!available.some((d) => d.id === agent && d.available)) {
+          throw new LLMCheckError("DRIVER_UNAVAILABLE", `Missing ${agent}`);
+        }
+      }
+    }
+    const perRun = await this.engine.plan(
+      channelPlan(input, input.connections[0]!, input.models[0]!),
+    );
+    if (!perRun.caseCount) {
+      throw new LLMCheckError("VALIDATION_ERROR", "No cases selected");
+    }
+    return { saved, perRun };
+  }
+
+  private evictFinishedBatches(): void {
+    while (this.batches.size >= this.maxRetainedBatches) {
+      const old = [...this.batches.values()].find(
+        (b) => b.report.status !== "running",
+      );
+      if (!old) break;
+      this.batches.delete(old.report.id);
+    }
+  }
+}

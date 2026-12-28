@@ -1,0 +1,21 @@
+{
+  "name": "@llmcheck/protocols",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Protocol adapters, SSE parsers, tokenizers, pricing catalog, media validation, and latency waterfall diagnostics.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/renxqoo/llmcheck.git",
+    "directory": "packages/protocols"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@llmcheck/spec": "workspace:*",
+    "@llmcheck/wire-proxy": "workspace:*",
+    "gpt-tokenizer": "^4.1.2"
+  }
+}

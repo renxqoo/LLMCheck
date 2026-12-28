@@ -1,0 +1,404 @@
+import { effectiveInputTokens } from "@llmcheck/protocols";
+import {
+  CURSOR_PROTOCOL,
+  RunPlanInputSchema,
+  type ChannelCheckInput,
+  type ChannelConnection,
+  type ChannelRecommendation,
+  type CheckSample,
+  type ProtocolCheckBreakdown,
+  type ProtocolId,
+  type RunDetail,
+  type RunPlanInput,
+} from "@llmcheck/spec";
+
+export function channelPlan(
+  input: ChannelCheckInput,
+  connection: ChannelConnection,
+  model: string,
+): RunPlanInput {
+  const basic = input.level !== "agent";
+  const agent = input.agents.length > 0;
+  const tools = basic && input.level !== "quick";
+  const includeCache = basic && Boolean(input.includePromptCache);
+  const thinkingModes =
+    input.level === "thorough"
+      ? ["default", "enabled", "disabled"]
+      : ["default"];
+  const protocols = [
+    ...new Set([
+      ...(basic ? input.protocols : []),
+      ...input.agents.map((id) => CURSOR_PROTOCOL[id]),
+    ]),
+  ];
+  const scenarios = basic
+    ? {
+        timeoutMs: 65000,
+        tools: tools
+          ? [
+              {
+                name: "lookup",
+                description: "Retrieve a receipt for this order.",
+                parameters: {
+                  type: "object",
+                  properties: { order: { type: "string" } },
+                  required: ["order"],
+                  additionalProperties: false,
+                },
+              },
+            ]
+          : [],
+        cases: [
+          {
+            id: "answer",
+            useTools: false,
+            protocols: input.protocols,
+            thinkingModes,
+            streams: tools ? [false, true] : [false],
+            prompt: "What is 47 + 19? Return only the decimal integer.",
+            expectedText: "66",
+          },
+          ...(tools
+            ? [
+                {
+                  id: "lookup",
+                  protocols: input.protocols,
+                  thinkingModes,
+                  streams: [true],
+                  prompt:
+                    "Call lookup once with order B47. Reply with only the exact receipt returned by the tool.",
+                  calls: [
+                    {
+                      name: "lookup",
+                      arguments: { order: "B47" },
+                      output: '{"receipt":"OK{{receipt}}"}',
+                    },
+                  ],
+                  expectedText: "OK{{receipt}}",
+                },
+              ]
+            : []),
+        ],
+      }
+    : undefined;
+
+  return RunPlanInputSchema.parse({
+    ...connection,
+    models: [model],
+    protocols,
+    drivers: [...(basic ? ["raw"] : []), ...input.agents],
+    suites: [
+      ...(basic ? ["scenario"] : []),
+      ...(includeCache ? ["usage"] : []),
+      ...(agent ? ["long-task"] : []),
+    ],
+    scenarios,
+    thinking: { highEffort: "medium", budgetTokens: 1024 },
+    modelParams: { maxTokens: 2048 },
+    longTask: agent
+      ? { templates: input.tasks, steps: input.steps, stepTimeoutMs: 65000 }
+      : undefined,
+    concurrency: 1,
+    flakeRetries: 0,
+    traceMode: "compact",
+    qualityGate: { maxFailedCases: 0 },
+    budget: {
+      maxUsd: input.maxUsd,
+      maxTokens: 1_000_000,
+      timeoutMs: agent ? 1_800_000 : 900_000,
+    },
+  });
+}
+
+function mean(values: readonly (number | undefined)[]): number | undefined {
+  const valid = values.filter(
+    (x): x is number => x !== undefined && Number.isFinite(x),
+  );
+  return valid.length
+    ? valid.reduce((a, b) => a + b, 0) / valid.length
+    : undefined;
+}
+
+function sumInt(values: readonly (number | undefined)[]): number | undefined {
+  const valid = values.filter(
+    (x): x is number => x !== undefined && Number.isFinite(x) && x > 0,
+  );
+  return valid.length
+    ? Math.round(valid.reduce((a, b) => a + b, 0))
+    : undefined;
+}
+
+function extractLongTaskName(caseId: string): string {
+  return (caseId.split("@")[0] ?? caseId).split(".")[3] ?? "";
+}
+
+function mergeProtocolBreakdowns(
+  samples: readonly CheckSample[],
+): ProtocolCheckBreakdown[] | undefined {
+  const byProto = new Map<ProtocolId, ProtocolCheckBreakdown[]>();
+  for (const s of samples) {
+    for (const row of s.protocolBreakdown ?? []) {
+      const list = byProto.get(row.protocol) ?? [];
+      list.push(row);
+      byProto.set(row.protocol, list);
+    }
+  }
+  if (byProto.size === 0) return undefined;
+  return [...byProto.entries()].map(([protocol, rows]) => ({
+    protocol,
+    passed: rows.reduce((acc, r) => acc + r.passed, 0),
+    total: rows.reduce((acc, r) => acc + r.total, 0),
+    ttftMs: mean(rows.map((r) => r.ttftMs)),
+    tps: mean(rows.map((r) => r.tps)),
+    latencyMs: mean(rows.map((r) => r.latencyMs)),
+    cacheReadTokens: sumInt(rows.map((r) => r.cacheReadTokens)),
+    cacheHitRatePct: mean(rows.map((r) => r.cacheHitRatePct)),
+  }));
+}
+
+export function recordCheck(sample: CheckSample, run: RunDetail): void {
+  const bad = run.cases.find((c) => c.status !== "passed");
+  const badReason = bad
+    ? [
+        bad.protocol,
+        bad.driver,
+        bad.diagnostics[0]?.category ??
+          bad.assertions.find((a) => !a.passed)?.message ??
+          bad.status,
+      ].join(" · ")
+    : undefined;
+  const badReasonCode = bad
+    ? (bad.diagnostics[0]?.category ?? `CASE_${bad.status.toUpperCase()}`)
+    : undefined;
+
+  const metrics = run.cases.filter((c) => c.status === "passed");
+  const incomplete =
+    run.status !== "completed" || run.cases.length !== sample.total;
+  sample.state = run.status;
+  sample.passed = run.casePassed;
+  sample.failures = run.caseFailed;
+  sample.warnings = run.caseWarned;
+  sample.usd = run.estimatedCostUsd;
+  sample.reason = incomplete
+    ? `未完整执行 · ${run.status}`
+    : (badReason ?? (!run.gatePassed ? "未通过质量门禁" : undefined));
+  sample.reasonCode = incomplete
+    ? `INCOMPLETE_${run.status.toUpperCase()}`
+    : (badReasonCode ??
+      (!run.gatePassed
+        ? (run.gateFailureCodes?.[0] ?? "QUALITY_GATE_FAILED")
+        : undefined));
+  sample.latencyMs = mean(metrics.map((c) => c.durationMs));
+  sample.ttftMs = mean(metrics.map((c) => c.ttftMs ?? c.waterfall?.ttftMs));
+  sample.tps =
+    mean(metrics.map((c) => c.waterfall?.decodeTps ?? c.tps)) ??
+    mean(metrics.map((c) => c.waterfall?.e2eTps));
+
+  // KV / Prompt Cache metrics across all executed cases in the run
+  let totalEffIn = 0;
+  let totalCacheRead = 0;
+  let totalCacheWrite = 0;
+  const speedups: number[] = [];
+  for (const c of run.cases) {
+    if (c.usage) {
+      totalEffIn += effectiveInputTokens(c.usage, c.protocol);
+      totalCacheRead += Math.max(0, c.usage.cacheReadInputTokens ?? 0);
+      totalCacheWrite += Math.max(0, c.usage.cacheCreationInputTokens ?? 0);
+    }
+    if (c.usageAudit?.cacheSpeedupRatio && c.usageAudit.cacheSpeedupRatio > 0) {
+      speedups.push(c.usageAudit.cacheSpeedupRatio);
+    }
+  }
+  sample.cacheReadTokens = totalCacheRead > 0 ? totalCacheRead : undefined;
+  sample.cacheCreationTokens =
+    totalCacheWrite > 0 ? totalCacheWrite : undefined;
+  sample.cacheHitRatePct =
+    totalCacheRead > 0 && totalEffIn > 0
+      ? Math.min(100, Math.round((totalCacheRead / totalEffIn) * 1000) / 10)
+      : undefined;
+  sample.cacheSpeedupRatio = mean(speedups);
+
+  // Per-protocol breakdown so multi-protocol checks expose protocol-level gaps
+  const protoGroups = new Map<ProtocolId, typeof run.cases>();
+  for (const c of run.cases) {
+    const list = protoGroups.get(c.protocol) ?? [];
+    list.push(c);
+    protoGroups.set(c.protocol, list);
+  }
+  if (protoGroups.size > 0) {
+    sample.protocolBreakdown = [...protoGroups.entries()].map(
+      ([protocol, list]) => {
+        const passedList = list.filter((c) => c.status === "passed");
+        let pEffIn = 0;
+        let pCacheRead = 0;
+        for (const c of list) {
+          if (c.usage) {
+            pEffIn += effectiveInputTokens(c.usage, c.protocol);
+            pCacheRead += Math.max(0, c.usage.cacheReadInputTokens ?? 0);
+          }
+        }
+        return {
+          protocol,
+          passed: passedList.length,
+          total: list.length,
+          ttftMs: mean(passedList.map((c) => c.ttftMs ?? c.waterfall?.ttftMs)),
+          tps:
+            mean(passedList.map((c) => c.waterfall?.decodeTps ?? c.tps)) ??
+            mean(passedList.map((c) => c.waterfall?.e2eTps)),
+          latencyMs: mean(passedList.map((c) => c.durationMs)),
+          cacheReadTokens: pCacheRead > 0 ? pCacheRead : undefined,
+          cacheHitRatePct:
+            pCacheRead > 0 && pEffIn > 0
+              ? Math.min(100, Math.round((pCacheRead / pEffIn) * 1000) / 10)
+              : undefined,
+        };
+      },
+    );
+  }
+
+  sample.agents = run.cases
+    .filter((c) => c.suiteId === "long-task")
+    .map((c) => {
+      const targetSteps =
+        typeof c.metrics.targetSteps === "number" &&
+        Number.isFinite(c.metrics.targetSteps)
+          ? c.metrics.targetSteps
+          : (run.config.longTask?.steps ?? 0);
+      return {
+        task: extractLongTaskName(c.caseId),
+        driver: c.driver,
+        steps: Number(c.metrics.stepsExecuted ?? 0),
+        target: targetSteps,
+        passed: c.status === "passed",
+      };
+    });
+}
+
+function assess(
+  samples: readonly CheckSample[],
+  rounds: number,
+): ChannelRecommendation {
+  const { channel, model } = samples[0]!;
+  const passed = samples.reduce((sum, s) => sum + s.passed, 0);
+  const total = samples.reduce((sum, s) => sum + s.total, 0);
+  const result: ChannelRecommendation = {
+    channel,
+    model,
+    passed,
+    total,
+    rounds: samples.filter((s) => s.state === "completed").length,
+    latencyMs: mean(samples.map((s) => s.latencyMs)),
+    ttftMs: mean(samples.map((s) => s.ttftMs)),
+    tps: mean(samples.map((s) => s.tps)),
+    usd: samples.reduce((sum, s) => sum + s.usd, 0),
+    cacheReadTokens: sumInt(samples.map((s) => s.cacheReadTokens)),
+    cacheCreationTokens: sumInt(samples.map((s) => s.cacheCreationTokens)),
+    cacheHitRatePct: mean(samples.map((s) => s.cacheHitRatePct)),
+    cacheSpeedupRatio: mean(samples.map((s) => s.cacheSpeedupRatio)),
+    protocolBreakdown: mergeProtocolBreakdowns(samples),
+    verdict: "hold",
+    reason: "没有通过的用例",
+    reasonCode: "NO_PASSED_CASES",
+  };
+  const issueSample = samples.find((s) => s.reason);
+  const issue = issueSample?.reason;
+  const issueCode = issueSample?.reasonCode;
+
+  if (samples.some((s) => s.state === "pending" || s.state === "running")) {
+    return {
+      ...result,
+      verdict: "pending",
+      reason: "等待本组完成",
+      reasonCode: "GROUP_PENDING",
+    };
+  }
+  if (
+    result.rounds !== rounds ||
+    !total ||
+    !passed ||
+    samples.some((s) => s.agents.some((a) => !a.passed || a.steps !== a.target))
+  ) {
+    return {
+      ...result,
+      reason: issue ?? "执行不完整或 Agent 未完成",
+      reasonCode: issueCode ?? "INCOMPLETE_OR_AGENT_FAILED",
+    };
+  }
+  if (
+    issue ||
+    passed !== total ||
+    samples.some((s) => s.failures || s.warnings)
+  ) {
+    return {
+      ...result,
+      verdict: "limited",
+      reason: issue ?? "存在失败、警告或跳过",
+      reasonCode: issueCode ?? "PARTIAL_OR_WARNING",
+    };
+  }
+  if (rounds < 3) {
+    return {
+      ...result,
+      verdict: "sample",
+      reason: "当前样本全部通过，主备建议至少需要 3 轮",
+      reasonCode: "INSUFFICIENT_ROUNDS",
+    };
+  }
+  return {
+    ...result,
+    verdict: "backup",
+    reason: "全部轮次通过",
+    reasonCode: "ALL_ROUNDS_PASSED",
+  };
+}
+
+export function rankChannels(
+  samples: readonly CheckSample[],
+  rounds: number,
+): ChannelRecommendation[] {
+  const groups = new Map<string, Map<string, CheckSample[]>>();
+  for (const s of samples) {
+    const model = groups.get(s.model) ?? new Map<string, CheckSample[]>();
+    const channel = model.get(s.channel) ?? [];
+    channel.push(s);
+    model.set(s.channel, channel);
+    groups.set(s.model, model);
+  }
+
+  return [...groups.values()].flatMap((model) => {
+    const rows = [...model.values()].map((items) => assess(items, rounds));
+    const ready = rows.filter((r) => r.verdict === "backup");
+    if (rows.some((r) => r.verdict === "pending")) {
+      for (const r of ready) {
+        r.verdict = "pending";
+        r.reason = "等待其他渠道完成";
+        r.reasonCode = "PEER_CHANNELS_PENDING";
+      }
+    } else if (ready.length) {
+      const byFirstToken = ready.every((r) => r.ttftMs !== undefined);
+      const metric = (r: ChannelRecommendation) =>
+        (byFirstToken ? r.ttftMs : r.latencyMs) ?? Infinity;
+      ready.sort(
+        (a, b) =>
+          metric(a) - metric(b) ||
+          a.usd - b.usd ||
+          a.channel.localeCompare(b.channel),
+      );
+      const winner = ready[0]!;
+      winner.verdict = "primary";
+      winner.reason =
+        ready.length === 1
+          ? "唯一满足全轮通过的渠道"
+          : byFirstToken
+            ? "全部通过，平均首字耗时优先"
+            : "全部通过，平均用例耗时优先";
+      winner.reasonCode =
+        ready.length === 1
+          ? "SOLE_QUALIFIED_PRIMARY"
+          : byFirstToken
+            ? "FASTEST_TTFT_PRIMARY"
+            : "FASTEST_LATENCY_PRIMARY";
+    }
+    return rows;
+  });
+}

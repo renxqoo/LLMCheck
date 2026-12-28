@@ -1,0 +1,22 @@
+{
+  "name": "@llmcheck/suites",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "14 modular LLMCheck audit suites, rubrics, test specification catalog, and matrix planner.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/renxqoo/llmcheck.git",
+    "directory": "packages/suites"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@llmcheck/spec": "workspace:*",
+    "@llmcheck/protocols": "workspace:*",
+    "@llmcheck/drivers": "workspace:*",
+    "@llmcheck/fingerprint": "workspace:*"
+  }
+}

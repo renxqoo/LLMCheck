@@ -1,0 +1,172 @@
+import type { Database } from "bun:sqlite";
+import { randomUUID } from "node:crypto";
+import type { TargetCreateInput, TargetRecord } from "@llmcheck/spec";
+import {
+  aadForTargetHeaders,
+  aadForTargetKey,
+  aadForTargetQueryParams,
+  decryptJsonAtRest,
+  encryptJsonAtRest,
+  protectApiKeyRef,
+} from "../../secrets.ts";
+import type { TargetRepository } from "../interfaces.ts";
+import { runInTransaction } from "./db.ts";
+
+export class SqliteTargetRepository implements TargetRepository {
+  constructor(
+    private readonly db: Database,
+    private readonly dataDir: string,
+  ) {}
+
+  upsertTarget(input: TargetCreateInput): TargetRecord {
+    const { storedRef, preview } = protectApiKeyRef(
+      input.apiKeyRef,
+      this.dataDir,
+      { aad: aadForTargetKey(input.name) },
+    );
+    const encryptedHeaders = encryptJsonAtRest(
+      input.headers ?? {},
+      this.dataDir,
+      aadForTargetHeaders(input.name),
+    );
+    const encryptedQueryParams = encryptJsonAtRest(
+      input.queryParams ?? {},
+      this.dataDir,
+      aadForTargetQueryParams(input.name),
+    );
+
+    return runInTransaction(this.db, () => {
+      const existing = this.db
+        .query("SELECT id, updated_at FROM targets WHERE name = ?")
+        .get(input.name) as { id?: string; updated_at?: string } | null;
+
+      const existingUpdatedMs = existing?.updated_at
+        ? Date.parse(String(existing.updated_at))
+        : 0;
+      const now = new Date(
+        Math.max(
+          Date.now(),
+          Number.isFinite(existingUpdatedMs) && existingUpdatedMs > 0
+            ? existingUpdatedMs + 1
+            : 0,
+        ),
+      ).toISOString();
+      const id = existing?.id
+        ? String(existing.id)
+        : `tgt_${randomUUID().slice(0, 10)}`;
+
+      this.db
+        .query(
+          `INSERT INTO targets (
+            id, name, base_url, api_key_ref, api_key_preview, protocols_json,
+            auth_overrides_json, default_model, headers_json, query_params_json,
+            notes, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(name) DO UPDATE SET
+            base_url = excluded.base_url,
+            api_key_ref = excluded.api_key_ref,
+            api_key_preview = excluded.api_key_preview,
+            protocols_json = excluded.protocols_json,
+            auth_overrides_json = excluded.auth_overrides_json,
+            default_model = excluded.default_model,
+            headers_json = excluded.headers_json,
+            query_params_json = excluded.query_params_json,
+            notes = excluded.notes,
+            updated_at = excluded.updated_at`,
+        )
+        .run(
+          id,
+          input.name,
+          input.baseUrl,
+          storedRef,
+          preview,
+          JSON.stringify(input.protocols),
+          JSON.stringify(input.authOverrides ?? {}),
+          input.defaultModel ?? null,
+          encryptedHeaders,
+          encryptedQueryParams,
+          input.notes ?? null,
+          now,
+          now,
+        );
+
+      return this.getTargetByName(input.name)!;
+    });
+  }
+
+  getTargetByName(name: string): TargetRecord | null {
+    const row = this.db
+      .query("SELECT * FROM targets WHERE name = ?")
+      .get(name) as Record<string, unknown> | null;
+    return row ? this.mapTargetRow(row) : null;
+  }
+
+  getTargetById(id: string): TargetRecord | null {
+    const row = this.db
+      .query("SELECT * FROM targets WHERE id = ?")
+      .get(id) as Record<string, unknown> | null;
+    return row ? this.mapTargetRow(row) : null;
+  }
+
+  listTargets(): TargetRecord[] {
+    const rows = this.db
+      .query("SELECT * FROM targets ORDER BY created_at DESC")
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapTargetRow(r));
+  }
+
+  deleteTarget(idOrName: string): boolean {
+    return runInTransaction(this.db, () => {
+      const row = this.db
+        .query(
+          "SELECT id FROM targets WHERE id = ? OR name = ? ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END LIMIT 1",
+        )
+        .get(idOrName, idOrName, idOrName) as { id?: string } | null;
+      if (!row?.id) return false;
+      const targetId = String(row.id);
+      this.db
+        .query("UPDATE runs SET target_id = NULL WHERE target_id = ?")
+        .run(targetId);
+      this.db
+        .query(
+          "UPDATE monitors SET target_id = NULL, enabled = 0 WHERE target_id = ?",
+        )
+        .run(targetId);
+      const res = this.db
+        .query("DELETE FROM targets WHERE id = ?")
+        .run(targetId);
+      return res.changes > 0;
+    });
+  }
+
+  private mapTargetRow(row: Record<string, unknown>): TargetRecord {
+    const name = String(row.name);
+    const headers = decryptJsonAtRest<Record<string, string>>(
+      String(row.headers_json ?? "{}"),
+      this.dataDir,
+      aadForTargetHeaders(name),
+      {},
+    );
+    const queryParams = decryptJsonAtRest<Record<string, string>>(
+      String(row.query_params_json ?? "{}"),
+      this.dataDir,
+      aadForTargetQueryParams(name),
+      {},
+    );
+    return {
+      id: String(row.id),
+      name,
+      baseUrl: String(row.base_url),
+      apiKeyRef: String(row.api_key_ref),
+      apiKeyPreview: String(row.api_key_preview),
+      protocols: JSON.parse(String(row.protocols_json)),
+      authOverrides: JSON.parse(String(row.auth_overrides_json ?? "{}")),
+      defaultModel: row.default_model ? String(row.default_model) : undefined,
+      headers,
+      queryParams,
+      notes: row.notes ? String(row.notes) : undefined,
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+  }
+}
