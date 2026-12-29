@@ -1,7 +1,8 @@
-import React from "react";
+import React, { useMemo, useState } from "react";
 import type { CaseResult, WireExchange } from "@llmcheck/spec";
 import { formatDurationCompact, useI18n } from "../../shared/i18n/index.tsx";
-import { StatusPill } from "../../shared/ui/index.ts";
+import { Icons, MetricTerm, StatusPill } from "../../shared/ui/index.ts";
+import { formatFriendlyCaseTitle } from "./runDiagnosisHelper.ts";
 import {
   classifyCaseStreamMode,
   resolveCaseWaterfall,
@@ -14,7 +15,19 @@ export function LatencyWaterfallTab({
   cases: CaseResult[];
   wires?: WireExchange[];
 }) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
+  const [relativeScale, setRelativeScale] = useState(true);
+
+  const rows = useMemo(() => {
+    const mapped = cases.map((c) => {
+      const wf = resolveCaseWaterfall(c, wires);
+      const total = Math.max(1, wf?.totalMs ?? c.durationMs);
+      const streamMode = classifyCaseStreamMode(c, wf, wires);
+      return { c, wf, total, streamMode };
+    });
+    const maxTotal = Math.max(1, ...mapped.map((r) => r.total));
+    return { mapped, maxTotal };
+  }, [cases, wires]);
 
   return (
     <section className="card">
@@ -26,33 +39,85 @@ export function LatencyWaterfallTab({
               "7-Stage Latency Waterfall & Streaming Smoothness",
             )}
           </h2>
-          <p className="card-desc">
-            {t(
-              "灰度分段：浅灰 = TTFB · 中灰 = 思考耗时 · 深黑 = 可见文本解码；多步 Agent 任务自动从抓包报文汇总平均 TTFT 与吞吐。",
-              "Grayscale breakdown: Light = TTFB · Mid = Thinking · Dark = Decode. Multi-step agent tasks auto-aggregate from captured wires.",
-            )}
-          </p>
+          <div className="wf-legend mt-xs">
+            <span>
+              <span
+                className="wf-legend-swatch"
+                style={{ background: "var(--bar-1)" }}
+              />
+              <MetricTerm term="TTFB" label={t("首字节 TTFB", "TTFB")} />
+            </span>
+            <span>
+              <span
+                className="wf-legend-swatch"
+                style={{ background: "var(--bar-3)" }}
+              />
+              {t("思考耗时", "Thinking")}
+            </span>
+            <span>
+              <span
+                className="wf-legend-swatch"
+                style={{ background: "var(--ink)" }}
+              />
+              {t("正文解码", "Decode")}
+            </span>
+          </div>
+        </div>
+        <div
+          className="segmented segmented-sm"
+          role="group"
+          aria-label={t("瀑布图比例模式", "Waterfall scale mode")}
+        >
+          <button
+            type="button"
+            className={`segmented-btn ${relativeScale ? "active" : ""}`}
+            onClick={() => setRelativeScale(true)}
+          >
+            {t("等比耗时", "Proportional")}
+          </button>
+          <button
+            type="button"
+            className={`segmented-btn ${!relativeScale ? "active" : ""}`}
+            onClick={() => setRelativeScale(false)}
+          >
+            {t("各行占比", "100% Share")}
+          </button>
         </div>
       </div>
+
       <div className="table-wrap">
         <table className="table waterfall-table">
           <thead>
             <tr>
               <th className="wf-col-case">
-                {t("用例 / 流式", "Case / Stream")}
+                <MetricTerm
+                  term="FAKE_STREAM"
+                  label={t("检测项 / 流式判定", "Check / Streaming")}
+                />
               </th>
-              <th className="wf-col-num">{t("首字 / 思考", "TTFT / Think")}</th>
               <th className="wf-col-num">
-                {t("输出 / 预填充", "Decode / Prefill")}
+                <MetricTerm
+                  term="TTFT"
+                  label={t("首字 / 思考", "TTFT / Think")}
+                />
               </th>
-              <th className="wf-col-num">{t("抖动 / TPOT", "ITL / TPOT")}</th>
+              <th className="wf-col-num">
+                <MetricTerm
+                  term="TPS"
+                  label={t("输出 / 预填充", "Decode / Prefill")}
+                />
+              </th>
+              <th className="wf-col-num">
+                <MetricTerm term="ITL" label={t("抖动 / TPOT", "ITL / TPOT")} />
+              </th>
               <th className="wf-col-bar">{t("阶段瀑布图", "Waterfall")}</th>
             </tr>
           </thead>
           <tbody>
-            {cases.map((c) => {
-              const wf = resolveCaseWaterfall(c, wires);
-              const total = Math.max(1, wf?.totalMs ?? c.durationMs);
+            {rows.mapped.map(({ c, wf, total, streamMode }) => {
+              const barScale = relativeScale
+                ? Math.max(8, (total / rows.maxTotal) * 100)
+                : 100;
               const pTtfb = wf?.ttfbMs
                 ? Math.min(100, (wf.ttfbMs / total) * 100)
                 : 0;
@@ -68,7 +133,6 @@ export function LatencyWaterfallTab({
                   : wf?.e2eTps !== undefined
                     ? `${wf.e2eTps} E2E`
                     : "—";
-              const streamMode = classifyCaseStreamMode(c, wf, wires);
 
               const latencySubParts: string[] = [];
               if (wf?.ttfbMs !== undefined) {
@@ -95,18 +159,29 @@ export function LatencyWaterfallTab({
 
               const itlMax = wf?.maxItlMs ?? c.maxItlMs;
               const hasItl = wf?.itlP95Ms !== undefined || itlMax !== undefined;
+              const friendlyTitle = formatFriendlyCaseTitle(
+                c.caseId,
+                c.suiteId,
+                c.protocol,
+                locale,
+              );
 
               return (
                 <tr key={`wf-${c.id}`}>
                   <td className="wf-col-case">
-                    <div className="mono break-anywhere fw-medium">
-                      {c.caseId}
-                    </div>
+                    <div className="wf-case-title">{friendlyTitle}</div>
+                    <div className="wf-case-id mono">{c.caseId}</div>
                     <div className="mt-xs">
                       {streamMode === "fake" ? (
-                        <StatusPill label={t("假流式", "FAKE")} tone="err" />
+                        <span className="badge-alert-err">
+                          <Icons.AlertTriangle size={12} />
+                          <span>{t("假流式告警", "FAKE STREAM")}</span>
+                        </span>
                       ) : streamMode === "real" ? (
-                        <StatusPill label={t("真流式", "Real")} tone="ok" />
+                        <StatusPill
+                          label={t("真流式", "Real Stream")}
+                          tone="ok"
+                        />
                       ) : streamMode === "non_stream" ? (
                         <StatusPill
                           label={t("非流式", "Non-stream")}
@@ -152,13 +227,15 @@ export function LatencyWaterfallTab({
                   <td className="mono wf-col-num">
                     <div className="wf-val-primary">
                       {hasItl
-                        ? `${wf?.itlP95Ms !== undefined ? Math.round(wf.itlP95Ms) : "—"} / ${itlMax !== undefined ? Math.round(itlMax) : "—"}ms`
+                        ? `${wf?.itlP95Ms !== undefined ? formatDurationCompact(wf.itlP95Ms) : "—"} / ${itlMax !== undefined ? formatDurationCompact(itlMax) : "—"}`
                         : "—"}
                     </div>
                     {(wf?.tpotMs !== undefined ||
                       (wf?.stallCount ?? 0) > 0) && (
                       <div className="wf-val-sub">
-                        {wf?.tpotMs !== undefined ? `TPOT ${wf.tpotMs}ms` : ""}
+                        {wf?.tpotMs !== undefined
+                          ? `TPOT ${Math.round(wf.tpotMs)}ms`
+                          : ""}
                         {wf?.tpotMs !== undefined && (wf?.stallCount ?? 0) > 0
                           ? " · "
                           : ""}
@@ -173,6 +250,7 @@ export function LatencyWaterfallTab({
                   <td className="wf-col-bar">
                     <div
                       className="wf-bar"
+                      style={{ width: `${barScale}%` }}
                       title={`${t("总耗时", "Total")} ${Math.round(total).toLocaleString()}ms`}
                     >
                       <div className="wf-ttfb" style={{ width: `${pTtfb}%` }} />

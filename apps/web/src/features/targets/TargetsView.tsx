@@ -1,57 +1,78 @@
 import React, { useState } from "react";
-import type { ModelFingerprintProfile, TargetSummary } from "@llmcheck/spec";
+import type { RunSummary, TargetSummary } from "@llmcheck/spec";
 import { useI18n } from "../../shared/i18n/index.tsx";
 import { AlertBanner, Icons } from "../../shared/ui/index.ts";
 import { AddTargetCard } from "./AddTargetCard.tsx";
-import { CalibrateBaselineCard } from "./CalibrateBaselineCard.tsx";
-import { ProfileRegistryCard } from "./ProfileRegistryCard.tsx";
 import { SavedTargetsCard } from "./SavedTargetsCard.tsx";
 
 export interface TargetsViewProps {
   targets: TargetSummary[];
-  profiles: ModelFingerprintProfile[];
+  runs?: RunSummary[];
   onRefresh: () => void;
-  onNavigateDetector?: () => void;
+  onAuditTarget?: (targetName: string) => void;
+  onNavigateMonitors?: () => void;
 }
 
 export function TargetsView({
   targets,
-  profiles,
+  runs = [],
   onRefresh,
-  onNavigateDetector,
+  onAuditTarget,
+  onNavigateMonitors,
 }: TargetsViewProps) {
   const { t } = useI18n();
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [showForm, setShowForm] = useState(targets.length === 0);
+  const [editingTarget, setEditingTarget] = useState<TargetSummary | null>(
+    null,
+  );
+
+  const openAdd = () => {
+    setEditingTarget(null);
+    setShowForm(true);
+    setError(null);
+  };
+
+  const openEdit = (target: TargetSummary) => {
+    setEditingTarget(target);
+    setShowForm(true);
+    setError(null);
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  };
 
   return (
     <div className="bento-stack">
       <div className="page-header">
         <div>
-          <h1 className="page-title">
-            {t("目标与指纹基线", "Targets & Fingerprint Profiles")}
-          </h1>
+          <h1 className="page-title">{t("我的中转站", "My Relays")}</h1>
           <p className="page-subtitle">
             {t(
-              "管理 AES-256-GCM 加密的中转站目标与鉴权参数，并维护 7 引擎深度取证所用的官方 v2 模型指纹基线。",
-              "Manage AES-256-GCM encrypted relay targets and maintain official v2 baselines used by 7-engine deep forensics.",
+              "集中管理所有中转站与官方端点（AES-256-GCM 本地加密），支持一键测活、原地编辑与查看历史体检状态。",
+              "Manage relay and official endpoints (AES-256-GCM encrypted locally) with 1-click ping, editing, and health stats.",
             )}
           </p>
         </div>
-        {onNavigateDetector && (
-          <div className="header-actions">
+        <div className="header-actions">
+          {onNavigateMonitors && (
             <button
               type="button"
               className="btn btn-secondary btn-sm"
-              onClick={onNavigateDetector}
+              onClick={onNavigateMonitors}
             >
-              <span>
-                {t("前往 v3 快速序列指纹库", "Open v3 Sequence Bank")}
-              </span>
-              <Icons.ArrowRight size={13} />
+              <Icons.Activity size={13} />
+              <span>{t("配置定时巡检", "Monitors & SLA")}</span>
             </button>
-          </div>
-        )}
+          )}
+          <button
+            type="button"
+            className="btn btn-primary btn-sm"
+            onClick={openAdd}
+          >
+            <Icons.Plus size={14} />
+            <span>{t("添加中转站", "Add Relay")}</span>
+          </button>
+        </div>
       </div>
 
       {error && (
@@ -66,42 +87,40 @@ export function TargetsView({
         </AlertBanner>
       )}
 
-      {/* Top row: Target Management */}
-      <div className="bento-2">
+      {(showForm || editingTarget) && (
         <AddTargetCard
+          editingTarget={editingTarget}
           onSaved={(msg) => {
             setError(null);
             setStatusMsg(msg);
+            setEditingTarget(null);
+            setShowForm(false);
             onRefresh();
           }}
+          onCancel={
+            targets.length > 0
+              ? () => {
+                  setEditingTarget(null);
+                  setShowForm(false);
+                }
+              : undefined
+          }
           onError={(err) => {
             setStatusMsg(null);
             setError(err);
           }}
         />
-        <SavedTargetsCard
-          targets={targets}
-          onDeleted={onRefresh}
-          onError={setError}
-        />
-      </div>
+      )}
 
-      {/* Bottom section: Full-width v2 Calibration & Baseline Registry */}
-      <div className="bento-stack">
-        <CalibrateBaselineCard
-          targets={targets}
-          onCalibrated={(msg) => {
-            setError(null);
-            setStatusMsg(msg);
-            onRefresh();
-          }}
-          onError={(err) => {
-            setStatusMsg(null);
-            setError(err);
-          }}
-        />
-        <ProfileRegistryCard profiles={profiles} />
-      </div>
+      <SavedTargetsCard
+        targets={targets}
+        runs={runs}
+        onDeleted={onRefresh}
+        onEdit={openEdit}
+        onAuditTarget={onAuditTarget}
+        onAddNew={openAdd}
+        onError={setError}
+      />
     </div>
   );
 }

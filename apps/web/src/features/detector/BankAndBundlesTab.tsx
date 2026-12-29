@@ -29,6 +29,8 @@ import {
   formatByteSize,
 } from "../../shared/utils/download.ts";
 import { toErrorMessage } from "../../shared/utils/errors.ts";
+import { CalibrateBaselineCard } from "../targets/CalibrateBaselineCard.tsx";
+import { ProfileRegistryCard } from "../targets/ProfileRegistryCard.tsx";
 
 interface BankAndBundlesTabProps {
   targets: TargetSummary[];
@@ -55,7 +57,6 @@ export function BankAndBundlesTab({
   onProfilesChanged,
   onError,
   onStatus,
-  onNavigateTargets,
 }: BankAndBundlesTabProps) {
   const { locale, t } = useI18n();
   const [syncManifestUrl, setSyncManifestUrl] = useState("");
@@ -220,40 +221,19 @@ export function BankAndBundlesTab({
 
   return (
     <div className="bento-stack">
-      <AlertBanner variant="info">
-        <div className="row-between row-wrap gap-sm">
-          <span>
-            {t(
-              "两套指纹库分工：上方 v3 序列参考库（90+ 模型）用于「API 快速检测 / 免 Key 盲测」；下方 v2 基线包用于「7 引擎深度取证」。",
-              "How the two banks work: v3 Sequence Bank (90+ models) powers Quick API & Keyless checks; v2 Profile Bundles power 7-engine deep forensics.",
-            )}
-          </span>
-          {onNavigateTargets && (
-            <button
-              type="button"
-              className="btn btn-secondary btn-sm"
-              onClick={onNavigateTargets}
-            >
-              <span>{t("去校准官方 v2 基线", "Calibrate v2 Baselines")}</span>
-              <Icons.ArrowRight size={12} />
-            </button>
-          )}
-        </div>
-      </AlertBanner>
-
       <section className="card">
         <div className="card-head">
           <div>
             <h2 className="card-title">
               {t(
-                `Detector v3 序列参考库 (${bankStatus?.modelCount ?? 0} 个模型)`,
-                `Detector v3 Sequence Bank (${bankStatus?.modelCount ?? 0} models)`,
+                `模型指纹参考库 (${bankStatus?.modelCount ?? 0} 个模型)`,
+                `Model Fingerprint Bank (${bankStatus?.modelCount ?? 0} models)`,
               )}
             </h2>
             <p className="card-desc">
               {t(
-                "一键同步上游 MIT 开源真实 90+ 模型指纹库（lmfpd-data@latest，SHA-256 校验 + Top-4 精排），或从官方/可信端点采样录入私有模型。",
-                "One-click sync the upstream MIT real 90+ model bank (lmfpd-data@latest, SHA-256 verified + Top-4 rerank v2), or enroll private models from a trusted endpoint.",
+                "一键同步上游开源 90+ 真实模型指纹库（SHA-256 校验），或从官方/可信端点采样录入新发布的私有模型。",
+                "Sync the open 90+ real-model fingerprint bank (SHA-256 verified), or enroll newly released / private models.",
               )}
             </p>
           </div>
@@ -500,86 +480,112 @@ export function BankAndBundlesTab({
         )}
       </section>
 
-      <section className="card">
-        <div className="card-head">
-          <div>
-            <h2 className="card-title">
-              {t(
-                `v2 指纹基线包（已加载 ${profiles.length} 个）`,
-                `Fingerprint Profile v2 Bundle (${profiles.length} loaded)`,
-              )}
-            </h2>
-            <p className="card-desc">
-              {t(
-                "导出或导入包含单 Token 先验、Logprob 分布、12 维分词器差分与量化基线的官方校准 v2 JSON 包。",
-                "Export or import calibrated v2 profile bundles.",
-              )}
-            </p>
-          </div>
-          <div className="row row-wrap gap-sm">
-            <button
-              type="button"
-              className="btn btn-secondary"
-              onClick={() => void handleExportProfiles(false)}
-            >
-              <Icons.Download size={14} />
-              <span>{t("导出全部 JSON", "Export All JSON")}</span>
-            </button>
-            <button
-              type="button"
-              className="btn"
-              onClick={() => void handleExportProfiles(true)}
-            >
-              {t("仅导出自定义校准", "Export Custom Only")}
-            </button>
-            {bundleText.trim() && (
-              <CopyButton
-                text={bundleText}
-                label={t("复制 JSON", "Copy JSON")}
-                copiedLabel={t("已复制", "Copied")}
-                className="btn btn-secondary"
-                iconSize={14}
-                onError={() =>
-                  setBundleFeedback({
-                    variant: "err",
-                    text: t(
-                      "剪贴板复制失败，请手动选中复制。",
-                      "Clipboard copy failed.",
-                    ),
-                  })
-                }
-              />
+      <details className="fold-panel">
+        <summary>
+          <span>
+            {t(
+              `高级实验室：7 引擎深度取证基线校准与导入导出（已加载 ${profiles.length} 份基线）`,
+              `Advanced Lab: 7-Engine Deep Forensics Baseline Calibration & Bundles (${profiles.length} loaded)`,
             )}
-            <button
-              type="button"
-              className="btn btn-primary"
-              disabled={!bundleText.trim()}
-              onClick={() => void handleImportProfiles()}
-            >
-              {t("导入基线 JSON", "Import Bundle JSON")}
-            </button>
-          </div>
+          </span>
+          <span className="fold-summary-hint">
+            {t("面向研究者与高阶取证用户", "For advanced calibration")}
+          </span>
+        </summary>
+        <div className="fold-panel-body bento-stack">
+          <CalibrateBaselineCard
+            targets={targets}
+            onCalibrated={(msg) => {
+              onError(null);
+              onStatus(msg, "ok");
+              onProfilesChanged();
+            }}
+            onError={onError}
+          />
+          <ProfileRegistryCard profiles={profiles} />
+
+          <section className="card">
+            <div className="card-head">
+              <div>
+                <h2 className="card-title">
+                  {t(
+                    `深度基线包导入与导出（${profiles.length} 份）`,
+                    `Forensic Baseline Bundle Import / Export (${profiles.length})`,
+                  )}
+                </h2>
+                <p className="card-desc">
+                  {t(
+                    "导出或导入包含单 Token 先验、Logprob 分布、分词器差分与量化基线的 JSON 基线包。",
+                    "Export or import calibrated forensic profile bundles as JSON.",
+                  )}
+                </p>
+              </div>
+              <div className="row row-wrap gap-sm">
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => void handleExportProfiles(false)}
+                >
+                  <Icons.Download size={13} />
+                  <span>{t("导出全部 JSON", "Export All")}</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => void handleExportProfiles(true)}
+                >
+                  {t("仅导出自定义", "Custom Only")}
+                </button>
+                {bundleText.trim() && (
+                  <CopyButton
+                    text={bundleText}
+                    label={t("复制 JSON", "Copy JSON")}
+                    copiedLabel={t("已复制", "Copied")}
+                    className="btn btn-secondary btn-sm"
+                    iconSize={13}
+                    onError={() =>
+                      setBundleFeedback({
+                        variant: "err",
+                        text: t(
+                          "剪贴板复制失败，请手动选中复制。",
+                          "Clipboard copy failed.",
+                        ),
+                      })
+                    }
+                  />
+                )}
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={!bundleText.trim()}
+                  onClick={() => void handleImportProfiles()}
+                >
+                  {t("导入基线 JSON", "Import JSON")}
+                </button>
+              </div>
+            </div>
+
+            {bundleFeedback && (
+              <div className="mb-sm">
+                <AlertBanner
+                  variant={bundleFeedback.variant}
+                  onDismiss={() => setBundleFeedback(null)}
+                >
+                  {bundleFeedback.text}
+                </AlertBanner>
+              </div>
+            )}
+
+            <textarea
+              rows={8}
+              className="mono"
+              value={bundleText}
+              onChange={(e) => setBundleText(e.target.value)}
+              placeholder='{"bundleVersion":"2.0.0","exportedAt":"...","profiles":[...]}'
+            />
+          </section>
         </div>
-
-        {bundleFeedback && (
-          <div className="mb-sm">
-            <AlertBanner
-              variant={bundleFeedback.variant}
-              onDismiss={() => setBundleFeedback(null)}
-            >
-              {bundleFeedback.text}
-            </AlertBanner>
-          </div>
-        )}
-
-        <textarea
-          rows={10}
-          className="mono"
-          value={bundleText}
-          onChange={(e) => setBundleText(e.target.value)}
-          placeholder='{"bundleVersion":"2.0.0","exportedAt":"...","profiles":[...]}'
-        />
-      </section>
+      </details>
     </div>
   );
 }

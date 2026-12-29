@@ -6,8 +6,31 @@ import {
   formatStatus,
   useI18n,
 } from "../../shared/i18n/index.tsx";
-import { InsetTile } from "../../shared/ui/index.ts";
+import { MetricTerm, type StatusTone } from "../../shared/ui/index.ts";
 import { computeEnrichedRunMetrics } from "./runMetricsHelper.ts";
+
+function HealthTile({
+  label,
+  value,
+  sub,
+  tone,
+}: {
+  label: React.ReactNode;
+  value: React.ReactNode;
+  sub?: React.ReactNode;
+  tone?: StatusTone;
+}) {
+  return (
+    <div className="inset-tile">
+      <div className="inset-tile-head">
+        <div className="inset-tile-label">{label}</div>
+        {tone && <span className={`status-dot ${tone}`} aria-hidden="true" />}
+      </div>
+      <div className="inset-tile-value">{value}</div>
+      {sub !== undefined && <div className="inset-tile-sub">{sub}</div>}
+    </div>
+  );
+}
 
 export function RunSummaryStrip({
   detail,
@@ -58,31 +81,62 @@ export function RunSummaryStrip({
     );
   }
   if (m.avgTpotMs !== undefined) {
-    tpsSubParts.push(`TPOT ${m.avgTpotMs}ms/tok`);
+    tpsSubParts.push(`TPOT ${Math.round(m.avgTpotMs)}ms/tok`);
   }
   const tpsSub =
     tpsSubParts.join(" · ") ||
     t("按有效输出 token 统计", "Measured over valid output tokens");
 
+  const ttftP50 = m.ttftDistribution?.p50Ms;
   const ttftSubParts: string[] = [];
-  if (m.ttftDistribution && m.ttftDistribution.count > 0) {
-    ttftSubParts.push(`P99 ${m.ttftDistribution.p99Ms ?? "—"}ms`);
+  if (m.ttftDistribution && m.ttftDistribution.p99Ms !== undefined) {
+    ttftSubParts.push(`P99 ${formatDurationCompact(m.ttftDistribution.p99Ms)}`);
   }
-  if (m.ttfcDistribution && m.ttfcDistribution.count > 0) {
-    ttftSubParts.push(`TTFC P50 ${m.ttfcDistribution.p50Ms ?? "—"}ms`);
+  if (m.ttfcDistribution && m.ttfcDistribution.p50Ms !== undefined) {
+    ttftSubParts.push(
+      `TTFC P50 ${formatDurationCompact(m.ttfcDistribution.p50Ms)}`,
+    );
   }
+
+  const ttftTone: StatusTone | undefined =
+    ttftP50 === undefined
+      ? undefined
+      : ttftP50 <= 3000
+        ? "ok"
+        : ttftP50 <= 8000
+          ? "warn"
+          : "err";
+  const tpsTone: StatusTone | undefined =
+    tpsPrimary === undefined
+      ? undefined
+      : tpsPrimary >= 25
+        ? "ok"
+        : tpsPrimary >= 12
+          ? "warn"
+          : "err";
+  const itlTone: StatusTone | undefined =
+    m.itlP95Ms === undefined
+      ? undefined
+      : m.itlP95Ms <= 1500
+        ? "ok"
+        : m.itlP95Ms <= 3000
+          ? "warn"
+          : "err";
+  const outcomeTone: StatusTone =
+    detail.caseFailed > 0 ? "err" : detail.caseWarned > 0 ? "warn" : "ok";
 
   return (
     <section className="card card-compact stack-sm">
       <div className="inset-grid-4">
-        <InsetTile
+        <HealthTile
           label={t("评分标准与抓包", "Rubric & Trace")}
           value={formatRubricName(detail.rubricId, detail.rubricId, locale)}
           sub={`v${detail.rubricVersion} · ${formatStatus(detail.traceMode, locale)}`}
         />
-        <InsetTile
+        <HealthTile
           label={t("用例结果", "Case Outcomes")}
           value={`${detail.casePassed}/${detail.caseTotal}`}
+          tone={outcomeTone}
           sub={
             errorEntries.length > 0
               ? errorEntries.map(([k, v]) => `${k}:${v}`).join(" · ")
@@ -92,21 +146,32 @@ export function RunSummaryStrip({
                 )
           }
         />
-        <InsetTile
-          label={t("首字延迟 P50 / P95", "TTFT P50 / P95")}
+        <HealthTile
+          label={
+            <MetricTerm
+              term="TTFT"
+              label={t("首字延迟 P50 / P95", "TTFT P50 / P95")}
+            />
+          }
           value={
             m.ttftDistribution && m.ttftDistribution.count > 0
               ? `${m.ttftDistribution.p50Ms !== undefined ? formatDurationCompact(m.ttftDistribution.p50Ms) : "—"} / ${m.ttftDistribution.p95Ms !== undefined ? formatDurationCompact(m.ttftDistribution.p95Ms) : "—"}`
               : "—"
           }
+          tone={ttftTone}
           sub={
             ttftSubParts.length > 0
               ? ttftSubParts.join(" · ")
               : t("无 TTFT 采样", "No TTFT samples")
           }
         />
-        <InsetTile
-          label={t("估算费用与单价", "Estimated Spend")}
+        <HealthTile
+          label={
+            <MetricTerm
+              term="COST"
+              label={t("估算费用与单价", "Estimated Spend")}
+            />
+          }
           value={`$${m.totalEstimatedCostUsd.toFixed(4)}`}
           sub={
             m.effectiveUsdPer1MOutput !== undefined
@@ -120,39 +185,56 @@ export function RunSummaryStrip({
       </div>
 
       <div className="inset-grid-4">
-        <InsetTile
-          label={t("KV 缓存命中率", "KV Cache Hit Rate")}
+        <HealthTile
+          label={
+            <MetricTerm
+              term="KV"
+              label={t("KV 缓存命中率", "KV Cache Hit Rate")}
+            />
+          }
           value={kvValue}
+          tone={
+            m.cacheHitRatePct !== undefined && m.cacheHitRatePct >= 20
+              ? "ok"
+              : undefined
+          }
           sub={kvSub}
         />
-        <InsetTile
-          label={tpsLabel}
+        <HealthTile
+          label={<MetricTerm term="TPS" label={tpsLabel} />}
           value={
             tpsPrimary !== undefined
               ? `${tpsPrimary} ${t("token/秒", "tok/s")}`
               : "—"
           }
+          tone={tpsTone}
           sub={tpsSub}
         />
-        <InsetTile
-          label={t("预填充速度与流式抖动", "Prefill TPS & ITL P95")}
+        <HealthTile
+          label={
+            <MetricTerm
+              term="ITL"
+              label={t("预填充与流式抖动", "Prefill & Stream Jitter")}
+            />
+          }
           value={
             m.avgPrefillTps !== undefined
               ? `${m.avgPrefillTps} ${t("token/秒", "tok/s")}`
               : m.itlP95Ms !== undefined
-                ? `ITL P95 ${m.itlP95Ms}ms`
+                ? `ITL P95 ${formatDurationCompact(m.itlP95Ms)}`
                 : "—"
           }
+          tone={itlTone}
           sub={
             m.itlP95Ms !== undefined
               ? t(
-                  `ITL P95 ${m.itlP95Ms}ms · 卡顿 ${m.totalStallCount} 次 (${m.totalStallMs}ms)`,
-                  `ITL P95 ${m.itlP95Ms}ms · ${m.totalStallCount} stalls (${m.totalStallMs}ms)`,
+                  `ITL P95 ${formatDurationCompact(m.itlP95Ms)} · 卡顿 ${m.totalStallCount} 次 (${formatDurationCompact(m.totalStallMs)})`,
+                  `ITL P95 ${formatDurationCompact(m.itlP95Ms)} · ${m.totalStallCount} stalls (${formatDurationCompact(m.totalStallMs)})`,
                 )
               : t("输入预填充吞吐速度", "Prompt prefill throughput")
           }
         />
-        <InsetTile
+        <HealthTile
           label={t("Token 构成与思考占比", "Tokens & Reasoning")}
           value={`${m.totalInputTokens.toLocaleString()} / ${m.totalOutputTokens.toLocaleString()}`}
           sub={

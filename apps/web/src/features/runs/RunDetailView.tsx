@@ -19,19 +19,23 @@ import { useRunStream } from "../../hooks/index.ts";
 import { LiveExecutionPanel } from "../../shared/live/LiveExecutionPanel.tsx";
 import {
   formatDateTime,
+  formatDurationCompact,
   formatProtocolLabel,
   formatStatus,
   useI18n,
   type Locale,
 } from "../../shared/i18n/index.tsx";
 import {
+  ActionDropdown,
   AlertBanner,
   EmptyState,
   Icons,
   LoadingState,
   ReportPreviewModal,
+  ShareCardModal,
   StatusPill,
   toneForStatus,
+  type ShareCardData,
 } from "../../shared/ui/index.ts";
 import {
   downloadTextFile,
@@ -49,6 +53,12 @@ import {
   buildRunHtmlReport,
   buildRunMarkdownReport,
 } from "./runReportRenderer.ts";
+import {
+  buildRunDiagnosticHighlights,
+  buildRunRecommendation,
+  classifyRunFilterBucket,
+} from "./runDiagnosisHelper.ts";
+import { computeEnrichedRunMetrics } from "./runMetricsHelper.ts";
 import { RunSummaryStrip } from "./RunSummaryStrip.tsx";
 import { ScorecardBar } from "./ScorecardBar.tsx";
 import { TrajectoriesTimelineTab } from "./TrajectoriesTimelineTab.tsx";
@@ -62,7 +72,7 @@ type DetailSection =
   | "wires"
   | "trajectories"
   | "diff";
-type RunStatusFilter = "all" | "completed" | "failed" | "cancelled";
+type RunStatusFilter = "all" | "passed" | "issue" | "cancelled";
 
 function isAbortError(err: unknown): boolean {
   return err instanceof Error && err.name === "AbortError";
@@ -95,6 +105,7 @@ export interface RunDetailViewProps {
   onSelectRun: (id: string) => void;
   onRefreshRuns?: () => void;
   onNavigateWorkbench: () => void;
+  onNavigateStandards?: () => void;
 }
 
 export function RunDetailView({
@@ -103,6 +114,7 @@ export function RunDetailView({
   onSelectRun,
   onRefreshRuns,
   onNavigateWorkbench,
+  onNavigateStandards,
 }: RunDetailViewProps) {
   const { locale, t } = useI18n();
   const [detail, setDetail] = useState<RunDetail | null>(null);
@@ -118,6 +130,9 @@ export function RunDetailView({
   const [exportingKey, setExportingKey] = useState<string | null>(null);
   const [partialErrors, setPartialErrors] = useState<string[]>([]);
   const [previewOpen, setPreviewOpen] = useState(false);
+  const [shareCard, setShareCard] = useState<ShareCardData | null>(null);
+  const [railCollapsed, setRailCollapsed] = useState(false);
+  const [rerunningFailed, setRerunningFailed] = useState(false);
   const [previewLocale, setPreviewLocale] = useState<Locale>(locale);
   const [reloadSeq, setReloadSeq] = useState(0);
   const [cancellingRun, setCancellingRun] = useState(false);
@@ -150,23 +165,12 @@ export function RunDetailView({
   const runStatusCounts = useMemo(() => {
     const counts: Record<RunStatusFilter, number> = {
       all: runs.length,
-      completed: 0,
-      failed: 0,
+      passed: 0,
+      issue: 0,
       cancelled: 0,
     };
     for (const run of runs) {
-      if (run.status === "completed") counts.completed += 1;
-      if (
-        run.status === "failed" ||
-        run.scorecard.grade === "F" ||
-        run.caseFailed > 0 ||
-        run.evaluation?.verdict === "fail"
-      ) {
-        counts.failed += 1;
-      }
-      if (run.status === "cancelled" || run.status === "aborted_on_restart") {
-        counts.cancelled += 1;
-      }
+      counts[classifyRunFilterBucket(run)] += 1;
     }
     return counts;
   }, [runs]);
@@ -174,22 +178,9 @@ export function RunDetailView({
   const filteredRuns = useMemo(() => {
     const q = runQuery.trim().toLowerCase();
     return runs.filter((run) => {
-      if (statusFilter === "completed" && run.status !== "completed") {
-        return false;
-      }
       if (
-        statusFilter === "failed" &&
-        run.status !== "failed" &&
-        run.scorecard.grade !== "F" &&
-        run.caseFailed === 0 &&
-        run.evaluation?.verdict !== "fail"
-      ) {
-        return false;
-      }
-      if (
-        statusFilter === "cancelled" &&
-        run.status !== "cancelled" &&
-        run.status !== "aborted_on_restart"
+        statusFilter !== "all" &&
+        classifyRunFilterBucket(run) !== statusFilter
       ) {
         return false;
       }
@@ -468,19 +459,165 @@ export function RunDetailView({
     );
   };
 
+  const handleOpenShareCard = () => {
+    if (!detail) return;
+    const m = computeEnrichedRunMetrics(detail, wires);
+    const rec = buildRunRecommendation(detail, locale);
+    const highlights = buildRunDiagnosticHighlights(detail, wires, locale).map(
+      (h) => ({
+        text: `${h.title}：${h.detail}`,
+        tone: h.tone,
+      }),
+    );
+    const tpsVal = m.avgDecodeTps ?? m.avgE2eTps;
+    const ttftP50 = m.ttftDistribution?.p50Ms;
+    setShareCard({
+      kind: "audit",
+      badge: t("中转站综合体检卡", "Relay Audit Report Card"),
+      title: `${detail.targetName} · ${detail.models.join(", ")}`,
+      subtitle: `${detail.id} · ${detail.protocols.map((p) => formatProtocolLabel(p, locale)).join(" / ")}`,
+      verdictLabel: rec.label,
+      verdictTone: rec.tone,
+      scoreText: detail.evaluation
+        ? `${detail.evaluation.customScore}`
+        : detail.scorecard.grade !== "N/A"
+          ? `${detail.scorecard.overall}`
+          : "—",
+      scoreSub: detail.evaluation
+        ? t("自定义标准分 / 100", "Custom Score / 100")
+        : t(
+            `综合评级 ${detail.scorecard.grade}`,
+            `Grade ${detail.scorecard.grade}`,
+          ),
+      metrics: [
+        {
+          label: t("用例通过", "Pass Rate"),
+          value: `${detail.casePassed}/${detail.caseTotal}`,
+          tone: detail.caseFailed > 0 ? "err" : "ok",
+        },
+        {
+          label: t("首字 P50", "TTFT P50"),
+          value: ttftP50 !== undefined ? formatDurationCompact(ttftP50) : "—",
+          tone:
+            ttftP50 === undefined
+              ? "neutral"
+              : ttftP50 <= 3000
+                ? "ok"
+                : ttftP50 <= 8000
+                  ? "warn"
+                  : "err",
+        },
+        {
+          label: t("输出速度", "Decode TPS"),
+          value: tpsVal !== undefined ? `${tpsVal} tok/s` : "—",
+        },
+        {
+          label: t("KV 缓存命中", "KV Cache"),
+          value:
+            m.cacheHitRatePct !== undefined
+              ? `${m.cacheHitRatePct.toFixed(1)}%`
+              : "0%",
+        },
+      ],
+      highlights,
+      timestamp: formatDateTime(detail.createdAt, locale),
+      filename: `llmcheck-${detail.targetName}-${detail.id}-card.png`,
+    });
+  };
+
+  const handleRerunFailed = async () => {
+    if (!detail || detail.status === "running") return;
+    const failedCases = detail.cases.filter((c) => c.status === "failed");
+    const suites = [
+      ...new Set(
+        (failedCases.length > 0 ? failedCases : detail.cases).map(
+          (c) => c.suiteId,
+        ),
+      ),
+    ];
+    const protocols = [
+      ...new Set(
+        (failedCases.length > 0 ? failedCases : detail.cases).map(
+          (c) => c.protocol,
+        ),
+      ),
+    ];
+    const drivers = [
+      ...new Set(
+        (failedCases.length > 0 ? failedCases : detail.cases).map(
+          (c) => c.driver,
+        ),
+      ),
+    ];
+    setError(null);
+    setRerunningFailed(true);
+    try {
+      const { runId } = await api.startRun({
+        targetName: detail.targetName,
+        models: detail.models,
+        protocols: protocols.length > 0 ? protocols : detail.protocols,
+        drivers: drivers.length > 0 ? drivers : ["raw"],
+        suites: detail.testSetName ? undefined : suites,
+        testSetName: detail.testSetName,
+        rubric: detail.rubricId,
+        traceMode: detail.traceMode,
+      });
+      onRefreshRuns?.();
+      onSelectRun(runId);
+    } catch (err) {
+      setError(
+        t(
+          `发起复测失败（如原运行为临时端点，请前往工作台重跑）：${toErrorMessage(err)}`,
+          `Rerun failed (if ad-hoc endpoint, relaunch from Workbench): ${toErrorMessage(err)}`,
+        ),
+      );
+    } finally {
+      setRerunningFailed(false);
+    }
+  };
+
   return (
     <div className="bento-stack">
       <div className="page-header">
         <div>
           <h1 className="page-title">
-            {t("历史报告与取证", "History & Forensic Reports")}
+            {t("体检报告与取证", "Reports & Forensics")}
           </h1>
           <p className="page-subtitle">
             {t(
-              "按目标或模型检索历史运行记录，预览正式审计报告并支持导出 PDF / HTML / Markdown / JSON / JUnit。",
-              "Browse past audit runs, preview formal audit reports, and export PDF, HTML, Markdown, JSON, or JUnit.",
+              "先看一分钟诊断结论，按需下钻 7 阶段耗时瀑布、脱敏抓包与一键复现 curl。",
+              "Start with the 1-minute diagnostic verdict, then drill down into latency waterfalls, redacted wires, and curl replay.",
             )}
           </p>
+        </div>
+        <div className="header-actions">
+          {effectiveRunId && (
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => setRailCollapsed((v) => !v)}
+            >
+              <Icons.PanelLeft size={13} />
+              <span>
+                {railCollapsed
+                  ? t(
+                      `展开历史列表 (${runs.length})`,
+                      `Show History (${runs.length})`,
+                    )
+                  : t("收起左侧列表", "Focus Report")}
+              </span>
+            </button>
+          )}
+          {onNavigateStandards && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={onNavigateStandards}
+            >
+              <Icons.BookOpen size={13} />
+              <span>{t("评测规范字典", "Rule Catalog")}</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -527,140 +664,142 @@ export function RunDetailView({
           />
         </section>
       ) : (
-        <div className="runs-shell">
+        <div className={`runs-shell${railCollapsed ? " rail-collapsed" : ""}`}>
           {/* Left Master History Rail */}
-          <aside
-            className="runs-rail"
-            aria-label={t("历史运行记录列表", "Historical audit runs")}
-          >
-            <div className="row-between gap-sm">
-              <strong className="text-sm">
-                {t(
-                  `历史记录（${filteredRuns.length}/${runs.length}）`,
-                  `History (${filteredRuns.length}/${runs.length})`,
-                )}
-              </strong>
-            </div>
-            <div className="input-search-wrap">
-              <input
-                type="search"
-                value={runQuery}
-                onChange={(e) => setRunQuery(e.target.value)}
-                placeholder={t(
-                  "搜索目标、模型或 ID…",
-                  "Filter target, model, ID…",
-                )}
-                aria-label={t("筛选历史记录", "Filter historical runs")}
-              />
-              <span className="input-search-icon">
-                <Icons.Search size={14} />
-              </span>
-            </div>
-            <div className="chip-group m-0">
-              {(
-                [
-                  ["all", t("全部", "All")],
-                  ["completed", t("已完成", "Done")],
-                  ["failed", t("异常", "Failed")],
-                  ["cancelled", t("已取消", "Cancelled")],
-                ] as [RunStatusFilter, string][]
-              ).map(([id, label]) => (
-                <button
-                  key={id}
-                  type="button"
-                  className={`chip ${statusFilter === id ? "selected" : ""}${id !== "all" && runStatusCounts[id] === 0 ? " chip-zero" : ""}`}
-                  onClick={() => setStatusFilter(id)}
-                >
-                  <span>{label}</span>
-                  <span className="chip-count">{runStatusCounts[id]}</span>
-                </button>
-              ))}
-            </div>
+          {!railCollapsed && (
+            <aside
+              className="runs-rail"
+              aria-label={t("历史运行记录列表", "Historical audit runs")}
+            >
+              <div className="row-between gap-sm">
+                <strong className="text-sm">
+                  {t(
+                    `历史记录（${filteredRuns.length}/${runs.length}）`,
+                    `History (${filteredRuns.length}/${runs.length})`,
+                  )}
+                </strong>
+              </div>
+              <div className="input-search-wrap">
+                <input
+                  type="search"
+                  value={runQuery}
+                  onChange={(e) => setRunQuery(e.target.value)}
+                  placeholder={t(
+                    "搜索目标、模型或 ID…",
+                    "Filter target, model, ID…",
+                  )}
+                  aria-label={t("筛选历史记录", "Filter historical runs")}
+                />
+                <span className="input-search-icon">
+                  <Icons.Search size={14} />
+                </span>
+              </div>
+              <div className="chip-group m-0">
+                {(
+                  [
+                    ["all", t("全部", "All")],
+                    ["passed", t("通过", "Passed")],
+                    ["issue", t("含异常", "Issues")],
+                    ["cancelled", t("已取消", "Cancelled")],
+                  ] as [RunStatusFilter, string][]
+                ).map(([id, label]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    className={`chip ${statusFilter === id ? "selected" : ""}${id !== "all" && runStatusCounts[id] === 0 ? " chip-zero" : ""}`}
+                    onClick={() => setStatusFilter(id)}
+                  >
+                    <span>{label}</span>
+                    <span className="chip-count">{runStatusCounts[id]}</span>
+                  </button>
+                ))}
+              </div>
 
-            <div className="runs-list">
-              {filteredRuns.length === 0 ? (
-                <div className="muted text-center p-md">
-                  {t("无匹配的历史记录", "No matching runs")}
-                </div>
-              ) : (
-                filteredRuns.map((run) => {
-                  const isActive = run.id === effectiveRunId;
-                  const dlKey = `${run.id}:html`;
-                  const isExporting = exportingKey === dlKey;
-                  return (
-                    <div
-                      key={run.id}
-                      className={`run-list-item${isActive ? " active" : ""}`}
-                    >
-                      <button
-                        type="button"
-                        className="run-list-select"
-                        aria-current={isActive ? "true" : undefined}
-                        onClick={() => onSelectRun(run.id)}
+              <div className="runs-list">
+                {filteredRuns.length === 0 ? (
+                  <div className="muted text-center p-md">
+                    {t("无匹配的历史记录", "No matching runs")}
+                  </div>
+                ) : (
+                  filteredRuns.map((run) => {
+                    const isActive = run.id === effectiveRunId;
+                    const dlKey = `${run.id}:html`;
+                    const isExporting = exportingKey === dlKey;
+                    return (
+                      <div
+                        key={run.id}
+                        className={`run-list-item${isActive ? " active" : ""}`}
                       >
-                        <div className="row-between gap-sm">
-                          <span
-                            className="run-list-title"
-                            title={run.targetName}
-                          >
-                            {run.targetName}
-                          </span>
-                          <StatusPill
-                            label={
-                              run.evaluation
-                                ? `${run.evaluation.verdictLabel} · ${run.evaluation.customScore}`
-                                : run.scorecard.grade !== "N/A"
-                                  ? `${run.scorecard.grade} · ${run.scorecard.overall}`
-                                  : formatStatus(run.status, locale)
-                            }
-                            tone={gradeTone(run)}
-                            mono
-                          />
-                        </div>
-                        <div className="run-list-meta">
-                          <span
-                            className="mono truncate"
-                            title={run.models.join(", ") || run.id}
-                          >
-                            {run.models.join(", ") || run.id}
-                          </span>
-                        </div>
-                        {run.testSetName && (
-                          <div className="run-list-meta">
-                            <span className="pill mono truncate">
-                              {run.testSetName}
-                            </span>
-                          </div>
-                        )}
-                      </button>
-                      <div className="run-list-actions">
-                        <span className="muted text-xs">
-                          {formatDateTime(run.createdAt, locale)}
-                        </span>
                         <button
                           type="button"
-                          className="btn btn-secondary btn-sm"
-                          disabled={isExporting}
-                          title={t(
-                            "一键下载 HTML 报告",
-                            "Download HTML report",
-                          )}
-                          onClick={() => void handleExportRun(run.id, "html")}
+                          className="run-list-select"
+                          aria-current={isActive ? "true" : undefined}
+                          onClick={() => onSelectRun(run.id)}
                         >
-                          <Icons.Download size={12} />
-                          <span>
-                            {isExporting
-                              ? t("下载中…", "Saving…")
-                              : t("报告", "Report")}
-                          </span>
+                          <div className="row-between gap-sm">
+                            <span
+                              className="run-list-title"
+                              title={run.targetName}
+                            >
+                              {run.targetName}
+                            </span>
+                            <StatusPill
+                              label={
+                                run.evaluation
+                                  ? `${run.evaluation.verdictLabel} · ${run.evaluation.customScore}`
+                                  : run.scorecard.grade !== "N/A"
+                                    ? `${run.scorecard.grade} · ${run.scorecard.overall}`
+                                    : formatStatus(run.status, locale)
+                              }
+                              tone={gradeTone(run)}
+                              mono
+                            />
+                          </div>
+                          <div className="run-list-meta">
+                            <span
+                              className="mono truncate"
+                              title={run.models.join(", ") || run.id}
+                            >
+                              {run.models.join(", ") || run.id}
+                            </span>
+                          </div>
+                          {run.testSetName && (
+                            <div className="run-list-meta">
+                              <span className="pill mono truncate">
+                                {run.testSetName}
+                              </span>
+                            </div>
+                          )}
                         </button>
+                        <div className="run-list-actions">
+                          <span className="muted text-xs">
+                            {formatDateTime(run.createdAt, locale)}
+                          </span>
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            disabled={isExporting}
+                            title={t(
+                              "一键下载 HTML 报告",
+                              "Download HTML report",
+                            )}
+                            onClick={() => void handleExportRun(run.id, "html")}
+                          >
+                            <Icons.Download size={12} />
+                            <span>
+                              {isExporting
+                                ? t("下载中…", "Saving…")
+                                : t("报告", "Report")}
+                            </span>
+                          </button>
+                        </div>
                       </div>
-                    </div>
-                  );
-                })
-              )}
-            </div>
-          </aside>
+                    );
+                  })
+                )}
+              </div>
+            </aside>
+          )}
 
           {/* Right Detail Panel */}
           <div className="bento-stack">
@@ -762,63 +901,78 @@ export function RunDetailView({
                       <button
                         type="button"
                         className="btn btn-secondary btn-sm"
-                        onClick={() => handleExportPdf(locale)}
+                        onClick={handleOpenShareCard}
                       >
-                        <Icons.Printer size={13} />
-                        <span>{t("导出 PDF", "Export PDF")}</span>
+                        <Icons.Share size={13} />
+                        <span>{t("生成验货长图", "Share Card")}</span>
                       </button>
-                      <button
-                        type="button"
-                        className="btn btn-secondary btn-sm"
-                        disabled={exportingKey === `${detail.id}:html`}
-                        onClick={() => void handleExportRun(detail.id, "html")}
-                      >
-                        <Icons.Download size={12} />
-                        <span>
-                          {exportingKey === `${detail.id}:html`
-                            ? t("生成中…", "Exporting…")
-                            : "HTML"}
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-secondary btn-sm"
-                        disabled={exportingKey === `${detail.id}:md`}
-                        onClick={() => void handleExportRun(detail.id, "md")}
-                      >
-                        <Icons.Download size={12} />
-                        <span>
-                          {exportingKey === `${detail.id}:md`
-                            ? t("下载中…", "Saving…")
-                            : "Markdown"}
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-secondary btn-sm"
-                        disabled={exportingKey === `${detail.id}:json`}
-                        onClick={() => void handleExportRun(detail.id, "json")}
-                      >
-                        <Icons.Download size={12} />
-                        <span>
-                          {exportingKey === `${detail.id}:json`
-                            ? t("下载中…", "Saving…")
-                            : "JSON"}
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-secondary btn-sm"
-                        disabled={exportingKey === `${detail.id}:junit`}
-                        onClick={() => void handleExportRun(detail.id, "junit")}
-                      >
-                        <Icons.Download size={12} />
-                        <span>
-                          {exportingKey === `${detail.id}:junit`
-                            ? t("下载中…", "Saving…")
-                            : "JUnit"}
-                        </span>
-                      </button>
+                      {detail.status !== "running" && (
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          disabled={rerunningFailed}
+                          onClick={() => void handleRerunFailed()}
+                        >
+                          <Icons.Refresh size={12} />
+                          <span>
+                            {rerunningFailed
+                              ? t("启动中…", "Starting…")
+                              : detail.caseFailed > 0
+                                ? t("重跑失败项", "Rerun Failed")
+                                : t("快速复测", "Re-audit")}
+                          </span>
+                        </button>
+                      )}
+                      <ActionDropdown
+                        label={t("导出", "Export")}
+                        icon={<Icons.Download size={12} />}
+                        items={[
+                          {
+                            id: "pdf",
+                            label: t("打印 / 导出 PDF", "Print / Save PDF"),
+                            hint: ".pdf",
+                            icon: <Icons.Printer size={13} />,
+                            onClick: () => handleExportPdf(locale),
+                          },
+                          {
+                            id: "html",
+                            label: t("网页报告", "HTML Report"),
+                            hint: ".html",
+                            icon: <Icons.Download size={13} />,
+                            disabled: exportingKey === `${detail.id}:html`,
+                            onClick: () =>
+                              void handleExportRun(detail.id, "html"),
+                          },
+                          {
+                            id: "md",
+                            label: "Markdown",
+                            hint: ".md",
+                            icon: <Icons.Download size={13} />,
+                            disabled: exportingKey === `${detail.id}:md`,
+                            onClick: () =>
+                              void handleExportRun(detail.id, "md"),
+                          },
+                          {
+                            id: "json",
+                            label: t("原始证据 JSON", "Raw Evidence JSON"),
+                            hint: ".json",
+                            icon: <Icons.Download size={13} />,
+                            disabled: exportingKey === `${detail.id}:json`,
+                            onClick: () =>
+                              void handleExportRun(detail.id, "json"),
+                          },
+                          {
+                            id: "junit",
+                            label: t("CI / JUnit XML", "CI / JUnit XML"),
+                            hint: ".xml",
+                            icon: <Icons.Download size={13} />,
+                            disabled: exportingKey === `${detail.id}:junit`,
+                            dividerBefore: true,
+                            onClick: () =>
+                              void handleExportRun(detail.id, "junit"),
+                          },
+                        ]}
+                      />
                     </div>
                   </div>
                 </section>
@@ -1002,12 +1156,20 @@ export function RunDetailView({
                         )}
                       </summary>
                       <div className="mt-sm">
-                        <ScorecardBar scorecard={detail.scorecard} />
+                        <ScorecardBar
+                          scorecard={detail.scorecard}
+                          detail={detail}
+                          wires={wires}
+                        />
                       </div>
                     </details>
                   </div>
                 ) : (
-                  <ScorecardBar scorecard={detail.scorecard} />
+                  <ScorecardBar
+                    scorecard={detail.scorecard}
+                    detail={detail}
+                    wires={wires}
+                  />
                 )}
                 <RunSummaryStrip detail={detail} wires={wires} />
                 <FingerprintForensicsSection
@@ -1163,6 +1325,11 @@ export function RunDetailView({
                     onClose={() => setPreviewOpen(false)}
                   />
                 )}
+
+                <ShareCardModal
+                  data={shareCard}
+                  onClose={() => setShareCard(null)}
+                />
               </>
             )}
           </div>

@@ -8,6 +8,7 @@ import {
 } from "@llmcheck/spec";
 import { api } from "../../api/index.ts";
 import {
+  formatDurationCompact,
   formatRubricDescription,
   formatRubricName,
   formatSuite,
@@ -346,7 +347,7 @@ export function StandardsView() {
                       {t("P95 首字延迟 (TTFT)", "P95 TTFT")}
                     </span>
                     <span className="kv-val mono">
-                      &le; {r.thresholds.maxP95TtftMs}ms
+                      &le; {formatDurationCompact(r.thresholds.maxP95TtftMs)}
                     </span>
                   </div>
                   <div className="kv-row">
@@ -354,7 +355,7 @@ export function StandardsView() {
                       {t("最大流式卡顿 (ITL)", "Max Stall ITL")}
                     </span>
                     <span className="kv-val mono">
-                      &le; {r.thresholds.maxStallMs}ms
+                      &le; {formatDurationCompact(r.thresholds.maxStallMs)}
                     </span>
                   </div>
                   <div className="kv-row">
@@ -536,8 +537,10 @@ export function StandardsView() {
                               {entry.probeSummary}
                             </div>
                           </td>
-                          <td className="mono text-xs std-col-criteria break-anywhere">
-                            {entry.passCriteria}
+                          <td className="std-col-criteria">
+                            <code className="text-xs break-anywhere">
+                              {entry.passCriteria}
+                            </code>
                           </td>
                           <td className="text-sm std-col-fix">
                             <div>{entry.productionImpact}</div>

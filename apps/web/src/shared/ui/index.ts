@@ -1,4 +1,9 @@
 export {
+  ActionDropdown,
+  type ActionDropdownItem,
+  type ActionDropdownProps,
+} from "./ActionDropdown.tsx";
+export {
   AlertBanner,
   type AlertBannerProps,
   type AlertVariant,
@@ -16,8 +21,16 @@ export {
 export { CopyButton, type CopyButtonProps } from "./CopyButton.tsx";
 export { Icons, type IconProps } from "./Icons.tsx";
 export {
+  getMetricTermMeta,
+  InfoHint,
+  MetricTerm,
+  type MetricTermKey,
+  type MetricTermProps,
+} from "./MetricTerm.tsx";
+export {
   buildDiscoveryConnection,
   buildDiscoveryEndpointKey,
+  classifyModelFamily,
   clearModelDiscoveryCache,
   isAutoDiscoverableUrl,
   ModelDiscoveryPicker,
@@ -25,6 +38,7 @@ export {
   toggleCsvModel,
   type DiscoveryEndpointInput,
   type ModelDiscoveryPickerProps,
+  type ModelFamilyBucket,
 } from "./ModelDiscoveryPicker.tsx";
 export {
   EmptyState,
@@ -37,6 +51,12 @@ export {
   ReportPreviewModal,
   type ReportPreviewModalProps,
 } from "./ReportPreviewModal.tsx";
+export {
+  ShareCardModal,
+  type ShareCardData,
+  type ShareCardMetric,
+  type ShareCardModalProps,
+} from "./ShareCardModal.tsx";
 export { StatusPill, toneForStatus, type StatusTone } from "./StatusPill.tsx";
 export {
   resolveSelectedTargetName,

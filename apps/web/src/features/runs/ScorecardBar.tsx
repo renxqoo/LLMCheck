@@ -1,7 +1,16 @@
-import React from "react";
-import type { DimensionScore, Scorecard } from "@llmcheck/spec";
+import React, { useMemo } from "react";
+import type {
+  DimensionScore,
+  RunDetail,
+  Scorecard,
+  WireExchange,
+} from "@llmcheck/spec";
 import { useI18n } from "../../shared/i18n/index.tsx";
-import { StatusPill, type StatusTone } from "../../shared/ui/index.ts";
+import { Icons, StatusPill, type StatusTone } from "../../shared/ui/index.ts";
+import {
+  buildRunDiagnosticHighlights,
+  buildRunRecommendation,
+} from "./runDiagnosisHelper.ts";
 
 function scoreTone(score: number, tested: boolean): StatusTone {
   if (!tested) return "neutral";
@@ -16,8 +25,16 @@ interface DimItem {
   unitLabel: string;
 }
 
-export function ScorecardBar({ scorecard }: { scorecard: Scorecard }) {
-  const { t } = useI18n();
+export function ScorecardBar({
+  scorecard,
+  detail,
+  wires = [],
+}: {
+  scorecard: Scorecard;
+  detail?: RunDetail;
+  wires?: WireExchange[];
+}) {
+  const { locale, t } = useI18n();
   const testedOverall = scorecard.grade !== "N/A";
   const dims: DimItem[] = [
     {
@@ -55,9 +72,18 @@ export function ScorecardBar({ scorecard }: { scorecard: Scorecard }) {
   const testedDims = dims.filter((d) => (d.dim?.testedCount ?? 0) > 0);
   const untestedDims = dims.filter((d) => (d.dim?.testedCount ?? 0) === 0);
 
+  const recommendation = useMemo(
+    () => (detail ? buildRunRecommendation(detail, locale) : null),
+    [detail, locale],
+  );
+  const findings = useMemo(
+    () => (detail ? buildRunDiagnosticHighlights(detail, wires, locale) : []),
+    [detail, wires, locale],
+  );
+
   return (
     <div className="stack-sm">
-      <div className="scorecard-layout">
+      <div className="verdict-hero-grid">
         <section className="card scorecard-hero">
           <div>
             <div className="row-between gap-sm">
@@ -73,17 +99,39 @@ export function ScorecardBar({ scorecard }: { scorecard: Scorecard }) {
               <span className="scorecard-hero-unit">/ 100</span>
             </div>
             <div className="mt-sm">
-              <StatusPill
-                label={
-                  testedOverall
-                    ? t(
-                        `已评估 ${testedDims.length}/${dims.length} 个维度`,
-                        `${testedDims.length} of ${dims.length} dimensions evaluated`,
-                      )
-                    : t("尚未产生有效评分", "Not yet scored")
-                }
-                tone={scoreTone(scorecard.overall, testedOverall)}
-              />
+              {recommendation ? (
+                <span
+                  className={
+                    recommendation.tone === "ok"
+                      ? "badge-alert-ok"
+                      : recommendation.tone === "err"
+                        ? "badge-alert-err"
+                        : recommendation.tone === "warn"
+                          ? "badge-alert-warn"
+                          : "pill"
+                  }
+                >
+                  {recommendation.tone === "err" ||
+                  recommendation.tone === "warn" ? (
+                    <Icons.AlertTriangle size={12} />
+                  ) : recommendation.tone === "ok" ? (
+                    <Icons.Check size={12} />
+                  ) : null}
+                  <span>{recommendation.label}</span>
+                </span>
+              ) : (
+                <StatusPill
+                  label={
+                    testedOverall
+                      ? t(
+                          `已评估 ${testedDims.length}/${dims.length} 个维度`,
+                          `${testedDims.length} of ${dims.length} dimensions`,
+                        )
+                      : t("尚未产生有效评分", "Not yet scored")
+                  }
+                  tone={scoreTone(scorecard.overall, testedOverall)}
+                />
+              )}
             </div>
           </div>
 
@@ -100,65 +148,78 @@ export function ScorecardBar({ scorecard }: { scorecard: Scorecard }) {
             </div>
             <div className="scorecard-scale">
               <span>0</span>
-              <span>{t("评分标准加权总分", "Weighted rubric score")}</span>
+              <span>
+                {t(
+                  `已评 ${testedDims.length}/${dims.length} 维度`,
+                  `${testedDims.length}/${dims.length} dims`,
+                )}
+              </span>
               <span>100</span>
             </div>
           </div>
         </section>
 
-        {testedDims.length > 0 ? (
-          <div className="score-dim-grid">
-            {testedDims.map(({ label, dim, unitLabel }) => {
-              const score = dim?.score ?? 0;
-              return (
-                <div key={label} className="score-dim-card">
-                  <div className="row-between gap-sm">
-                    <span className="score-dim-label">{label}</span>
-                    <span
-                      className={`status-dot ${scoreTone(score, true)}`}
-                      title={`${score}/100`}
+        <section className="diagnosis-box">
+          <div className="row-between row-wrap gap-sm">
+            <strong className="text-md">
+              {t("一分钟诊断摘要", "1-Minute Diagnostic Summary")}
+            </strong>
+            {testedDims.length > 0 && (
+              <div className="row row-wrap gap-xs">
+                {testedDims.map(({ label, dim }) => {
+                  const s = dim?.score ?? 0;
+                  return (
+                    <StatusPill
+                      key={label}
+                      label={`${label} ${s}`}
+                      tone={scoreTone(s, true)}
+                      mono
                     />
-                  </div>
-                  <div>
-                    <div className="hero-metric-sm">{score}</div>
-                    <div className="muted mt-2xs">
-                      {dim
-                        ? `${dim.passedCount}/${dim.testedCount} ${unitLabel}`
-                        : "—"}
-                    </div>
-                  </div>
-                  <div className="progress-track progress-track-sm">
-                    <div
-                      className="progress-fill"
-                      style={{ width: `${Math.min(100, score)}%` }}
-                    />
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {findings.length > 0 ? (
+            <div className="diagnosis-list">
+              {findings.map((item) => (
+                <div key={item.id} className={`diagnosis-item ${item.tone}`}>
+                  <span className="shrink-0 mt-2xs">
+                    {item.tone === "ok" ? (
+                      <Icons.Check size={14} />
+                    ) : (
+                      <Icons.AlertTriangle size={14} />
+                    )}
+                  </span>
+                  <div className="min-w-0">
+                    <strong>{item.title}：</strong>
+                    <span>{item.detail}</span>
                   </div>
                 </div>
-              );
-            })}
-          </div>
-        ) : (
-          <section className="card">
-            <div className="muted">
+              ))}
+            </div>
+          ) : (
+            <div className="muted text-sm">
               {t(
-                "本次运行尚未完成可评分维度（可能已取消、超时或全部用例跳过）。请展开下方「用例诊断」或「报文抓包」排查具体原因。",
-                "No scored dimensions yet (run may have been cancelled, timed out, or skipped). Inspect Cases or Wires below.",
+                "本次运行尚未产生可诊断维度（可能正在运行、已取消或全部跳过）。请查看下方用例明细或抓包报文。",
+                "No diagnostic findings yet (run may be active, cancelled, or skipped). Check cases or wires below.",
               )}
             </div>
-          </section>
-        )}
-      </div>
+          )}
 
-      {untestedDims.length > 0 && testedDims.length > 0 && (
-        <div className="scorecard-untested-bar">
-          <span>{t("本次未包含维度：", "Not tested in this run:")}</span>
-          {untestedDims.map((d) => (
-            <span key={d.label} className="pill">
-              {d.label}
-            </span>
-          ))}
-        </div>
-      )}
+          {untestedDims.length > 0 && testedDims.length > 0 && (
+            <div className="row row-wrap gap-xs items-center text-xs muted">
+              <span>{t("未包含维度：", "Not included:")}</span>
+              {untestedDims.map((d) => (
+                <span key={d.label} className="pill text-xs">
+                  {d.label}
+                </span>
+              ))}
+            </div>
+          )}
+        </section>
+      </div>
     </div>
   );
 }

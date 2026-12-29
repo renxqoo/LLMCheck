@@ -1,0 +1,296 @@
+import type { RunDetail, RunSummary, WireExchange } from "@llmcheck/spec";
+import {
+  formatDurationCompact,
+  formatProtocolCompact,
+  formatSuite,
+  type Locale,
+} from "../../shared/i18n/index.tsx";
+import type { StatusTone } from "../../shared/ui/index.ts";
+import {
+  classifyCaseStreamMode,
+  computeEnrichedRunMetrics,
+  resolveCaseWaterfall,
+} from "./runMetricsHelper.ts";
+
+export interface DiagnosticFinding {
+  id: string;
+  tone: StatusTone;
+  title: string;
+  detail: string;
+}
+
+export type ExclusiveRunBucket = "passed" | "issue" | "cancelled";
+
+export function classifyRunFilterBucket(run: {
+  status: RunSummary["status"];
+  caseFailed: number;
+  scorecard: { grade: RunSummary["scorecard"]["grade"] };
+  evaluation?: RunSummary["evaluation"];
+}): ExclusiveRunBucket {
+  if (run.status === "cancelled" || run.status === "aborted_on_restart") {
+    return "cancelled";
+  }
+  if (
+    run.status === "failed" ||
+    run.status === "budget_exceeded" ||
+    run.scorecard.grade === "F" ||
+    run.caseFailed > 0 ||
+    run.evaluation?.verdict === "fail"
+  ) {
+    return "issue";
+  }
+  return "passed";
+}
+
+export function buildRunRecommendation(
+  detail: RunDetail,
+  locale: Locale,
+): { label: string; tone: StatusTone } {
+  if (detail.status === "running") {
+    return {
+      label: locale === "zh" ? "体检执行中" : "Audit Running",
+      tone: "warn",
+    };
+  }
+  if (detail.status === "cancelled" || detail.status === "aborted_on_restart") {
+    return {
+      label: locale === "zh" ? "已中途取消" : "Cancelled",
+      tone: "neutral",
+    };
+  }
+  if (detail.evaluation) {
+    return {
+      label: detail.evaluation.verdictLabel,
+      tone:
+        detail.evaluation.verdict === "pass"
+          ? "ok"
+          : detail.evaluation.verdict === "warn"
+            ? "warn"
+            : "err",
+    };
+  }
+  if (detail.scorecard.grade === "N/A") {
+    return {
+      label: locale === "zh" ? "暂无有效评分" : "Unscored",
+      tone: "neutral",
+    };
+  }
+  if (detail.scorecard.overall >= 85 && detail.caseFailed === 0) {
+    return {
+      label: locale === "zh" ? "建议主力上线" : "Recommended Primary",
+      tone: "ok",
+    };
+  }
+  if (detail.scorecard.overall >= 65) {
+    return {
+      label: locale === "zh" ? "备选 · 需关注告警" : "Backup · Review Warnings",
+      tone: "warn",
+    };
+  }
+  return {
+    label: locale === "zh" ? "不建议直接上线" : "Not Recommended",
+    tone: "err",
+  };
+}
+
+export function buildRunDiagnosticHighlights(
+  detail: RunDetail,
+  wires: WireExchange[],
+  locale: Locale,
+): DiagnosticFinding[] {
+  const findings: DiagnosticFinding[] = [];
+  const metrics = computeEnrichedRunMetrics(detail, wires);
+
+  // 1. Fake streaming detection (highest-impact relay cheating signal)
+  let fakeStreamCases = 0;
+  for (const c of detail.cases) {
+    const wf = resolveCaseWaterfall(c, wires);
+    if (classifyCaseStreamMode(c, wf, wires) === "fake") {
+      fakeStreamCases += 1;
+    }
+  }
+  if (fakeStreamCases > 0) {
+    findings.push({
+      id: "fake-stream",
+      tone: "err",
+      title:
+        locale === "zh"
+          ? `检出 ${fakeStreamCases} 项假流式输出`
+          : `Fake streaming detected in ${fakeStreamCases} case(s)`,
+      detail:
+        locale === "zh"
+          ? "网关疑似攒齐完整回复后一次性吐出（或开启了代理缓冲），严重影响交互打字机体验。"
+          : "Gateway buffered replies before flushing in a burst (check proxy_buffering).",
+    });
+  }
+
+  // 2. Authenticity issue
+  const authDim = detail.scorecard.modelAuthenticity;
+  if (authDim.testedCount > 0 && authDim.score < 80) {
+    findings.push({
+      id: "auth-warn",
+      tone: authDim.score < 50 ? "err" : "warn",
+      title:
+        locale === "zh"
+          ? `模型真伪核验异常（${authDim.score}/100）`
+          : `Authenticity anomaly (${authDim.score}/100)`,
+      detail:
+        locale === "zh"
+          ? "检测到疑似换模、量化降级或加密思考签名篡改，建议展开下方「真伪取证」核查证据。"
+          : "Possible model swap, downgrade, or tampered thinking signature; inspect forensic evidence below.",
+    });
+  }
+
+  // 3. Failures & timeouts
+  if (detail.caseFailed > 0) {
+    const timeoutCases = detail.cases.filter(
+      (c) =>
+        c.status === "failed" &&
+        (c.error?.message?.toLowerCase().includes("timed out") ||
+          c.assertions.some((a) =>
+            a.message.toLowerCase().includes("timed out"),
+          )),
+    ).length;
+    findings.push({
+      id: "failures",
+      tone: "err",
+      title:
+        locale === "zh"
+          ? `${detail.caseFailed}/${detail.caseTotal} 项检测未通过${timeoutCases > 0 ? `（含 ${timeoutCases} 项超时）` : ""}`
+          : `${detail.caseFailed}/${detail.caseTotal} cases failed${timeoutCases > 0 ? ` (${timeoutCases} timed out)` : ""}`,
+      detail:
+        locale === "zh"
+          ? "可在下方「用例诊断」一键复制脱敏 curl 复现命令，直接发给供应商排查。"
+          : "Open Cases Diagnostics below to copy redacted curl commands for reproduction.",
+    });
+  }
+
+  // 4. Slow TTFT or severe streaming stalls
+  const ttftP50 = metrics.ttftDistribution?.p50Ms;
+  if (ttftP50 !== undefined && ttftP50 > 5000) {
+    findings.push({
+      id: "slow-ttft",
+      tone: "warn",
+      title:
+        locale === "zh"
+          ? `首字响应偏慢（P50 ${formatDurationCompact(ttftP50)}）`
+          : `Slow first-token latency (P50 ${formatDurationCompact(ttftP50)})`,
+      detail:
+        metrics.totalStallCount > 0
+          ? locale === "zh"
+            ? `同时观测到 ${metrics.totalStallCount} 次流式卡顿（ITL P95 ${formatDurationCompact(metrics.itlP95Ms ?? 0)}）。`
+            : `Also observed ${metrics.totalStallCount} stream stall(s) (ITL P95 ${formatDurationCompact(metrics.itlP95Ms ?? 0)}).`
+          : locale === "zh"
+            ? "等待首个字符时间较长，对话类场景体感延迟明显。"
+            : "Long initial wait before first visible token impacts interactive UX.",
+    });
+  } else if (metrics.totalStallCount >= 3) {
+    findings.push({
+      id: "stream-stalls",
+      tone: "warn",
+      title:
+        locale === "zh"
+          ? `流式输出卡顿 ${metrics.totalStallCount} 次`
+          : `${metrics.totalStallCount} streaming stalls detected`,
+      detail:
+        locale === "zh"
+          ? `出字间隔抖动 P95 达 ${formatDurationCompact(metrics.itlP95Ms ?? 0)}，建议对比其他渠道。`
+          : `Inter-token latency P95 reached ${formatDurationCompact(metrics.itlP95Ms ?? 0)}.`,
+    });
+  }
+
+  // 5. Positive signals (KV Cache / Clean Pass)
+  if (
+    metrics.cacheHitRatePct !== undefined &&
+    metrics.cacheHitRatePct >= 5 &&
+    findings.length < 3
+  ) {
+    findings.push({
+      id: "kv-hit",
+      tone: "ok",
+      title:
+        locale === "zh"
+          ? `KV 缓存生效（命中率 ${metrics.cacheHitRatePct.toFixed(1)}%）`
+          : `KV cache active (${metrics.cacheHitRatePct.toFixed(1)}% hit rate)`,
+      detail:
+        locale === "zh"
+          ? `已读取 ${metrics.totalCacheReadTokens.toLocaleString()} 个缓存 token，可降低长对话成本。`
+          : `Reused ${metrics.totalCacheReadTokens.toLocaleString()} cached tokens.`,
+    });
+  }
+
+  if (
+    detail.caseFailed === 0 &&
+    detail.caseTotal > 0 &&
+    fakeStreamCases === 0
+  ) {
+    findings.unshift({
+      id: "all-passed",
+      tone: "ok",
+      title:
+        locale === "zh"
+          ? `全部 ${detail.casePassed}/${detail.caseTotal} 项检查通过，未检出假流式`
+          : `All ${detail.casePassed}/${detail.caseTotal} checks passed with clean streaming`,
+      detail:
+        ttftP50 !== undefined
+          ? locale === "zh"
+            ? `首字延迟 P50 ${formatDurationCompact(ttftP50)}，解码速度 ${metrics.avgDecodeTps ?? metrics.avgE2eTps ?? "—"} tok/s。`
+            : `TTFT P50 ${formatDurationCompact(ttftP50)}, decode speed ${metrics.avgDecodeTps ?? metrics.avgE2eTps ?? "—"} tok/s.`
+          : locale === "zh"
+            ? "各项协议与稳定性校验均正常，可作为主力候选渠道。"
+            : "Protocol and stability assertions passed cleanly.",
+    });
+  }
+
+  return findings.slice(0, 3);
+}
+
+export function formatFriendlyCaseTitle(
+  caseId: string,
+  suiteId: string,
+  protocol: string,
+  locale: Locale,
+): string {
+  const protoLabel = formatProtocolCompact(protocol, locale);
+  const suiteLabel = formatSuite(suiteId, locale);
+  const parts = caseId.split(".");
+  const tail = parts.slice(-2).join(" · ");
+
+  const lower = caseId.toLowerCase();
+  if (lower.includes("cursor-chain")) {
+    return locale === "zh"
+      ? `${protoLabel} · 多步游标工具链`
+      : `${protoLabel} · Cursor Tool Chain`;
+  }
+  if (lower.includes("basic")) {
+    return locale === "zh"
+      ? `${protoLabel} · 基础非流式连通`
+      : `${protoLabel} · Basic Non-Stream`;
+  }
+  if (lower.includes("streaming") || lower.endsWith(".stream")) {
+    return locale === "zh"
+      ? `${protoLabel} · ${suiteLabel}（流式）`
+      : `${protoLabel} · ${suiteLabel} (Stream)`;
+  }
+  if (lower.endsWith(".json")) {
+    return locale === "zh"
+      ? `${protoLabel} · ${suiteLabel}（非流式 JSON）`
+      : `${protoLabel} · ${suiteLabel} (JSON)`;
+  }
+  if (lower.includes("parallel_tools")) {
+    return locale === "zh"
+      ? `${protoLabel} · 并行工具调用`
+      : `${protoLabel} · Parallel Tool Calls`;
+  }
+  if (lower.includes("structured_output")) {
+    return locale === "zh"
+      ? `${protoLabel} · 严格结构化输出`
+      : `${protoLabel} · Structured Output`;
+  }
+  if (lower.includes("cache")) {
+    return locale === "zh"
+      ? `${protoLabel} · KV 缓存验真`
+      : `${protoLabel} · Prompt Cache Check`;
+  }
+  return `${protoLabel} · ${suiteLabel}${tail ? ` (${tail})` : ""}`;
+}

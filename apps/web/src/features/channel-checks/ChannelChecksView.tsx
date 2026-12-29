@@ -101,18 +101,22 @@ export function ChannelChecksView({
     text: string;
   } | null>(null);
 
-  // Sync temporary channel toggle once saved targets finish loading asynchronously
+  // Auto-select first saved target once targets load asynchronously so users don't hit an empty disabled CTA
   useEffect(() => {
     if (
       !userTouchedChannelsRef.current &&
       !url.trim() &&
       !apiKey.trim() &&
-      targets.length > 0 &&
-      temporary
+      targets.length > 0
     ) {
-      setTemporary(false);
+      if (temporary) {
+        setTemporary(false);
+      }
+      if (saved.length === 0 && targets[0]) {
+        setSaved([targets[0].name]);
+      }
     }
-  }, [targets.length, url, apiKey, temporary]);
+  }, [targets, url, apiKey, temporary, saved.length]);
 
   const { report, recent, setReport, setRecent, active } =
     useChannelCheckPolling(setError);
