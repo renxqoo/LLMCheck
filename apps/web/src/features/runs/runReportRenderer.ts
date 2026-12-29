@@ -6,8 +6,11 @@ import type {
   WireExchange,
 } from "@llmcheck/spec";
 import {
+  dedupeAssertionMessage,
   formatDateTime,
+  formatDurationCompact,
   formatLayer,
+  formatProtocolCompact,
   formatProtocolLabel,
   formatRubricDescription,
   formatRubricName,
@@ -159,11 +162,21 @@ export function buildRunMarkdownReport(
     `- **${zh ? "生成时间" : "Timestamp"}**: ${formatDateTime(detail.createdAt, locale)}`,
     `- **${zh ? "运行状态" : "Status"}**: ${formatStatus(detail.status, locale)} (${detail.gatePassed ? (zh ? "门禁通过" : "Gate PASS") : zh ? "门禁未通过" : "Gate FAIL"})`,
     `- **${zh ? "评分标准" : "Rubric"}**: ${formatRubricName(detail.rubricId, detail.rubricApplied?.name ?? detail.rubricId, locale)} (\`${detail.rubricId}@${detail.rubricVersion}\`)`,
+    ...(detail.testSetName
+      ? [
+          `- **${zh ? "自定义测试集" : "Custom TestSet"}**: \`${detail.testSetName}@v${detail.testSetVersion ?? 1}\``,
+        ]
+      : []),
+    ...(detail.evaluation
+      ? [
+          `- **${zh ? "自定义判定结论" : "Custom Verdict"}**: **${detail.evaluation.verdictLabel}** (${detail.evaluation.customScore}/100 · ${detail.evaluation.summary})`,
+        ]
+      : []),
     `- **${zh ? "被测模型" : "Models"}**: ${detail.models.map((mod) => `\`${mod}\``).join(", ")}`,
     `- **${zh ? "接口协议" : "Protocols"}**: ${detail.protocols.map((p) => formatProtocolLabel(p, locale)).join(" / ")}`,
     `- **${zh ? "综合评级" : "Grade"}**: **${s.grade}** (${s.grade !== "N/A" ? `${s.overall}/100` : zh ? "未评分" : "N/A"})`,
     `- **${zh ? "用例概况" : "Cases"}**: ${detail.casePassed}/${detail.caseTotal} ${zh ? "通过" : "passed"} (${zh ? "警告" : "warn"} ${detail.caseWarned}, ${zh ? "失败" : "fail"} ${detail.caseFailed}, ${zh ? "波动" : "flaky"} ${detail.caseFlaky})`,
-    `- **${zh ? "估算费用" : "Est. Spend"}**: $${m.totalEstimatedCostUsd.toFixed(4)} (${m.totalInputTokens.toLocaleString()} ${zh ? "输入" : "in"} / ${m.totalOutputTokens.toLocaleString()} ${zh ? "输出词元" : "out tokens"}${m.effectiveUsdPer1MOutput !== undefined ? ` · $${m.effectiveUsdPer1MOutput}/1M` : ""})`,
+    `- **${zh ? "估算费用" : "Est. Spend"}**: $${m.totalEstimatedCostUsd.toFixed(4)} (${m.totalInputTokens.toLocaleString()} ${zh ? "输入" : "in"} / ${m.totalOutputTokens.toLocaleString()} ${zh ? "输出 token" : "out tokens"}${m.effectiveUsdPer1MOutput !== undefined ? ` · $${m.effectiveUsdPer1MOutput}/1M` : ""})`,
     `- **${zh ? "KV 缓存效率" : "KV Cache"}**: ${m.cacheHitRatePct !== undefined ? `${m.cacheHitRatePct.toFixed(1)}% (${zh ? "命中读" : "read"} ${m.totalCacheReadTokens.toLocaleString()}${m.totalCacheCreationTokens > 0 ? ` / ${zh ? "写入" : "write"} ${m.totalCacheCreationTokens.toLocaleString()}` : ""} · ${zh ? "估算省" : "est. save"} ${m.cacheSavingsPct ?? 0}%${m.cacheSpeedupRatio ? ` · ${zh ? "加速" : "speedup"} ${m.cacheSpeedupRatio}x` : ""})` : zh ? "未检测到缓存命中" : "No cache hits observed"}`,
     `- **${zh ? "时延与吞吐" : "Latency & Throughput"}**: TTFT P50/P95=${m.ttftDistribution ? `${m.ttftDistribution.p50Ms ?? "—"}/${m.ttftDistribution.p95Ms ?? "—"}ms` : "—"} | ${zh ? "输出速度" : "TPS"}=${m.avgDecodeTps ?? m.avgE2eTps ?? "—"} | Prefill=${m.avgPrefillTps ?? "—"} | TPOT=${m.avgTpotMs !== undefined ? `${m.avgTpotMs}ms` : "—"}`,
     "",
@@ -187,6 +200,31 @@ export function buildRunMarkdownReport(
     lines.push(
       `| ${name} | ${dim.testedCount > 0 ? `${dim.score}/100` : zh ? "未测试" : "Not tested"} | ${dim.passedCount}/${dim.testedCount} |`,
     );
+  }
+
+  if (detail.evaluation && detail.evaluation.ruleResults.length > 0) {
+    lines.push(
+      "",
+      zh ? "## 自定义测试集达标规则明细" : "## Custom TestSet Evaluation Rules",
+      "",
+      zh
+        ? "| 规则 | 指标字段 | 观测值 | 目标条件 | 状态 | 说明 |"
+        : "| Rule | Metric Field | Observed | Target | Status | Details |",
+      "| --- | --- | --- | --- | --- | --- |",
+    );
+    for (const r of detail.evaluation.ruleResults) {
+      const obs =
+        r.observedValue !== undefined && r.observedValue !== null
+          ? String(r.observedValue)
+          : "—";
+      const tgt =
+        r.target !== undefined
+          ? `${r.op} ${typeof r.target === "string" ? r.target : JSON.stringify(r.target)}`
+          : r.op;
+      lines.push(
+        `| ${r.label.replace(/\|/g, "\\|")} | \`${r.field}\` | \`${obs}\` | \`${tgt.replace(/\|/g, "\\|")}\` | **${r.status.toUpperCase()}** | ${r.message.replace(/\|/g, "\\|")} |`,
+      );
+    }
   }
 
   if (detail.fingerprintReports.length > 0) {
@@ -251,14 +289,21 @@ export function buildRunHtmlReport(
   const embedded = Boolean(extras.embedded);
 
   const s = detail.scorecard;
-  const testedOverall = s.grade !== "N/A";
-  const overallTone = !testedOverall
-    ? "warn"
-    : s.overall >= 85
+  const ev = detail.evaluation;
+  const testedOverall = ev ? true : s.grade !== "N/A";
+  const overallTone = ev
+    ? ev.verdict === "pass"
       ? "ok"
-      : s.overall >= 65
+      : ev.verdict === "warn"
         ? "warn"
-        : "fail";
+        : "fail"
+    : !testedOverall
+      ? "warn"
+      : s.overall >= 85
+        ? "ok"
+        : s.overall >= 65
+          ? "warn"
+          : "fail";
   const created = formatDateTime(detail.createdAt, locale);
   const passPct =
     detail.caseTotal > 0
@@ -302,28 +347,30 @@ export function buildRunHtmlReport(
     .filter((d) => d.dim && d.dim.testedCount > 0 && d.dim.score < 70)
     .map((d) => d.name);
 
-  const execTitle = !testedOverall
-    ? zh
-      ? "本次任务未产生完整评分（已取消或用例被跳过）"
-      : "Run did not produce a complete score (cancelled or skipped)"
-    : s.overall >= 85
+  const execTitle = ev
+    ? `${ev.verdictLabel} (${ev.customScore}/100)`
+    : !testedOverall
       ? zh
-        ? "验收通过：通道整体表现稳定合规"
-        : "Audit Passed: Endpoint meets quality and compliance bar"
-      : s.overall >= 65
+        ? "本次任务未产生完整评分（已取消或用例被跳过）"
+        : "Run did not produce a complete score (cancelled or skipped)"
+      : s.overall >= 85
         ? zh
-          ? "存在风险项：建议排查警告与失败用例后再上线"
-          : "Caution: Resolve warnings and failures before production rollout"
-        : failingDimNames.length > 0
+          ? "验收通过：通道整体表现稳定合规"
+          : "Audit Passed: Endpoint meets quality and compliance bar"
+        : s.overall >= 65
           ? zh
-            ? `验收不通过：${failingDimNames.join("、")}未达标`
-            : `Audit Failed: ${failingDimNames.join(", ")} below quality bar`
-          : zh
-            ? "验收不通过：存在未通过的关键用例或门禁项"
-            : "Audit Failed: Quality gate or critical case failed";
+            ? "存在风险项：建议排查警告与失败用例后再上线"
+            : "Caution: Resolve warnings and failures before production rollout"
+          : failingDimNames.length > 0
+            ? zh
+              ? `验收不通过：${failingDimNames.join("、")}未达标`
+              : `Audit Failed: ${failingDimNames.join(", ")} below quality bar`
+            : zh
+              ? "验收不通过：存在未通过的关键用例或门禁项"
+              : "Audit Failed: Quality gate or critical case failed";
 
   const execDesc = zh
-    ? `共执行 ${detail.caseTotal} 项用例（通过 ${detail.casePassed} 项、警告 ${detail.caseWarned} 项、失败 ${detail.caseFailed} 项、波动 ${detail.caseFlaky} 项），累计消耗 ${totalTokens.toLocaleString()} 词元${m.cacheHitRatePct !== undefined ? `（KV 缓存命中率 ${m.cacheHitRatePct.toFixed(1)}%，命中读 ${m.totalCacheReadTokens.toLocaleString()} 词元）` : ""}，估算费用 $${m.totalEstimatedCostUsd.toFixed(4)}。`
+    ? `共执行 ${detail.caseTotal} 项用例（通过 ${detail.casePassed} 项、警告 ${detail.caseWarned} 项、失败 ${detail.caseFailed} 项、波动 ${detail.caseFlaky} 项），累计消耗 ${totalTokens.toLocaleString()} token${m.cacheHitRatePct !== undefined ? `（KV 缓存命中率 ${m.cacheHitRatePct.toFixed(1)}%，命中读 ${m.totalCacheReadTokens.toLocaleString()} token）` : ""}，估算费用 $${m.totalEstimatedCostUsd.toFixed(4)}。`
     : `Executed ${detail.caseTotal} case(s) (${detail.casePassed} passed, ${detail.caseWarned} warned, ${detail.caseFailed} failed, ${detail.caseFlaky} flaky) across ${totalTokens.toLocaleString()} tokens${m.cacheHitRatePct !== undefined ? ` (KV cache hit ${m.cacheHitRatePct.toFixed(1)}%, read ${m.totalCacheReadTokens.toLocaleString()})` : ""} ($${m.totalEstimatedCostUsd.toFixed(4)} est.).`;
 
   const ttft = m.ttftDistribution;
@@ -354,9 +401,9 @@ export function buildRunHtmlReport(
   const tpsSub =
     primaryTps !== undefined
       ? zh
-        ? `${primaryTps} 词元/秒${m.avgTpotMs !== undefined ? ` · TPOT ${m.avgTpotMs}ms` : ""}`
+        ? `${primaryTps} token/秒${m.avgTpotMs !== undefined ? ` · TPOT ${m.avgTpotMs}ms` : ""}`
         : `${primaryTps} tok/s${m.avgTpotMs !== undefined ? ` · TPOT ${m.avgTpotMs}ms` : ""}`
-      : `${totalTokens.toLocaleString()} ${zh ? "词元" : "tokens"}`;
+      : `${totalTokens.toLocaleString()} ${zh ? "token" : "tokens"}`;
 
   // Section 2: Scorecard
   const testedDims = dimDefs.filter((x) => x.dim && x.dim.testedCount > 0);
@@ -381,6 +428,27 @@ export function buildRunHtmlReport(
     ${
       untestedDims.length > 0
         ? `<div class="muted" style="margin-top:10px">${zh ? "本次未包含维度：" : "Not tested in this run: "}${untestedDims.map((x) => escapeReportHtml(x.name)).join(" · ")}</div>`
+        : ""
+    }
+    ${
+      detail.evaluation
+        ? `<div class="sub-panel" style="margin-top:14px">
+            <div class="dim-row" style="margin-bottom:8px">
+              <h3 style="margin:0">${zh ? "自定义测试集判定报告" : "Custom TestSet Evaluation"} ${detail.evaluation.testSetName ? `<span class="pill mono">${escapeReportHtml(detail.evaluation.testSetName)}@v${detail.evaluation.testSetVersion ?? 1}</span>` : ""}</h3>
+              <div><span class="pill ${pillClass(detail.evaluation.verdict)}">${escapeReportHtml(detail.evaluation.verdictLabel)}</span> <b class="mono" style="margin-left:6px">${detail.evaluation.customScore}/100</b></div>
+            </div>
+            <p class="muted" style="margin:0 0 10px">${escapeReportHtml(detail.evaluation.summary)}</p>
+            ${
+              detail.evaluation.ruleResults.length > 0
+                ? `<div class="table-wrap"><table><thead><tr><th class="nowrap">${zh ? "规则" : "Rule"}</th><th class="nowrap">${zh ? "指标字段" : "Metric"}</th><th class="nowrap">${zh ? "观测值" : "Observed"}</th><th class="nowrap">${zh ? "目标条件" : "Target"}</th><th class="nowrap">${zh ? "状态" : "Status"}</th><th>${zh ? "说明" : "Details"}</th></tr></thead><tbody>${detail.evaluation.ruleResults
+                    .map(
+                      (r) =>
+                        `<tr><td><b>${escapeReportHtml(r.label)}</b></td><td class="mono nowrap">${escapeReportHtml(r.field)}</td><td class="mono nowrap">${escapeReportHtml(r.observedValue !== undefined && r.observedValue !== null ? String(r.observedValue) : "—")}</td><td class="mono nowrap">${escapeReportHtml(`${r.op} ${r.target !== undefined ? (typeof r.target === "string" ? r.target : JSON.stringify(r.target)) : ""}`.trim())}</td><td class="nowrap"><span class="pill ${pillClass(r.status)}">${escapeReportHtml(r.status.toUpperCase())}</span></td><td>${escapeReportHtml(r.message)}</td></tr>`,
+                    )
+                    .join("")}</tbody></table></div>`
+                : ""
+            }
+          </div>`
         : ""
     }
     ${
@@ -419,10 +487,14 @@ export function buildRunHtmlReport(
                     <td class="mono"><b>${escapeReportHtml(c.modelId)}</b></td>
                     <td>${escapeReportHtml(c.family || "—")}</td>
                     <td class="mono">${((c.posteriorProbability ?? c.similarity) * 100).toFixed(1)}%</td>
+                    <td class="mono">${c.engineScores?.sequence != null ? `${(c.engineScores.sequence * 100).toFixed(0)}%` : "—"}</td>
                     <td class="mono">${c.jsdDistance != null ? c.jsdDistance.toFixed(3) : "—"}</td>
                   </tr>`,
               )
               .join("");
+            const bankBadge = fp.statisticalSummary?.sequenceBankSource
+              ? ` <span class="pill mono">${escapeReportHtml(fp.statisticalSummary.sequenceBankSource)}</span>`
+              : "";
             const layerRows = (fp.layers ?? [])
               .map(
                 (ly) =>
@@ -435,12 +507,12 @@ export function buildRunHtmlReport(
               .join("");
             return `<div class="sub-panel">
               <div class="dim-row" style="margin-bottom:10px">
-                <div><b class="mono" style="font-size:14px">${escapeReportHtml(fp.claimedModel)}</b> <span class="pill">${escapeReportHtml(formatProtocolLabel(fp.protocol, locale))}</span></div>
+                <div><b class="mono" style="font-size:14px">${escapeReportHtml(fp.claimedModel)}</b> <span class="pill">${escapeReportHtml(formatProtocolLabel(fp.protocol, locale))}</span>${bankBadge}</div>
                 <div><span class="pill ${fpCls}">${escapeReportHtml(formatVerdict(fp.verdict, locale))}</span> <b class="mono" style="margin-left:8px">${fp.authenticityScore}/100</b></div>
               </div>
               ${
                 candRows
-                  ? `<div class="table-wrap" style="margin-bottom:10px"><table><thead><tr><th>#</th><th>${zh ? "候选模型" : "Candidate"}</th><th>${zh ? "家族" : "Family"}</th><th>${zh ? "匹配概率" : "Match"}</th><th>${zh ? "分布散度 (JSD)" : "JSD"}</th></tr></thead><tbody>${candRows}</tbody></table></div>`
+                  ? `<div class="table-wrap" style="margin-bottom:10px"><table><thead><tr><th>#</th><th>${zh ? "候选模型" : "Candidate"}</th><th>${zh ? "家族" : "Family"}</th><th>${zh ? "匹配概率" : "Match"}</th><th>${zh ? "序列指纹" : "Sequence"}</th><th>${zh ? "分布散度 (JSD)" : "JSD"}</th></tr></thead><tbody>${candRows}</tbody></table></div>`
                   : ""
               }
               <div class="table-wrap"><table><thead><tr><th>${zh ? "检测层" : "Layer"}</th><th>${zh ? "状态" : "Status"}</th><th>${zh ? "取证摘要" : "Summary"}</th></tr></thead><tbody>${layerRows}</tbody></table></div>
@@ -558,13 +630,11 @@ export function buildRunHtmlReport(
               ? `<span class="pill">${zh ? "非流式" : "Non-stream"}</span>`
               : `<span class="muted">—</span>`;
       return `<tr>
-        <td class="mono">${escapeReportHtml(c.caseId)}</td>
-        <td class="mono nowrap">${wf?.ttfbMs ?? "—"}</td>
-        <td class="mono nowrap">${wf?.ttftMs ?? (c.ttftMs != null ? Math.round(c.ttftMs) : "—")}</td>
+        <td class="mono break-anywhere">${escapeReportHtml(c.caseId)}</td>
+        <td class="mono nowrap">${wf?.ttfbMs !== undefined ? `${Math.round(wf.ttfbMs)}` : "—"} / ${wf?.ttftMs !== undefined ? `${Math.round(wf.ttftMs)}` : c.ttftMs != null ? `${Math.round(c.ttftMs)}` : "—"}</td>
         <td class="mono nowrap">${tpsCell}</td>
-        <td class="mono nowrap">${wf?.prefillTps ?? "—"}</td>
         <td class="mono nowrap">${wf?.tpotMs !== undefined ? `${wf.tpotMs}ms` : "—"}</td>
-        <td class="mono nowrap">${wf?.itlP95Ms ?? "—"} / ${wf?.maxItlMs ?? c.maxItlMs ?? "—"}</td>
+        <td class="mono nowrap">${wf?.itlP95Ms !== undefined ? Math.round(wf.itlP95Ms) : "—"} / ${wf?.maxItlMs != null ? Math.round(wf.maxItlMs) : c.maxItlMs != null ? Math.round(c.maxItlMs) : "—"}</td>
         <td class="nowrap">${streamCell}</td>
         <td><div class="wf-bar"><div class="wf-ttfb" style="width:${pTtfb}%"></div><div class="wf-think" style="width:${pThink}%"></div><div class="wf-decode" style="width:${pDec}%"></div></div></td>
       </tr>`;
@@ -595,7 +665,7 @@ export function buildRunHtmlReport(
               ).sort((a, b) => a - b);
               return `<div style="margin-bottom:10px">
                 <b class="mono">${escapeReportHtml(c.caseId)}</b> · ${zh ? "截断模式" : "Pattern"}=<code>${escapeReportHtml(c.metrics.truncationPattern ?? (zh ? "无" : "none"))}</code> · ${zh ? "有效窗口" : "ECL"}=<code>${escapeReportHtml(c.metrics.effectiveContextTokens ?? "—")}</code>
-                <div class="table-wrap" style="margin-top:6px"><table><thead><tr><th>${zh ? "深度 (词元)" : "Depth (tok)"}</th>${positions.map((p) => `<th>${Math.round(p * 100)}%</th>`).join("")}</tr></thead><tbody>${depths
+                <div class="table-wrap" style="margin-top:6px"><table><thead><tr><th>${zh ? "深度 (token)" : "Depth (tok)"}</th>${positions.map((p) => `<th>${Math.round(p * 100)}%</th>`).join("")}</tr></thead><tbody>${depths
                   .map(
                     (dep) =>
                       `<tr><td class="mono">${dep}</td>${positions
@@ -625,10 +695,14 @@ export function buildRunHtmlReport(
           ? `<div class="muted mono" style="margin-top:4px">${zh ? "输入" : "In"} ${kv.effectiveInput.toLocaleString()} · ${zh ? "输出" : "Out"} ${kv.outputTokens.toLocaleString()}${kv.cacheRead > 0 ? ` · <span class="pill pass">${zh ? "KV 命中" : "KV Hit"} ${kv.cacheRead.toLocaleString()} (${kv.cacheHitRatePct ?? 0}%)</span>` : ""}${kv.reasoningTokens > 0 ? ` · ${zh ? "思考" : "Think"} ${kv.reasoningTokens.toLocaleString()}` : ""}</div>`
           : "";
       const assertHtml = c.assertions
-        .map(
-          (a) =>
-            `<div style="font-size:12px;margin-top:3px">${a.passed ? "✓" : "✕"} <b>${escapeReportHtml(localizeRunText(a.name, locale))}</b>：${escapeReportHtml(localizeRunText(a.message, locale))}</div>`,
-        )
+        .map((a) => {
+          const nameText = localizeRunText(a.name, locale);
+          const msgText = dedupeAssertionMessage(
+            nameText,
+            localizeRunText(a.message, locale),
+          );
+          return `<div style="font-size:12px;margin-top:3px">${a.passed ? "✓" : "✕"} <b>${escapeReportHtml(nameText)}</b>${msgText ? `：${escapeReportHtml(msgText)}` : ""}</div>`;
+        })
         .join("");
       const diagHtml = (c.diagnostics ?? [])
         .map(
@@ -637,10 +711,10 @@ export function buildRunHtmlReport(
         )
         .join("");
       return `<tr data-status="${escapeReportHtml(c.status)}">
-        <td><div class="mono"><b>${c.ruleId ? `[${escapeReportHtml(c.ruleId)}] ` : ""}${escapeReportHtml(c.caseId)}</b></div><div class="muted">${escapeReportHtml(localizeRunText(c.title, locale))}</div>${kvLine}</td>
-        <td><div>${escapeReportHtml(formatProtocolLabel(c.protocol, locale))}</div><div class="muted mono">${escapeReportHtml(c.driver)}</div></td>
+        <td><div class="mono break-anywhere"><b>${c.ruleId ? `[${escapeReportHtml(c.ruleId)}] ` : ""}${escapeReportHtml(c.caseId)}</b></div><div class="muted">${escapeReportHtml(localizeRunText(c.title, locale))}</div>${kvLine}</td>
+        <td class="nowrap"><div title="${escapeReportHtml(formatProtocolLabel(c.protocol, locale))}">${escapeReportHtml(formatProtocolCompact(c.protocol, locale))}</div><div class="muted mono">${escapeReportHtml(c.driver)}</div></td>
         <td class="nowrap"><span class="pill ${pillClass(c.status)}">${escapeReportHtml(formatStatus(c.status, locale))}</span></td>
-        <td class="mono nowrap">${Math.round(c.durationMs)}ms</td>
+        <td class="mono nowrap text-right" title="${Math.round(c.durationMs).toLocaleString()} ms">${escapeReportHtml(formatDurationCompact(c.durationMs))}</td>
         <td>${assertHtml || '<span class="muted">—</span>'}${diagHtml}</td>
       </tr>`;
     })
@@ -708,9 +782,9 @@ ${FORMAL_REPORT_CSS}
         <div class="cover-sub">${escapeReportHtml(formatStatus(detail.status, locale))} · ${detail.gatePassed ? (zh ? "门禁通过" : "Gate PASS") : zh ? "门禁未通过" : "Gate FAIL"} · ${escapeReportHtml(rubricName)}</div>
       </div>
       <div class="grade-seal">
-        <div class="grade-seal-label">${zh ? "综合评级" : "Overall Grade"}</div>
-        <div class="grade-seal-val ${overallTone}">${escapeReportHtml(s.grade)}${testedOverall ? ` · ${s.overall}` : ""}</div>
-        <div class="grade-seal-sub">${detail.casePassed}/${detail.caseTotal} ${zh ? "项通过" : "passed"}</div>
+        <div class="grade-seal-label">${ev ? (zh ? "测试集结论" : "TestSet Verdict") : zh ? "综合评级" : "Overall Grade"}</div>
+        <div class="grade-seal-val ${overallTone}">${ev ? `${escapeReportHtml(ev.verdictLabel)} · ${ev.customScore}` : `${escapeReportHtml(s.grade)}${testedOverall ? ` · ${s.overall}` : ""}`}</div>
+        <div class="grade-seal-sub">${ev ? escapeReportHtml(ev.testSetName ?? `${detail.casePassed}/${detail.caseTotal}`) : `${detail.casePassed}/${detail.caseTotal} ${zh ? "项通过" : "passed"}`}</div>
       </div>
     </div>
     <div class="cover-meta">
@@ -752,7 +826,7 @@ ${FORMAL_REPORT_CSS}
         wfRows
           ? `<div class="sub-panel">
               <h3>${zh ? "7 阶段延迟瀑布" : "7-Stage Latency Waterfall"}</h3>
-              <div class="table-wrap"><table><thead><tr><th>${zh ? "用例" : "Case"}</th><th class="nowrap">TTFB (ms)</th><th class="nowrap">TTFT (ms)</th><th class="nowrap">${zh ? "输出 TPS" : "TPS"}</th><th class="nowrap">Prefill</th><th class="nowrap">TPOT</th><th class="nowrap">${zh ? "ITL P95/最大" : "ITL P95/Max"}</th><th class="nowrap">${zh ? "流式" : "Stream"}</th><th>${zh ? "阶段分布" : "Breakdown"}</th></tr></thead><tbody>${wfRows}</tbody></table></div>
+              <div class="table-wrap"><table><thead><tr><th>${zh ? "用例" : "Case"}</th><th class="nowrap">TTFB / TTFT (ms)</th><th class="nowrap">${zh ? "输出 TPS" : "TPS"}</th><th class="nowrap">TPOT</th><th class="nowrap">${zh ? "ITL P95/最大" : "ITL P95/Max"}</th><th class="nowrap">${zh ? "流式" : "Stream"}</th><th>${zh ? "阶段分布" : "Breakdown"}</th></tr></thead><tbody>${wfRows}</tbody></table></div>
             </div>`
           : ""
       }
@@ -772,7 +846,7 @@ ${FORMAL_REPORT_CSS}
       </div>
       ${
         caseRowsHtml
-          ? `<div class="table-wrap"><table id="cases-table"><thead><tr><th>${zh ? "规则 / 用例" : "Rule / Case"}</th><th>${zh ? "协议 / 驱动" : "Protocol"}</th><th class="nowrap">${zh ? "状态" : "Status"}</th><th class="nowrap">${zh ? "耗时" : "Duration"}</th><th>${zh ? "断言与根因诊断" : "Assertions & Diagnostics"}</th></tr></thead><tbody>${caseRowsHtml}</tbody></table></div>`
+          ? `<div class="table-wrap"><table id="cases-table"><thead><tr><th>${zh ? "规则 / 用例" : "Rule / Case"}</th><th class="nowrap">${zh ? "协议 / 驱动" : "Protocol"}</th><th class="nowrap">${zh ? "状态" : "Status"}</th><th class="nowrap text-right">${zh ? "耗时" : "Duration"}</th><th>${zh ? "断言与根因诊断" : "Assertions & Diagnostics"}</th></tr></thead><tbody>${caseRowsHtml}</tbody></table></div>`
           : `<div class="sub-panel muted">${zh ? "无测试用例记录。" : "No cases recorded."}</div>`
       }
     </section>

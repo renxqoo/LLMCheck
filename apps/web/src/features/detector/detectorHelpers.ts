@@ -1,5 +1,9 @@
 import type { RunEvent } from "@llmcheck/spec";
 import { formatStatus, type Locale } from "../../shared/i18n/index.tsx";
+import {
+  formatWireInlineMeta,
+  localizeStepSummary,
+} from "../../shared/live/liveRunState.ts";
 import type { AlertVariant } from "../../shared/ui/AlertBanner.tsx";
 
 const FOLLOWUP_REASON_LABELS: Readonly<
@@ -13,6 +17,14 @@ const FOLLOWUP_REASON_LABELS: Readonly<
   "shared-reference-disagreement": [
     "主副引擎结论存在分歧",
     "primary/supplemental ranker disagreement",
+  ],
+  "same-family-siblings": [
+    "Top-1/Top-2 为同家族相近版本，需第 3 轮精排区分",
+    "top candidates are same-family siblings requiring 3rd-round rerank",
+  ],
+  "substitution-verification": [
+    "疑似换模，需第 3 轮精排与概率校准确认",
+    "suspected substitution requires 3rd-round calibrated rerank",
   ],
   "low-confidence": ["置信度偏低", "low confidence"],
   "single-sample": ["仅有单轮样本", "single sample only"],
@@ -58,22 +70,17 @@ export function formatForensicEvent(ev: RunEvent, locale: Locale): string {
         ? `• [${ev.protocol}] 启动 ${ev.caseId}（模型：${ev.model}）`
         : `• [${ev.protocol}] Starting ${ev.caseId} (model: ${ev.model})`;
     case "wire.captured": {
-      const status =
-        ev.statusCode != null ? `HTTP ${ev.statusCode}` : "HTTP ERR";
-      const ttft =
-        ev.ttftMs != null ? ` · TTFT ${Math.round(ev.ttftMs)}ms` : "";
-      return zh
-        ? `  ↳ 请求完成：${status}${ttft} · 耗时 ${Math.round(ev.totalMs)}ms`
-        : `  ↳ Wire: ${status}${ttft} · ${Math.round(ev.totalMs)}ms`;
+      const meta = formatWireInlineMeta(ev, locale);
+      return zh ? `  ↳ 请求完成：${meta}` : `  ↳ Wire: ${meta}`;
     }
     case "budget.updated":
       return zh
-        ? `  $ 累计估算：$${ev.estimatedCostUsd.toFixed(4)} / $${ev.budgetLimitUsd.toFixed(2)}（${ev.totalTokens} 词元）`
+        ? `  $ 累计估算：$${ev.estimatedCostUsd.toFixed(4)} / $${ev.budgetLimitUsd.toFixed(2)}（${ev.totalTokens} token）`
         : `  $ Budget: $${ev.estimatedCostUsd.toFixed(4)} / $${ev.budgetLimitUsd.toFixed(2)} (${ev.totalTokens} tokens)`;
     case "step.completed":
       return zh
-        ? `  ↳ 步骤 ${ev.stepIndex + 1}/${ev.totalSteps}：${ev.summary}`
-        : `  ↳ Step ${ev.stepIndex + 1}/${ev.totalSteps}: ${ev.summary}`;
+        ? `  ↳ 步骤 ${ev.stepIndex + 1}/${ev.totalSteps}：${localizeStepSummary(ev.summary, locale)}`
+        : `  ↳ Step ${ev.stepIndex + 1}/${ev.totalSteps}: ${localizeStepSummary(ev.summary, locale)}`;
     case "case.finished":
       return `[${formatStatus(ev.result.status, locale)}] ${ev.result.caseId} (${Math.round(ev.result.durationMs)}ms)`;
     case "run.completed": {

@@ -190,6 +190,30 @@ export function formatRunHuman(data: unknown): string {
   }
 
   const gateFailures = asStringArray(s.gateFailures);
+  if (isRecord(s.evaluation)) {
+    const ev = s.evaluation;
+    lines.push(
+      "",
+      `Custom TestSet Verdict: ${asString(ev.verdictLabel, asString(ev.verdict, "unknown"))} (${asNumber(ev.customScore) ?? 0}/100)`,
+      `  Summary: ${asString(ev.summary)}`,
+    );
+    if (Array.isArray(ev.ruleResults)) {
+      for (const rr of ev.ruleResults.filter(isRecord)) {
+        const st = asString(rr.status, "fail").toUpperCase();
+        const mark =
+          st === "PASS"
+            ? "✓"
+            : st === "WARN"
+              ? "⚠"
+              : st === "SKIPPED"
+                ? "○"
+                : "✗";
+        lines.push(
+          `  ${mark} [${st}] ${asString(rr.label, asString(rr.field))}: ${asString(rr.message)}`,
+        );
+      }
+    }
+  }
   if (!gatePassed && gateFailures.length > 0) {
     lines.push(
       "",
@@ -225,13 +249,15 @@ export function formatFingerprintHuman(data: unknown): string {
     `Verdict : ${asString(fp.verdict, "inconclusive").toUpperCase()}   Score: ${asNumber(fp.authenticityScore) ?? 0}/100   Confidence: ${asNumber(fp.confidence) ?? 0}`,
     `Flags   : ${flags.length > 0 ? flags.join(", ") : "none"}`,
     "",
-    "Top Model Matches (Jensen-Shannon Divergence):",
-    ...topCandidates.map(
-      (c, i) =>
-        `  ${i + 1}. ${pad(asString(c.modelId, "unknown"), 22)} (${pad(asString(c.family, "unknown"), 18)}) JSD=${asNumber(c.jsdDistance) ?? 0} sim=${asNumber(c.similarity) ?? 0}`,
-    ),
+    "Top Model Matches:",
+    ...topCandidates.map((c, i) => {
+      const prob = asNumber(c.posteriorProbability) ?? asNumber(c.similarity);
+      const engines = isRecord(c.engineScores) ? c.engineScores : undefined;
+      const seqScore = engines ? asNumber(engines.sequence) : undefined;
+      return `  ${i + 1}. ${pad(asString(c.modelId, "unknown"), 26)} (${pad(asString(c.family, "unknown"), 16)}) match=${prob !== undefined ? `${(prob * 100).toFixed(1)}%` : "n/a"}${seqScore !== undefined ? ` seq=${(seqScore * 100).toFixed(0)}%` : ""} JSD=${asNumber(c.jsdDistance) ?? 0}`;
+    }),
     "",
-    "Five-Layer Evidence Chain:",
+    "Multi-Layer Evidence Chain:",
     ...layers.map(
       (l) =>
         `  [${asString(l.status, "skipped").toUpperCase().padEnd(7)}] ${pad(asString(l.layer, "unknown"), 24)} ${asString(l.summary)}`,
@@ -404,5 +430,27 @@ export function formatBaselineListHuman(data: unknown): string {
       (b) =>
         `  • ${pad(asString(b.name, "unknown"), 20)} run=${asString(b.runId, "-")} target=${asString(b.targetName, "-")} score=${asNumber(b.overallScore) ?? 0} (${asString(b.createdAt, "-")})`,
     ),
+  ].join("\n");
+}
+
+export function formatTestSetListHuman(data: unknown): string {
+  if (!isRecord(data) || !Array.isArray(data.testSets)) {
+    return safeJsonFallback(data);
+  }
+  const items = data.testSets.filter(isRecord);
+  if (items.length === 0) {
+    return "No custom TestSets saved yet.";
+  }
+  return [
+    "Custom TestSets & Templates:",
+    ...items.map((ts) => {
+      const kind = asBoolean(ts.isTemplate)
+        ? "[TPL]"
+        : `[v${asNumber(ts.version) ?? 1}]`;
+      const probes = asNumber(ts.probeCount) ?? 0;
+      const cases = asNumber(ts.caseCount) ?? 0;
+      const rules = asNumber(ts.ruleCount) ?? 0;
+      return `  • ${pad(asString(ts.name, "unknown"), 26)} ${pad(kind, 6)} probes=${probes} cases=${cases} rules=${rules} — ${asString(ts.title)}`;
+    }),
   ].join("\n");
 }

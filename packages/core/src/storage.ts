@@ -15,6 +15,9 @@ import type {
   RunSummary,
   TargetCreateInput,
   TargetRecord,
+  TestSetCreateInput,
+  TestSetRecord,
+  TestSetUpdateInput,
   WireExchange,
 } from "@llmcheck/spec";
 import { getDefaultDataDir } from "./secrets.ts";
@@ -25,6 +28,7 @@ import type {
   CreateRunParams,
   FinalizeRunParams,
   ListRunsFilter,
+  ListTestSetsFilter,
   RelayStore,
   SqliteStoreOptions,
 } from "./storage/interfaces.ts";
@@ -38,6 +42,7 @@ import { FsLogStore } from "./storage/sqlite/fs-log-store.ts";
 import { SqliteMonitorRepository } from "./storage/sqlite/monitor-repo.ts";
 import { SqliteRunRepository } from "./storage/sqlite/run-repo.ts";
 import { SqliteTargetRepository } from "./storage/sqlite/target-repo.ts";
+import { SqliteTestSetRepository } from "./storage/sqlite/test-set-repo.ts";
 
 export {
   computeMonitorHeatmap,
@@ -54,12 +59,14 @@ export type {
   FinalizeRunParams,
   FingerprintRepository,
   ListRunsFilter,
+  ListTestSetsFilter,
   LogArtifactStore,
   MonitorRepository,
   RelayStore,
   RunRepository,
   SqliteStoreOptions,
   TargetRepository,
+  TestSetRepository,
   WireLineLocation,
 } from "./storage/interfaces.ts";
 export {
@@ -84,6 +91,7 @@ export class SqliteStore implements RelayStore {
   private readonly monitors: SqliteMonitorRepository;
   private readonly baselines: SqliteBaselineRepository;
   private readonly fingerprints: SqliteFingerprintRepository;
+  private readonly testSets: SqliteTestSetRepository;
 
   constructor(options: SqliteStoreOptions = {}) {
     this.dataDir = options.dataDir ?? getDefaultDataDir();
@@ -116,6 +124,7 @@ export class SqliteStore implements RelayStore {
     this.monitors = new SqliteMonitorRepository(this.db, this.dataDir);
     this.baselines = new SqliteBaselineRepository(this.db);
     this.fingerprints = new SqliteFingerprintRepository(this.db);
+    this.testSets = new SqliteTestSetRepository(this.db);
   }
 
   recoverInterruptedRuns(): number {
@@ -215,6 +224,34 @@ export class SqliteStore implements RelayStore {
 
   deleteBaseline(name: string): boolean {
     return this.baselines.deleteBaseline(name);
+  }
+
+  createTestSet(input: TestSetCreateInput): TestSetRecord {
+    return this.testSets.createTestSet(input);
+  }
+
+  updateTestSet(idOrName: string, patch: TestSetUpdateInput): TestSetRecord {
+    return this.testSets.updateTestSet(idOrName, patch);
+  }
+
+  getTestSetById(id: string): TestSetRecord | null {
+    return this.testSets.getTestSetById(id);
+  }
+
+  getTestSetByName(name: string): TestSetRecord | null {
+    return this.testSets.getTestSetByName(name);
+  }
+
+  getTestSet(idOrName: string): TestSetRecord | null {
+    return this.testSets.getTestSet(idOrName);
+  }
+
+  listTestSets(filter: ListTestSetsFilter = {}): TestSetRecord[] {
+    return this.testSets.listTestSets(filter);
+  }
+
+  deleteTestSet(idOrName: string): boolean {
+    return this.testSets.deleteTestSet(idOrName);
   }
 
   saveFingerprintProfile(profile: ModelFingerprintProfile): void {

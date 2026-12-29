@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from "react";
 import type {
   DetectorBankStatus,
   ModelFingerprintProfile,
+  RunSummary,
   SequenceChallengeProtocol,
   TargetSummary,
 } from "@llmcheck/spec";
@@ -52,15 +53,25 @@ interface StatusBannerState {
 export interface DetectorViewProps {
   targets: TargetSummary[];
   profiles: ModelFingerprintProfile[];
+  runs?: RunSummary[];
+  active?: boolean;
+  onRunStarted?: () => void;
+  onRunsChanged?: () => void;
   onProfilesChanged: () => void;
   onOpenRun: (runId: string) => void;
+  onNavigateTargets?: () => void;
 }
 
 export function DetectorView({
   targets,
   profiles,
+  runs = [],
+  active = true,
+  onRunStarted,
+  onRunsChanged,
   onProfilesChanged,
   onOpenRun,
+  onNavigateTargets,
 }: DetectorViewProps) {
   const { locale, t } = useI18n();
   const [mode, setMode] = useState<DetectorTab>("api");
@@ -347,6 +358,10 @@ export function DetectorView({
           <ApiDetectTab
             targets={targets}
             bankStatus={bankStatus}
+            runs={runs}
+            active={active && mode === "api"}
+            onRunStarted={onRunStarted}
+            onRunsChanged={onRunsChanged}
             selectedHistory={selectedHistory}
             onOpenRun={onOpenRun}
             onError={setError}
@@ -396,6 +411,7 @@ export function DetectorView({
             onProfilesChanged={onProfilesChanged}
             onError={setError}
             onStatus={handleStatus}
+            onNavigateTargets={onNavigateTargets}
           />
         </div>
       )}
@@ -500,7 +516,8 @@ export function DetectorView({
                     </button>
                     <button
                       type="button"
-                      className="icon-btn"
+                      className="btn btn-danger btn-sm"
+                      title={t("删除此条本地记录", "Remove local entry")}
                       aria-label={t("删除记录", "Remove entry")}
                       onClick={() => handleRemoveHistoryItem(item.id)}
                     >

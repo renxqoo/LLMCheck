@@ -1,5 +1,6 @@
 export type TabId =
   | "workbench"
+  | "testsets"
   | "checks"
   | "detector"
   | "runs"
@@ -9,6 +10,7 @@ export type TabId =
 
 export const VALID_TABS: readonly TabId[] = [
   "workbench",
+  "testsets",
   "checks",
   "detector",
   "runs",

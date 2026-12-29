@@ -77,29 +77,95 @@ export async function runFingerprintForensics(
     snapWires,
   };
 
-  const l0 = await runLogprobLayer(ctx);
-  const l1Evidence = await runCryptoSignatureLayer(ctx);
-  const l2 = await runTokenizerMetadataLayer(ctx);
-  const l3s = await runSequenceFingerprintLayer(ctx);
-  const l3 = await runSingleTokenLayer(ctx);
-  const l4b = await runBehavioralQuantizationLayer(ctx);
-  const l4 = await runAntiFraudLayer(ctx, {
-    cells: selectCellsForDepth(options.depth),
-    observedCells: l3.observedCells,
-    rawSamplesByCell: l3.rawSamplesByCell,
-    splitHalfJsd: l3.splitHalfJsd,
-    splitHalfPValue: l3.splitHalfPValue,
-  });
-  const l5 = await runDynamicCapabilityLayer(ctx);
+  const TOTAL_LAYERS = 8;
+  const runTimedLayer = async <T>(
+    stepIndex: number,
+    fn: () => Promise<T>,
+    getEvidence: (res: T) => FingerprintLayerEvidence,
+  ): Promise<T> => {
+    const started = performance.now();
+    const res = await fn();
+    options.onLayerProgress?.({
+      stepIndex,
+      totalSteps: TOTAL_LAYERS,
+      evidence: getEvidence(res),
+      durationMs: Math.round(performance.now() - started),
+    });
+    return res;
+  };
 
-  // Include optional layers (L0, L3s, L4b) only when active
+  const l0 = await runTimedLayer(
+    0,
+    () => runLogprobLayer(ctx),
+    (r) => r.evidence,
+  );
+  const l1Evidence = await runTimedLayer(
+    1,
+    () => runCryptoSignatureLayer(ctx),
+    (r) => r,
+  );
+  const l2 = await runTimedLayer(
+    2,
+    () => runTokenizerMetadataLayer(ctx),
+    (r) => r.evidence,
+  );
+  const l3s = await runTimedLayer(
+    3,
+    () => runSequenceFingerprintLayer(ctx),
+    (r) => r.evidence,
+  );
+  const l3 = await runTimedLayer(
+    4,
+    () => runSingleTokenLayer(ctx),
+    (r) => r.evidence,
+  );
+  const l4b = await runTimedLayer(
+    5,
+    () => runBehavioralQuantizationLayer(ctx),
+    (r) => r.evidence,
+  );
+  const l4 = await runTimedLayer(
+    6,
+    () =>
+      runAntiFraudLayer(ctx, {
+        cells: selectCellsForDepth(options.depth),
+        observedCells: l3.observedCells,
+        rawSamplesByCell: l3.rawSamplesByCell,
+        splitHalfJsd: l3.splitHalfJsd,
+        splitHalfPValue: l3.splitHalfPValue,
+      }),
+    (r) => r.evidence,
+  );
+  const l5 = await runTimedLayer(
+    7,
+    () => runDynamicCapabilityLayer(ctx),
+    (r) => r.evidence,
+  );
+
+  // Include optional layers when active, when probes actually ran (e.g. L3s out_of_bank),
+  // or when interrupted mid-run by abort/budget so users always see why a layer skipped.
+  const aborted = Boolean(options.signal?.aborted);
+  const showL3s =
+    l3s.evidence.status !== "skipped" ||
+    l3s.analysis !== undefined ||
+    l3s.evidence.wireIds.length > 0 ||
+    (aborted &&
+      (options.enableSequenceFingerprint ??
+        (options.depth === "standard" || options.depth === "forensic")));
+  const showL4b =
+    l4b.evidence.status !== "skipped" ||
+    l4b.evidence.wireIds.length > 0 ||
+    (aborted &&
+      options.depth !== "quick" &&
+      (options.enableBehavioral !== false ||
+        options.enableQuantizationCheck !== false));
   const layers: FingerprintLayerEvidence[] = [
     ...(l0.evidence.status !== "skipped" ? [l0.evidence] : []),
     l1Evidence,
     l2.evidence,
-    ...(l3s.evidence.status !== "skipped" ? [l3s.evidence] : []),
+    ...(showL3s ? [l3s.evidence] : []),
     l3.evidence,
-    ...(l4b.evidence.status !== "skipped" ? [l4b.evidence] : []),
+    ...(showL4b ? [l4b.evidence] : []),
     l4.evidence,
     l5.evidence,
   ];
@@ -112,11 +178,16 @@ export async function runFingerprintForensics(
     profiles: options.registry.list(),
     logprobScores: l0.modelScores,
     sequenceScores: l3s.modelScores,
+    sequenceCandidates: l3s.analysis?.primaryCandidates,
+    sequenceDecision: l3s.analysis?.decision,
+    sequenceBankIsReal: Boolean(
+      l3s.analysis && l3s.analysis.coverage.bankSource !== "builtin-starter",
+    ),
     singleTokenScores: l3.modelScores,
     tokenizerScores: l2.modelScores,
     behavioralScores: l4b.modelScores,
     singleTokenJsdByModel,
-    topK: 3,
+    topK: 5,
   });
 
   const statisticalSummary: FingerprintStatisticalSummary = {

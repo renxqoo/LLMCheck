@@ -1,6 +1,6 @@
 import React from "react";
 import type { CaseResult, WireExchange } from "@llmcheck/spec";
-import { useI18n } from "../../shared/i18n/index.tsx";
+import { formatDurationCompact, useI18n } from "../../shared/i18n/index.tsx";
 import { StatusPill } from "../../shared/ui/index.ts";
 import {
   classifyCaseStreamMode,
@@ -35,20 +35,18 @@ export function LatencyWaterfallTab({
         </div>
       </div>
       <div className="table-wrap">
-        <table className="table">
+        <table className="table waterfall-table">
           <thead>
             <tr>
-              <th>{t("用例", "Case")}</th>
-              <th>TTFB</th>
-              <th>TTFT</th>
-              <th>TTFC</th>
-              <th>{t("思考耗时", "Think")}</th>
-              <th>{t("输出速度 (TPS)", "Output TPS")}</th>
-              <th>{t("预填充 (TPS)", "Prefill TPS")}</th>
-              <th>TPOT</th>
-              <th>{t("ITL P95 / 最大卡顿", "ITL P95 / Max")}</th>
-              <th>{t("流式真伪", "Stream")}</th>
-              <th>{t("瀑布图", "Waterfall")}</th>
+              <th className="wf-col-case">
+                {t("用例 / 流式", "Case / Stream")}
+              </th>
+              <th className="wf-col-num">{t("首字 / 思考", "TTFT / Think")}</th>
+              <th className="wf-col-num">
+                {t("输出 / 预填充", "Decode / Prefill")}
+              </th>
+              <th className="wf-col-num">{t("抖动 / TPOT", "ITL / TPOT")}</th>
+              <th className="wf-col-bar">{t("阶段瀑布图", "Waterfall")}</th>
             </tr>
           </thead>
           <tbody>
@@ -62,65 +60,121 @@ export function LatencyWaterfallTab({
                 ? Math.min(100 - pTtfb, (wf.thinkingDurationMs / total) * 100)
                 : 0;
               const pDec = Math.max(0, 100 - pTtfb - pThink);
+              const ttftVal = wf?.ttftMs ?? c.ttftMs;
               const tpsPrimary = wf?.decodeTps ?? c.tps;
               const tpsDisplay =
                 tpsPrimary !== undefined
-                  ? `${tpsPrimary}`
+                  ? `${tpsPrimary} tok/s`
                   : wf?.e2eTps !== undefined
-                    ? `${wf.e2eTps} (E2E)`
+                    ? `${wf.e2eTps} E2E`
                     : "—";
               const streamMode = classifyCaseStreamMode(c, wf, wires);
+
+              const latencySubParts: string[] = [];
+              if (wf?.ttfbMs !== undefined) {
+                latencySubParts.push(
+                  `TTFB ${formatDurationCompact(wf.ttfbMs)}`,
+                );
+              }
+              if (
+                wf?.ttfcMs !== undefined &&
+                (ttftVal === undefined || Math.abs(wf.ttfcMs - ttftVal) >= 20)
+              ) {
+                latencySubParts.push(
+                  `TTFC ${formatDurationCompact(wf.ttfcMs)}`,
+                );
+              }
+              if (
+                wf?.thinkingDurationMs !== undefined &&
+                wf.thinkingDurationMs > 0
+              ) {
+                latencySubParts.push(
+                  `${t("思考", "Think")} ${formatDurationCompact(wf.thinkingDurationMs)}`,
+                );
+              }
+
+              const itlMax = wf?.maxItlMs ?? c.maxItlMs;
+              const hasItl = wf?.itlP95Ms !== undefined || itlMax !== undefined;
+
               return (
                 <tr key={`wf-${c.id}`}>
-                  <td className="mono">{c.caseId}</td>
-                  <td className="mono">
-                    {wf?.ttfbMs !== undefined ? `${wf.ttfbMs}ms` : "—"}
+                  <td className="wf-col-case">
+                    <div className="mono break-anywhere fw-medium">
+                      {c.caseId}
+                    </div>
+                    <div className="mt-xs">
+                      {streamMode === "fake" ? (
+                        <StatusPill label={t("假流式", "FAKE")} tone="err" />
+                      ) : streamMode === "real" ? (
+                        <StatusPill label={t("真流式", "Real")} tone="ok" />
+                      ) : streamMode === "non_stream" ? (
+                        <StatusPill
+                          label={t("非流式", "Non-stream")}
+                          tone="neutral"
+                        />
+                      ) : null}
+                    </div>
                   </td>
-                  <td className="mono">
-                    {wf?.ttftMs !== undefined
-                      ? `${wf.ttftMs}ms`
-                      : c.ttftMs !== undefined
-                        ? `${Math.round(c.ttftMs)}ms`
+                  <td
+                    className="mono wf-col-num"
+                    title={[
+                      wf?.ttfbMs !== undefined ? `TTFB: ${wf.ttfbMs}ms` : null,
+                      ttftVal !== undefined
+                        ? `TTFT: ${Math.round(ttftVal)}ms`
+                        : null,
+                      wf?.ttfcMs !== undefined ? `TTFC: ${wf.ttfcMs}ms` : null,
+                      wf?.thinkingDurationMs !== undefined
+                        ? `Think: ${Math.round(wf.thinkingDurationMs)}ms`
+                        : null,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
+                  >
+                    <div className="wf-val-primary">
+                      {ttftVal !== undefined
+                        ? formatDurationCompact(ttftVal)
                         : "—"}
-                  </td>
-                  <td className="mono">
-                    {wf?.ttfcMs !== undefined ? `${wf.ttfcMs}ms` : "—"}
-                  </td>
-                  <td className="mono">
-                    {wf?.thinkingDurationMs !== undefined
-                      ? `${Math.round(wf.thinkingDurationMs)}ms`
-                      : "—"}
-                  </td>
-                  <td className="mono">{tpsDisplay}</td>
-                  <td className="mono">
-                    {wf?.prefillTps !== undefined ? `${wf.prefillTps}` : "—"}
-                  </td>
-                  <td className="mono">
-                    {wf?.tpotMs !== undefined ? `${wf.tpotMs}ms` : "—"}
-                  </td>
-                  <td className="mono">
-                    {wf?.itlP95Ms !== undefined ? `${wf.itlP95Ms}ms` : "—"} /{" "}
-                    {wf?.maxItlMs ?? c.maxItlMs ?? "—"}ms
-                    {(wf?.stallCount ?? 0) > 0
-                      ? ` (${wf!.stallCount} ${t("次卡顿", "stalls")})`
-                      : ""}
-                  </td>
-                  <td>
-                    {streamMode === "fake" ? (
-                      <StatusPill label={t("假流式", "FAKE")} tone="err" />
-                    ) : streamMode === "real" ? (
-                      <StatusPill label={t("真流式", "real")} tone="ok" />
-                    ) : streamMode === "non_stream" ? (
-                      <StatusPill
-                        label={t("非流式", "Non-stream")}
-                        tone="neutral"
-                      />
-                    ) : (
-                      <span className="muted">—</span>
+                    </div>
+                    {latencySubParts.length > 0 && (
+                      <div className="wf-val-sub">
+                        {latencySubParts.join(" · ")}
+                      </div>
                     )}
                   </td>
-                  <td>
-                    <div className="wf-bar">
+                  <td className="mono wf-col-num">
+                    <div className="wf-val-primary">{tpsDisplay}</div>
+                    {wf?.prefillTps !== undefined && (
+                      <div className="wf-val-sub">
+                        {t("预填充", "Prefill")} {Math.round(wf.prefillTps)}
+                      </div>
+                    )}
+                  </td>
+                  <td className="mono wf-col-num">
+                    <div className="wf-val-primary">
+                      {hasItl
+                        ? `${wf?.itlP95Ms !== undefined ? Math.round(wf.itlP95Ms) : "—"} / ${itlMax !== undefined ? Math.round(itlMax) : "—"}ms`
+                        : "—"}
+                    </div>
+                    {(wf?.tpotMs !== undefined ||
+                      (wf?.stallCount ?? 0) > 0) && (
+                      <div className="wf-val-sub">
+                        {wf?.tpotMs !== undefined ? `TPOT ${wf.tpotMs}ms` : ""}
+                        {wf?.tpotMs !== undefined && (wf?.stallCount ?? 0) > 0
+                          ? " · "
+                          : ""}
+                        {(wf?.stallCount ?? 0) > 0 && (
+                          <span className="wf-stall-warn">
+                            {wf!.stallCount} {t("次卡顿", "stalls")}
+                          </span>
+                        )}
+                      </div>
+                    )}
+                  </td>
+                  <td className="wf-col-bar">
+                    <div
+                      className="wf-bar"
+                      title={`${t("总耗时", "Total")} ${Math.round(total).toLocaleString()}ms`}
+                    >
                       <div className="wf-ttfb" style={{ width: `${pTtfb}%` }} />
                       <div
                         className="wf-think"
@@ -130,6 +184,9 @@ export function LatencyWaterfallTab({
                         className="wf-decode"
                         style={{ width: `${pDec}%` }}
                       />
+                    </div>
+                    <div className="wf-val-sub mono mt-2xs">
+                      {t("总", "Total")} {formatDurationCompact(total)}
                     </div>
                   </td>
                 </tr>

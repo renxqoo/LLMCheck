@@ -4,6 +4,7 @@ import type {
   MonitorHeatmapRange,
   MonitorRecord,
   TargetSummary,
+  TestSetSummary,
 } from "@llmcheck/spec";
 import { api } from "../../api/index.ts";
 import { formatStatus, useI18n } from "../../shared/i18n/index.tsx";
@@ -22,6 +23,7 @@ import { MonitorTrend } from "./MonitorTrend.tsx";
 
 export interface MonitorsViewProps {
   targets: TargetSummary[];
+  testSets?: TestSetSummary[];
   active?: boolean;
   onTargetsChanged?: () => Promise<void>;
   onMonitorsChanged?: () => Promise<unknown>;
@@ -30,6 +32,7 @@ export interface MonitorsViewProps {
 
 export function MonitorsView({
   targets,
+  testSets = [],
   active = true,
   onTargetsChanged,
   onMonitorsChanged,
@@ -139,24 +142,6 @@ export function MonitorsView({
             )}
           </p>
         </div>
-        <div
-          className="segmented"
-          role="tablist"
-          aria-label={t("热力图时间窗口", "Heatmap window")}
-        >
-          {(["24h", "7d", "30d"] as const).map((r) => (
-            <button
-              key={r}
-              type="button"
-              role="tab"
-              aria-selected={range === r}
-              className={`segmented-btn ${range === r ? "active" : ""}`}
-              onClick={() => setRange(r)}
-            >
-              {r}
-            </button>
-          ))}
-        </div>
       </div>
 
       {error && (
@@ -173,6 +158,7 @@ export function MonitorsView({
 
       <CreateMonitorCard
         targets={targets}
+        testSets={testSets}
         existingMonitorNames={monitors.map((m) => m.name)}
         onCreated={handleCreated}
         onTargetsChanged={onTargetsChanged}
@@ -201,82 +187,112 @@ export function MonitorsView({
           />
         </section>
       ) : (
-        <div className="bento-2-eq">
-          {monitors.map((m) => {
-            const hm = heatmaps[m.id];
-            const availText =
-              hm && hm.totalChecks > 0
-                ? `${(hm.overallAvailability * 100).toFixed(2)}%`
-                : "—";
-            return (
-              <section key={m.id} className="card">
-                <div className="card-head">
-                  <div>
-                    <div className="row row-wrap gap-sm">
-                      <h3 className="card-title">{m.name}</h3>
-                      <StatusPill
-                        label={formatStatus(m.mode ?? "availability", locale)}
-                        tone={
-                          hm?.driftStatus ? toneForStatus(hm.driftStatus) : "ok"
-                        }
-                      />
+        <div className="stack-md">
+          <div className="row-between row-wrap gap-sm">
+            <h2 className="card-title">
+              {t(
+                `运行中的巡检任务 (${monitors.length})`,
+                `Active Monitors (${monitors.length})`,
+              )}
+            </h2>
+            <div
+              className="segmented"
+              role="tablist"
+              aria-label={t("热力图时间窗口", "Heatmap window")}
+            >
+              {(["24h", "7d", "30d"] as const).map((r) => (
+                <button
+                  key={r}
+                  type="button"
+                  role="tab"
+                  aria-selected={range === r}
+                  className={`segmented-btn ${range === r ? "active" : ""}`}
+                  onClick={() => setRange(r)}
+                >
+                  {r}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="bento-2-eq">
+            {monitors.map((m) => {
+              const hm = heatmaps[m.id];
+              const availText =
+                hm && hm.totalChecks > 0
+                  ? `${(hm.overallAvailability * 100).toFixed(2)}%`
+                  : "—";
+              return (
+                <section key={m.id} className="card">
+                  <div className="card-head">
+                    <div>
+                      <div className="row row-wrap gap-sm">
+                        <h3 className="card-title">{m.name}</h3>
+                        <StatusPill
+                          label={formatStatus(m.mode ?? "availability", locale)}
+                          tone={
+                            hm?.driftStatus
+                              ? toneForStatus(hm.driftStatus)
+                              : "ok"
+                          }
+                        />
+                      </div>
+                      <p className="card-desc mono">
+                        {m.targetName} · {m.model} · {m.protocol}
+                      </p>
                     </div>
-                    <p className="card-desc mono">
-                      {m.targetName} · {m.model} · {m.protocol}
-                    </p>
+                    <div className="row gap-xs">
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        onClick={() => void handleTick(m.id)}
+                      >
+                        {t("立即探测", "Probe Now")}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-danger btn-sm"
+                        onClick={() => void handleDelete(m.id)}
+                      >
+                        {t("删除", "Delete")}
+                      </button>
+                    </div>
                   </div>
-                  <div className="row gap-xs">
-                    <button
-                      type="button"
-                      className="btn btn-secondary btn-sm"
-                      onClick={() => void handleTick(m.id)}
-                    >
-                      {t("立即探测", "Probe Now")}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-danger btn-sm"
-                      onClick={() => void handleDelete(m.id)}
-                    >
-                      {t("删除", "Delete")}
-                    </button>
-                  </div>
-                </div>
 
-                {hm && (
-                  <>
-                    <div className="inset-grid">
-                      <InsetTile
-                        label={t(
-                          `可用率 (${hm.range})`,
-                          `Availability (${hm.range})`,
-                        )}
-                        value={availText}
-                        sub={t(
-                          `${hm.totalChecks} 次探测 · 每 ${m.intervalSec}s`,
-                          `${hm.totalChecks} checks · every ${m.intervalSec}s`,
-                        )}
-                      />
-                      <InsetTile
-                        label={t("满血率", "Full-Blood Rate")}
-                        value={
-                          hm.overallFullBloodRate !== undefined
-                            ? `${hm.overallFullBloodRate.toFixed(1)}/100`
-                            : t("仅 SLA", "SLA Only")
-                        }
-                        sub={
-                          hm.driftStatus
-                            ? formatStatus(hm.driftStatus, locale)
-                            : t("连通性模式", "Availability mode")
-                        }
-                      />
-                    </div>
-                    <MonitorTrend data={hm} />
-                  </>
-                )}
-              </section>
-            );
-          })}
+                  {hm && (
+                    <>
+                      <div className="inset-grid">
+                        <InsetTile
+                          label={t(
+                            `可用率 (${hm.range})`,
+                            `Availability (${hm.range})`,
+                          )}
+                          value={availText}
+                          sub={t(
+                            `${hm.totalChecks} 次探测 · 每 ${m.intervalSec}s`,
+                            `${hm.totalChecks} checks · every ${m.intervalSec}s`,
+                          )}
+                        />
+                        <InsetTile
+                          label={t("满血率", "Full-Blood Rate")}
+                          value={
+                            hm.overallFullBloodRate !== undefined
+                              ? `${hm.overallFullBloodRate.toFixed(1)}/100`
+                              : t("仅 SLA", "SLA Only")
+                          }
+                          sub={
+                            hm.driftStatus
+                              ? formatStatus(hm.driftStatus, locale)
+                              : t("连通性模式", "Availability mode")
+                          }
+                        />
+                      </div>
+                      <MonitorTrend data={hm} />
+                    </>
+                  )}
+                </section>
+              );
+            })}
+          </div>
         </div>
       )}
     </div>

@@ -1,4 +1,10 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import type {
   BaselineRecord,
   CaseTrajectoryArtifact,
@@ -9,6 +15,8 @@ import type {
   WireExchange,
 } from "@llmcheck/spec";
 import { api } from "../../api/index.ts";
+import { useRunStream } from "../../hooks/index.ts";
+import { LiveExecutionPanel } from "../../shared/live/LiveExecutionPanel.tsx";
 import {
   formatDateTime,
   formatProtocolLabel,
@@ -33,6 +41,8 @@ import { toErrorMessage } from "../../shared/utils/errors.ts";
 import { printHtmlAsPdf } from "../../shared/utils/pdf.ts";
 import { BaselineDiffTab } from "./BaselineDiffTab.tsx";
 import { CasesDiagnosticsTab } from "./CasesDiagnosticsTab.tsx";
+import { CompareOutputsTab } from "./CompareOutputsTab.tsx";
+import { EvaluationReportTab } from "./EvaluationReportTab.tsx";
 import { FingerprintForensicsSection } from "./FingerprintForensicsSection.tsx";
 import { LatencyWaterfallTab } from "./LatencyWaterfallTab.tsx";
 import {
@@ -44,7 +54,14 @@ import { ScorecardBar } from "./ScorecardBar.tsx";
 import { TrajectoriesTimelineTab } from "./TrajectoriesTimelineTab.tsx";
 import { WireInspectorTab } from "./WireInspectorTab.tsx";
 
-type DetailSection = "cases" | "waterfall" | "wires" | "trajectories" | "diff";
+type DetailSection =
+  | "evaluation"
+  | "cases"
+  | "compare"
+  | "waterfall"
+  | "wires"
+  | "trajectories"
+  | "diff";
 type RunStatusFilter = "all" | "completed" | "failed" | "cancelled";
 
 function isAbortError(err: unknown): boolean {
@@ -54,6 +71,11 @@ function isAbortError(err: unknown): boolean {
 function gradeTone(run: RunSummary): "ok" | "warn" | "err" | "neutral" {
   if (run.status === "cancelled" || run.status === "aborted_on_restart") {
     return "neutral";
+  }
+  if (run.evaluation) {
+    if (run.evaluation.verdict === "pass") return "ok";
+    if (run.evaluation.verdict === "warn") return "warn";
+    return "err";
   }
   if (run.status === "failed" || run.scorecard.grade === "F") {
     return "err";
@@ -71,6 +93,7 @@ export interface RunDetailViewProps {
   runs: RunSummary[];
   selectedRunId: string | null;
   onSelectRun: (id: string) => void;
+  onRefreshRuns?: () => void;
   onNavigateWorkbench: () => void;
 }
 
@@ -78,6 +101,7 @@ export function RunDetailView({
   runs,
   selectedRunId,
   onSelectRun,
+  onRefreshRuns,
   onNavigateWorkbench,
 }: RunDetailViewProps) {
   const { locale, t } = useI18n();
@@ -95,15 +119,57 @@ export function RunDetailView({
   const [partialErrors, setPartialErrors] = useState<string[]>([]);
   const [previewOpen, setPreviewOpen] = useState(false);
   const [previewLocale, setPreviewLocale] = useState<Locale>(locale);
+  const [reloadSeq, setReloadSeq] = useState(0);
+  const [cancellingRun, setCancellingRun] = useState(false);
+
+  const {
+    activeRunId: streamingRunId,
+    liveState,
+    streamError: liveStreamError,
+    startStream,
+    stopStream,
+    clearLogs: clearLiveState,
+    clearError: clearLiveStreamError,
+  } = useRunStream();
 
   useEffect(() => {
     setPreviewLocale(locale);
   }, [locale]);
 
+  useEffect(() => {
+    if (section === "evaluation" && detail && !detail.evaluation) {
+      setSection("cases");
+    }
+  }, [section, detail]);
+
   const [runQuery, setRunQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState<RunStatusFilter>("all");
 
   const effectiveRunId = selectedRunId ?? runs[0]?.id ?? null;
+
+  const runStatusCounts = useMemo(() => {
+    const counts: Record<RunStatusFilter, number> = {
+      all: runs.length,
+      completed: 0,
+      failed: 0,
+      cancelled: 0,
+    };
+    for (const run of runs) {
+      if (run.status === "completed") counts.completed += 1;
+      if (
+        run.status === "failed" ||
+        run.scorecard.grade === "F" ||
+        run.caseFailed > 0 ||
+        run.evaluation?.verdict === "fail"
+      ) {
+        counts.failed += 1;
+      }
+      if (run.status === "cancelled" || run.status === "aborted_on_restart") {
+        counts.cancelled += 1;
+      }
+    }
+    return counts;
+  }, [runs]);
 
   const filteredRuns = useMemo(() => {
     const q = runQuery.trim().toLowerCase();
@@ -115,7 +181,8 @@ export function RunDetailView({
         statusFilter === "failed" &&
         run.status !== "failed" &&
         run.scorecard.grade !== "F" &&
-        run.caseFailed === 0
+        run.caseFailed === 0 &&
+        run.evaluation?.verdict !== "fail"
       ) {
         return false;
       }
@@ -189,7 +256,19 @@ export function RunDetailView({
       if (ac.signal.aborted) return;
 
       if (runRes.status === "fulfilled") {
-        setDetail(runRes.value.run);
+        const loaded = runRes.value.run;
+        setDetail(loaded);
+        if (loaded.evaluation) {
+          if (loaded.evaluation.ruleResults.length > 0) {
+            setSection("evaluation");
+          } else if (loaded.cases.some((c) => c.suiteId === "scenario")) {
+            setSection("compare");
+          } else {
+            setSection("evaluation");
+          }
+        } else {
+          setSection((prev) => (prev === "evaluation" ? "cases" : prev));
+        }
       } else if (!isAbortError(runRes.reason)) {
         setError(toErrorMessage(runRes.reason));
       }
@@ -225,7 +304,42 @@ export function RunDetailView({
     });
 
     return () => ac.abort();
-  }, [effectiveRunId]);
+  }, [effectiveRunId, reloadSeq]);
+
+  const runningDetailId = detail?.status === "running" ? detail.id : null;
+  const onRefreshRunsRef = useRef(onRefreshRuns);
+  onRefreshRunsRef.current = onRefreshRuns;
+
+  useEffect(() => {
+    if (runningDetailId) {
+      setCancellingRun(false);
+      startStream(runningDetailId, {
+        locale,
+        onCompleted: () => {
+          setCancellingRun(false);
+          setReloadSeq((n) => n + 1);
+          onRefreshRunsRef.current?.();
+        },
+      });
+      return () => {
+        stopStream();
+      };
+    }
+    stopStream();
+    clearLiveState();
+    return undefined;
+  }, [runningDetailId, locale, startStream, stopStream, clearLiveState]);
+
+  const handleCancelActiveRun = useCallback(async () => {
+    if (!detail || detail.status !== "running") return;
+    setCancellingRun(true);
+    try {
+      await api.cancelRun(detail.id);
+    } catch (err) {
+      setCancellingRun(false);
+      setError(toErrorMessage(err));
+    }
+  }, [detail]);
 
   const handleCopyError = useCallback(() => {
     setError(
@@ -454,10 +568,11 @@ export function RunDetailView({
                 <button
                   key={id}
                   type="button"
-                  className={`chip ${statusFilter === id ? "selected" : ""}`}
+                  className={`chip ${statusFilter === id ? "selected" : ""}${id !== "all" && runStatusCounts[id] === 0 ? " chip-zero" : ""}`}
                   onClick={() => setStatusFilter(id)}
                 >
-                  {label}
+                  <span>{label}</span>
+                  <span className="chip-count">{runStatusCounts[id]}</span>
                 </button>
               ))}
             </div>
@@ -475,37 +590,49 @@ export function RunDetailView({
                   return (
                     <div
                       key={run.id}
-                      role="button"
-                      tabIndex={0}
                       className={`run-list-item${isActive ? " active" : ""}`}
-                      aria-current={isActive ? "true" : undefined}
-                      onClick={() => onSelectRun(run.id)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" || e.key === " ") {
-                          e.preventDefault();
-                          onSelectRun(run.id);
-                        }
-                      }}
                     >
-                      <div className="row-between gap-sm">
-                        <span className="run-list-title" title={run.targetName}>
-                          {run.targetName}
-                        </span>
-                        <StatusPill
-                          label={
-                            run.scorecard.grade !== "N/A"
-                              ? `${run.scorecard.grade} · ${run.scorecard.overall}`
-                              : formatStatus(run.status, locale)
-                          }
-                          tone={gradeTone(run)}
-                          mono
-                        />
-                      </div>
-                      <div className="run-list-meta">
-                        <span className="mono truncate">
-                          {run.models.join(", ") || run.id}
-                        </span>
-                      </div>
+                      <button
+                        type="button"
+                        className="run-list-select"
+                        aria-current={isActive ? "true" : undefined}
+                        onClick={() => onSelectRun(run.id)}
+                      >
+                        <div className="row-between gap-sm">
+                          <span
+                            className="run-list-title"
+                            title={run.targetName}
+                          >
+                            {run.targetName}
+                          </span>
+                          <StatusPill
+                            label={
+                              run.evaluation
+                                ? `${run.evaluation.verdictLabel} · ${run.evaluation.customScore}`
+                                : run.scorecard.grade !== "N/A"
+                                  ? `${run.scorecard.grade} · ${run.scorecard.overall}`
+                                  : formatStatus(run.status, locale)
+                            }
+                            tone={gradeTone(run)}
+                            mono
+                          />
+                        </div>
+                        <div className="run-list-meta">
+                          <span
+                            className="mono truncate"
+                            title={run.models.join(", ") || run.id}
+                          >
+                            {run.models.join(", ") || run.id}
+                          </span>
+                        </div>
+                        {run.testSetName && (
+                          <div className="run-list-meta">
+                            <span className="pill mono truncate">
+                              {run.testSetName}
+                            </span>
+                          </div>
+                        )}
+                      </button>
                       <div className="run-list-actions">
                         <span className="muted text-xs">
                           {formatDateTime(run.createdAt, locale)}
@@ -518,10 +645,7 @@ export function RunDetailView({
                             "一键下载 HTML 报告",
                             "Download HTML report",
                           )}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void handleExportRun(run.id, "html");
-                          }}
+                          onClick={() => void handleExportRun(run.id, "html")}
                         >
                           <Icons.Download size={12} />
                           <span>
@@ -572,6 +696,17 @@ export function RunDetailView({
               </section>
             ) : (
               <>
+                {detail.status === "running" && (
+                  <LiveExecutionPanel
+                    state={liveState}
+                    activeRunId={streamingRunId ?? detail.id}
+                    streamError={liveStreamError}
+                    cancelling={cancellingRun}
+                    onCancel={() => void handleCancelActiveRun()}
+                    onDismissError={clearLiveStreamError}
+                  />
+                )}
+
                 {/* Run Summary Header + Working Export Bar */}
                 <section className="card card-compact">
                   <div className="row-between row-wrap gap-md">
@@ -581,10 +716,27 @@ export function RunDetailView({
                           {detail.targetName}
                         </strong>
                         <span className="pill mono">{detail.id}</span>
+                        {detail.testSetName && (
+                          <span className="pill mono">
+                            {detail.testSetName}@v{detail.testSetVersion ?? 1}
+                          </span>
+                        )}
                         <StatusPill
                           label={formatStatus(detail.status, locale)}
                           tone={toneForStatus(detail.status)}
                         />
+                        {detail.evaluation && (
+                          <StatusPill
+                            label={`${detail.evaluation.verdictLabel} · ${detail.evaluation.customScore}/100`}
+                            tone={
+                              detail.evaluation.verdict === "pass"
+                                ? "ok"
+                                : detail.evaluation.verdict === "warn"
+                                  ? "warn"
+                                  : "err"
+                            }
+                          />
+                        )}
                       </div>
                       <div className="muted text-sm">
                         {formatDateTime(detail.createdAt, locale)} ·{" "}
@@ -671,7 +823,192 @@ export function RunDetailView({
                   </div>
                 </section>
 
-                <ScorecardBar scorecard={detail.scorecard} />
+                {detail.evaluation ? (
+                  <div className="stack-sm">
+                    <div className="scorecard-layout">
+                      <section className="card scorecard-hero">
+                        <div>
+                          <div className="row-between gap-sm">
+                            <span className="muted fw-medium">
+                              {t("自定义测试集结论", "TestSet Verdict")}
+                            </span>
+                            <StatusPill
+                              label={detail.evaluation.verdictLabel}
+                              tone={
+                                detail.evaluation.verdict === "pass"
+                                  ? "ok"
+                                  : detail.evaluation.verdict === "warn"
+                                    ? "warn"
+                                    : "err"
+                              }
+                            />
+                          </div>
+                          <div className="hero-metric mt-sm">
+                            {detail.evaluation.customScore}
+                            <span className="scorecard-hero-unit">/ 100</span>
+                          </div>
+                          <div className="muted text-xs mt-sm">
+                            {detail.evaluation.summary}
+                          </div>
+                        </div>
+                        <div>
+                          <div className="progress-track">
+                            <div
+                              className="progress-fill"
+                              style={{
+                                width: `${Math.min(100, detail.evaluation.customScore)}%`,
+                              }}
+                            />
+                          </div>
+                          <div className="scorecard-scale">
+                            <span>0</span>
+                            <span className="mono">
+                              {detail.evaluation.testSetName
+                                ? `${detail.evaluation.testSetName}@v${detail.evaluation.testSetVersion ?? 1}`
+                                : t("自定义标准得分", "Custom score")}
+                            </span>
+                            <span>100</span>
+                          </div>
+                        </div>
+                      </section>
+
+                      <div className="score-dim-grid">
+                        <div className="score-dim-card">
+                          <div className="row-between gap-sm">
+                            <span className="score-dim-label">
+                              {t("达标规则", "Summary Rules")}
+                            </span>
+                            <span
+                              className={`status-dot ${
+                                detail.evaluation.hardFailures > 0
+                                  ? "err"
+                                  : detail.evaluation.warnings > 0
+                                    ? "warn"
+                                    : "ok"
+                              }`}
+                            />
+                          </div>
+                          <div>
+                            <div className="hero-metric-sm">
+                              {
+                                detail.evaluation.ruleResults.filter(
+                                  (r) => r.status === "pass",
+                                ).length
+                              }
+                              <span className="muted text-sm">
+                                /{detail.evaluation.ruleResults.length}
+                              </span>
+                            </div>
+                            <div className="muted mt-2xs">
+                              {detail.evaluation.ruleResults.length > 0
+                                ? t("条规则达标", "rules passed")
+                                : t("未设汇总规则", "compare-only")}
+                            </div>
+                          </div>
+                          <div className="progress-track progress-track-sm">
+                            <div
+                              className="progress-fill"
+                              style={{
+                                width:
+                                  detail.evaluation.ruleResults.length > 0
+                                    ? `${Math.round(
+                                        (detail.evaluation.ruleResults.filter(
+                                          (r) => r.status === "pass",
+                                        ).length /
+                                          detail.evaluation.ruleResults
+                                            .length) *
+                                          100,
+                                      )}%`
+                                    : "100%",
+                              }}
+                            />
+                          </div>
+                        </div>
+
+                        <div className="score-dim-card">
+                          <div className="row-between gap-sm">
+                            <span className="score-dim-label">
+                              {t("门禁与必过项", "Gates & Required")}
+                            </span>
+                            <span
+                              className={`status-dot ${
+                                detail.evaluation.hardFailures > 0 ||
+                                detail.evaluation.requiredCasesFailed > 0
+                                  ? "err"
+                                  : "ok"
+                              }`}
+                            />
+                          </div>
+                          <div>
+                            <div className="hero-metric-sm">
+                              {detail.evaluation.hardFailures +
+                                detail.evaluation.requiredCasesFailed}
+                            </div>
+                            <div className="muted mt-2xs">
+                              {t(
+                                `硬门禁失败 ${detail.evaluation.hardFailures} · 必过失败 ${detail.evaluation.requiredCasesFailed} · 警告 ${detail.evaluation.warnings}`,
+                                `Hard ${detail.evaluation.hardFailures} · Req ${detail.evaluation.requiredCasesFailed} · Warn ${detail.evaluation.warnings}`,
+                              )}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="score-dim-card">
+                          <div className="row-between gap-sm">
+                            <span className="score-dim-label">
+                              {t("用例执行通过", "Cases Passed")}
+                            </span>
+                            <span
+                              className={`status-dot ${detail.caseFailed > 0 ? "err" : "ok"}`}
+                            />
+                          </div>
+                          <div>
+                            <div className="hero-metric-sm">
+                              {detail.casePassed}
+                              <span className="muted text-sm">
+                                /{detail.caseTotal}
+                              </span>
+                            </div>
+                            <div className="muted mt-2xs">
+                              {t(
+                                `失败 ${detail.caseFailed} · 警告 ${detail.caseWarned}`,
+                                `Failed ${detail.caseFailed} · Warned ${detail.caseWarned}`,
+                              )}
+                            </div>
+                          </div>
+                          <div className="progress-track progress-track-sm">
+                            <div
+                              className="progress-fill"
+                              style={{
+                                width:
+                                  detail.caseTotal > 0
+                                    ? `${Math.round((detail.casePassed / detail.caseTotal) * 100)}%`
+                                    : "0%",
+                              }}
+                            />
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+
+                    <details className="card card-compact">
+                      <summary
+                        className="muted text-xs"
+                        style={{ cursor: "pointer", userSelect: "none" }}
+                      >
+                        {t(
+                          `展开参考：内置通用 6 维评分卡（评级 ${detail.scorecard.grade} · ${detail.scorecard.overall}/100）`,
+                          `Reference: Built-in 6-Dimension Rubric Scorecard (Grade ${detail.scorecard.grade} · ${detail.scorecard.overall}/100)`,
+                        )}
+                      </summary>
+                      <div className="mt-sm">
+                        <ScorecardBar scorecard={detail.scorecard} />
+                      </div>
+                    </details>
+                  </div>
+                ) : (
+                  <ScorecardBar scorecard={detail.scorecard} />
+                )}
                 <RunSummaryStrip detail={detail} wires={wires} />
                 <FingerprintForensicsSection
                   reports={detail.fingerprintReports}
@@ -685,6 +1022,17 @@ export function RunDetailView({
                   >
                     {(
                       [
+                        ...(detail.evaluation
+                          ? ([
+                              [
+                                "evaluation",
+                                t(
+                                  `达标规则 (${detail.evaluation.ruleResults.length})`,
+                                  `Verdict Rules (${detail.evaluation.ruleResults.length})`,
+                                ),
+                              ],
+                            ] as [DetailSection, string][])
+                          : []),
                         [
                           "cases",
                           t(
@@ -692,6 +1040,7 @@ export function RunDetailView({
                             `Cases (${detail.cases.length})`,
                           ),
                         ],
+                        ["compare", t("并排对比", "Compare")],
                         ["waterfall", t("耗时瀑布", "Waterfall")],
                         [
                           "wires",
@@ -724,12 +1073,20 @@ export function RunDetailView({
                   </div>
                 </div>
 
+                {section === "evaluation" && detail.evaluation && (
+                  <EvaluationReportTab evaluation={detail.evaluation} />
+                )}
+
                 {section === "cases" && (
                   <CasesDiagnosticsTab
                     key={detail.id}
                     cases={detail.cases}
                     onCopyError={handleCopyError}
                   />
+                )}
+
+                {section === "compare" && (
+                  <CompareOutputsTab cases={detail.cases} />
                 )}
 
                 {section === "waterfall" && (

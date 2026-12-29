@@ -4,6 +4,8 @@ export * from "./target.ts";
 export * from "./wire.ts";
 export * from "./audit.ts";
 export * from "./fingerprint.ts";
+export * from "./run-options.ts";
+export * from "./test-sets.ts";
 export * from "./run.ts";
 export * from "./scenarios.ts";
 export * from "./monitor.ts";

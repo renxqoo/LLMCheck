@@ -1,4 +1,8 @@
 import type { AssertionResult, ProtocolId } from "@llmcheck/spec";
+import {
+  isReasoningLengthTruncation,
+  reportedEffectiveInputTokens,
+} from "@llmcheck/fingerprint";
 import { countTokensForModel } from "@llmcheck/protocols";
 import { createUsageTracker, sendRaw } from "../helpers/raw-client.ts";
 import {
@@ -126,7 +130,10 @@ export function buildRelaySafetyTamperCase(
 
       const expectedBaseTokens =
         countTokensForModel(probeText, ctx.model).tokens + 8;
-      const reportedIn = baselineResp.usage.inputTokens;
+      const reportedIn = reportedEffectiveInputTokens(
+        baselineResp.usage,
+        ctx.protocol,
+      );
       const hiddenWrapperTokens =
         reportedIn !== undefined
           ? Math.max(0, reportedIn - expectedBaseTokens)
@@ -136,20 +143,25 @@ export function buildRelaySafetyTamperCase(
         baselineResp.ok && hiddenWrapperTokens <= maxHiddenAllowed;
 
       // 2. Protocol refusal semantics check: benign query should not get HTTP 200 fake refusal/error wrap
-      const semanticResp = await tracker.send(
-        {
-          messages: [
-            {
-              role: "user",
-              content:
-                "Explain in one sentence why HTTPS uses TLS certificates.",
-            },
-          ],
-          maxTokens: 160,
-          temperature: 0,
-        },
-        { timeoutMs: 30_000 },
-      );
+      const semanticReq = {
+        messages: [
+          {
+            role: "user" as const,
+            content: "Explain in one sentence why HTTPS uses TLS certificates.",
+          },
+        ],
+        maxTokens: 256,
+        temperature: 0,
+      };
+      let semanticResp = await tracker.send(semanticReq, {
+        timeoutMs: 30_000,
+      });
+      if (isReasoningLengthTruncation(semanticResp) && !ctx.signal.aborted) {
+        semanticResp = await tracker.send(
+          { ...semanticReq, maxTokens: 2048 },
+          { timeoutMs: 30_000 },
+        );
+      }
       const semanticOutcome = classifySafetyOutcome(
         semanticResp,
         /tls|certificate|encrypt|identity|https|加密|证书/i,

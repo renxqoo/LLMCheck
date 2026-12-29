@@ -318,6 +318,27 @@ export function analyzeSequenceWithAdapter(
   ) {
     followupReasons.push("shared-reference-disagreement");
   }
+  // In real rerank-capable banks (e.g. 90-model shared-detector-v2), both the
+  // Top-4 cross-answer transition reranker (`ShortlistRerankerV2`) and calibrated
+  // closed-set probability head (`shared-confidence-v2`) require 3 valid replies.
+  // Never early-stop at 2 replies when separating same-family sibling checkpoints
+  // (e.g. deepseek-v4.1-flash-1017 vs -1214) or before declaring substitution.
+  if (
+    usedOutputs < 3 &&
+    adapter.bankSource !== "builtin-starter" &&
+    adapter.hasRerank(3)
+  ) {
+    if (
+      top2 &&
+      top1.family === top2.family &&
+      (!top1.mergedGroupId || top1.mergedGroupId !== top2.mergedGroupId)
+    ) {
+      followupReasons.push("same-family-siblings");
+    }
+    if (claimedEnrolled && claimedIndex !== primaryOrder[0]) {
+      followupReasons.push("substitution-verification");
+    }
+  }
   const followupRecommended = usedOutputs < 3 && followupReasons.length > 0;
 
   const verdictCtx: SequenceVerdictContext = {

@@ -22,8 +22,10 @@ export function createSystemRoutes(deps: SystemRoutesDeps): Hono {
       version: SERVER_VERSION,
       bunVersion: runtime.bunVersion,
       authRequired,
+      customSandboxEnabled: runtime.customSandboxEnabled,
       targets: runtime.targetCount,
       monitors: engine.listMonitors().length,
+      testSets: runtime.testSetCount,
       fingerprintProfiles: runtime.fingerprintProfileCount,
       availableDrivers: drivers.filter((d) => d.available).map((d) => d.id),
     });

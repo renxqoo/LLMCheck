@@ -1,7 +1,11 @@
 import React, { useState } from "react";
 import type { BaselineRecord, RunDiffReport, RunSummary } from "@llmcheck/spec";
 import { api } from "../../api/index.ts";
-import { formatStatus, useI18n } from "../../shared/i18n/index.tsx";
+import {
+  formatDateTime,
+  formatStatus,
+  useI18n,
+} from "../../shared/i18n/index.tsx";
 import { InsetTile } from "../../shared/ui/index.ts";
 import { toErrorMessage } from "../../shared/utils/errors.ts";
 
@@ -23,6 +27,7 @@ export function BaselineDiffTab({
   const { locale, t } = useI18n();
   const [baselineName, setBaselineName] = useState("");
   const [compareId, setCompareId] = useState("");
+  const [deletingName, setDeletingName] = useState<string | null>(null);
   const [diff, setDiff] = useState<RunDiffReport | null>(null);
 
   const handlePinBaseline = async () => {
@@ -40,16 +45,32 @@ export function BaselineDiffTab({
     }
   };
 
-  const handleDiff = async () => {
-    if (!compareId) return;
+  const handleDeleteBaseline = async (name: string) => {
+    onError(null);
+    setDeletingName(name);
+    try {
+      await api.deleteBaseline(name);
+      if (compareId === `baseline:${name}`) {
+        setCompareId("");
+      }
+      await onBaselinesChanged();
+    } catch (err) {
+      onError(toErrorMessage(err));
+    } finally {
+      setDeletingName(null);
+    }
+  };
+
+  const handleDiff = async (overrideTarget?: string) => {
+    const target = overrideTarget ?? compareId;
+    if (!target) return;
+    if (overrideTarget) setCompareId(overrideTarget);
     onError(null);
     try {
-      const res = compareId.startsWith("baseline:")
-        ? await api.diffBaseline(compareId.slice("baseline:".length), runId)
+      const res = target.startsWith("baseline:")
+        ? await api.diffBaseline(target.slice("baseline:".length), runId)
         : await api.diffRuns(
-            compareId.startsWith("run:")
-              ? compareId.slice("run:".length)
-              : compareId,
+            target.startsWith("run:") ? target.slice("run:".length) : target,
             runId,
           );
       setDiff(res.diff);
@@ -138,6 +159,68 @@ export function BaselineDiffTab({
         </div>
       </div>
 
+      {baselines.length > 0 && (
+        <div className="mt-md">
+          <div className="section-label">
+            <span>
+              {t(
+                `已固定的黄金基线 (${baselines.length})`,
+                `Pinned Golden Baselines (${baselines.length})`,
+              )}
+            </span>
+          </div>
+          <div className="table-wrap">
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>{t("基线名称", "Baseline")}</th>
+                  <th>{t("来源运行", "Run ID")}</th>
+                  <th>{t("综合分", "Score")}</th>
+                  <th>{t("创建时间", "Pinned At")}</th>
+                  <th className="text-right">{t("操作", "Actions")}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {baselines.map((b) => (
+                  <tr key={b.name}>
+                    <td className="fw-semibold mono nowrap">{b.name}</td>
+                    <td className="mono muted nowrap">{b.runId}</td>
+                    <td className="mono nowrap">{b.overallScore} / 100</td>
+                    <td className="muted text-xs nowrap">
+                      {formatDateTime(b.createdAt, locale)}
+                    </td>
+                    <td className="text-right nowrap">
+                      <div
+                        className="row gap-xs"
+                        style={{ justifyContent: "flex-end" }}
+                      >
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          onClick={() => void handleDiff(`baseline:${b.name}`)}
+                        >
+                          {t("对比当前", "Diff")}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-danger btn-sm"
+                          disabled={deletingName === b.name}
+                          onClick={() => void handleDeleteBaseline(b.name)}
+                        >
+                          {deletingName === b.name
+                            ? t("删除中…", "Removing…")
+                            : t("删除", "Delete")}
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
       {diff && (
         <div className="mt-lg">
           <div className="inset-grid-4 mb-md">
@@ -182,8 +265,8 @@ export function BaselineDiffTab({
                   {diff.regressions.map((item) => (
                     <tr key={item.key}>
                       <td className="mono">{item.caseId}</td>
-                      <td className="mono muted">{item.protocol}</td>
-                      <td className="mono">
+                      <td className="mono muted nowrap">{item.protocol}</td>
+                      <td className="mono nowrap">
                         {item.statusA
                           ? formatStatus(item.statusA, locale)
                           : "—"}{" "}
@@ -192,7 +275,7 @@ export function BaselineDiffTab({
                           ? formatStatus(item.statusB, locale)
                           : "—"}
                       </td>
-                      <td className="mono">
+                      <td className="mono nowrap">
                         {item.ttftDeltaMs !== undefined
                           ? `${item.ttftDeltaMs >= 0 ? "+" : ""}${Math.round(item.ttftDeltaMs)}ms`
                           : "—"}

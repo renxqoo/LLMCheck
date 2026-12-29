@@ -25,10 +25,13 @@ export { channelPlan, rankChannels, recordCheck };
 export interface ChannelCheckEnginePort {
   listTargets(): TargetSummary[];
   listDrivers(): Promise<DriverAvailability[]>;
-  plan(input: RunPlanInput): Promise<PlannedRun>;
+  plan(
+    input: RunPlanInput,
+    opts?: { explicitKeys?: ReadonlySet<string> },
+  ): Promise<PlannedRun>;
   startRun(
     input: RunPlanInput,
-    opts?: { allowEnvRefs?: boolean },
+    opts?: { allowEnvRefs?: boolean; explicitKeys?: ReadonlySet<string> },
   ): Promise<RunHandle>;
   getRun(runId: string): RunDetail | null;
 }
@@ -44,6 +47,7 @@ export interface ChannelReportSummary {
   readonly status: ChannelReportStatus;
   readonly createdAt: string;
   readonly level: ChannelCheckLevel;
+  readonly testSetName?: string;
 }
 
 export interface ChannelCheckServiceOptions {
@@ -162,6 +166,8 @@ export class ChannelCheckService {
         createdAt: new Date().toISOString(),
         status: "running",
         level: input.level,
+        ...(input.testSetId ? { testSetId: input.testSetId } : {}),
+        ...(input.testSetName ? { testSetName: input.testSetName } : {}),
         rounds: input.rounds,
         samples,
         rankings: [],
@@ -215,9 +221,18 @@ export class ChannelCheckService {
                 }
               }
               sample.state = "running";
+              const explicitKeys =
+                input.testSetId || input.testSetName
+                  ? new Set([
+                      "models",
+                      "budget",
+                      ...(input.protocols.length > 0 ? ["protocols"] : []),
+                      ...(input.agents.length > 0 ? ["drivers"] : []),
+                    ])
+                  : undefined;
               handle = await this.engine.startRun(
                 channelPlan(input, c, model),
-                { allowEnvRefs },
+                { allowEnvRefs, explicitKeys },
               );
               batch.handles.add(handle);
               sample.runId = handle.runId;
@@ -281,6 +296,7 @@ export class ChannelCheckService {
       status: r.status,
       createdAt: r.createdAt,
       level: r.level,
+      ...(r.testSetName ? { testSetName: r.testSetName } : {}),
     }));
   }
 
@@ -344,8 +360,18 @@ export class ChannelCheckService {
         }
       }
     }
+    const explicitKeys =
+      input.testSetId || input.testSetName
+        ? new Set([
+            "models",
+            "budget",
+            ...(input.protocols.length > 0 ? ["protocols"] : []),
+            ...(input.agents.length > 0 ? ["drivers"] : []),
+          ])
+        : undefined;
     const perRun = await this.engine.plan(
       channelPlan(input, input.connections[0]!, input.models[0]!),
+      { explicitKeys },
     );
     if (!perRun.caseCount) {
       throw new LLMCheckError("VALIDATION_ERROR", "No cases selected");

@@ -14,13 +14,20 @@ import {
   subscribeRunEvents,
 } from "../src/api/index.ts";
 import {
+  buildObservedMetricGroups,
+  formatObservedMetricValue,
+} from "../src/features/runs/evaluationMetricsHelper.ts";
+import {
   CONTEXT_DEPTHS,
   CONTEXT_PROFILE_LABELS,
   getContextDepths,
 } from "../src/shared/constants/context-depths.ts";
 import {
+  dedupeAssertionMessage,
   detectInitialLocale,
   formatDateTime,
+  formatDurationCompact,
+  formatProtocolCompact,
   formatStatus,
   I18nProvider,
   LOCALE_STORAGE_KEY,
@@ -606,6 +613,95 @@ describe("i18n locale detection & formatters", () => {
     expect(formatDateTime(iso, "zh").length).toBeGreaterThan(0);
     expect(formatDateTime(iso, "en").length).toBeGreaterThan(0);
     expect(formatDateTime("not-a-date", "en")).toBe("not-a-date");
+  });
+
+  test("formatProtocolCompact, formatDurationCompact, and dedupeAssertionMessage format table cells cleanly", () => {
+    expect(formatProtocolCompact("openai-chat", "zh")).toBe("OpenAI 对话");
+    expect(formatProtocolCompact("openai-chat", "en")).toBe("OpenAI Chat");
+    expect(formatProtocolCompact("anthropic-messages", "zh")).toBe(
+      "Anthropic 消息",
+    );
+    expect(formatProtocolCompact("custom-proto", "zh")).toBe("custom-proto");
+
+    expect(formatDurationCompact(929.4)).toBe("929ms");
+    expect(formatDurationCompact(4996)).toBe("5.00s");
+    expect(formatDurationCompact(11619)).toBe("11.62s");
+    expect(formatDurationCompact(65400)).toBe("1m 5s");
+    expect(formatDurationCompact(Number.NaN)).toBe("—");
+
+    expect(
+      dedupeAssertionMessage(
+        "output.text json_valid",
+        "output.text json_valid: valid JSON string",
+      ),
+    ).toBe("valid JSON string");
+    expect(
+      dedupeAssertionMessage("ttftMs <=", "ttftMs <=: 922.44 <= 3000"),
+    ).toBe("922.44 <= 3000");
+    expect(
+      dedupeAssertionMessage("Complete response", "Response completed"),
+    ).toBe("Response completed");
+    expect(dedupeAssertionMessage("Same text", "Same text")).toBe("");
+  });
+
+  test("buildObservedMetricGroups & formatObservedMetricValue localize, group, and annotate metrics cleanly", () => {
+    const sampleMetrics: Record<string, number | string | boolean | null> = {
+      "scorecard.modelAuthenticity": 22,
+      "ttft.avgMs": 549.99,
+      "latency.p95Ms": 200760.12,
+      "cache.readTokens": 213376,
+      "usage.maxOutputDriftRatio": 0.34,
+      "ai.totalCostUsd": 0.18573,
+      "economics.totalCostUsd": 9.101964,
+      "economics.tpsPerUsd": 3.74,
+      "custom.vendorMetric": 42,
+    };
+
+    const zhGroups = buildObservedMetricGroups(sampleMetrics, "zh");
+    expect(zhGroups.map((g) => g.category)).toEqual([
+      "latency",
+      "cache",
+      "ai_review",
+      "billing",
+      "economics",
+      "scorecard",
+      "other",
+    ]);
+
+    const latencyRows = zhGroups[0]!.rows;
+    expect(latencyRows.map((r) => r.key)).toEqual([
+      "ttft.avgMs",
+      "latency.p95Ms",
+    ]);
+    expect(latencyRows[0]!.label).toBe("平均首字时间 (TTFT)");
+    expect(latencyRows[0]!.value.display).toBe("549.99 ms");
+    expect(latencyRows[0]!.directionLabel).toBe("↓ 越低越好");
+    expect(latencyRows[1]!.value.display).toBe("200,760.12 ms");
+    expect(latencyRows[1]!.value.subtext).toBe("≈ 3m 21s");
+
+    const aiRow = zhGroups.find((g) => g.category === "ai_review")!.rows[0]!;
+    expect(aiRow.key).toBe("ai.totalCostUsd");
+    expect(aiRow.value.display).toBe("$0.1857");
+    expect(aiRow.note).toContain("AI 裁判");
+
+    const billingRow = zhGroups.find((g) => g.category === "billing")!.rows[0]!;
+    expect(billingRow.value.display).toBe("34%");
+    expect(billingRow.value.subtext).toBe("ratio 0.34");
+
+    const authRow = zhGroups.find((g) => g.category === "scorecard")!.rows[0]!;
+    expect(authRow.label).toBe("模型真实性维度分");
+    expect(authRow.value.display).toBe("22 / 100");
+
+    const otherRow = zhGroups.find((g) => g.category === "other")!.rows[0]!;
+    expect(otherRow.label).toBe("custom.vendorMetric");
+    expect(otherRow.note).toBe("自定义或扩展观测指标。");
+
+    const enGroups = buildObservedMetricGroups(sampleMetrics, "en");
+    expect(enGroups[0]!.label).toBe("Latency & Streaming");
+    expect(enGroups[0]!.rows[0]!.label).toBe("Avg TTFT");
+    expect(enGroups[0]!.rows[0]!.directionLabel).toBe("↓ Lower");
+    expect(formatObservedMetricValue(true, "bool", "en").display).toBe("Yes");
+    expect(formatObservedMetricValue(false, "bool", "zh").display).toBe("否");
   });
 });
 

@@ -376,7 +376,9 @@ export function KeylessSequenceTab({
           <button
             type="button"
             className="btn btn-primary"
-            disabled={analyzing}
+            disabled={
+              analyzing || (!reply1.trim() && !reply2.trim() && !reply3.trim())
+            }
             onClick={() => void handleAnalyzeSequence()}
           >
             <span>
@@ -386,6 +388,14 @@ export function KeylessSequenceTab({
             </span>
             {!analyzing && <Icons.ArrowRight size={14} />}
           </button>
+          {!analyzing && !reply1.trim() && !reply2.trim() && !reply3.trim() && (
+            <span className="form-hint-inline warn">
+              {t(
+                "请先生成探针并粘贴至少 1 条（推荐 2 条）模型回复",
+                "Generate prompts and paste at least 1 (recommended 2) replies",
+              )}
+            </span>
+          )}
         </div>
       </section>
 

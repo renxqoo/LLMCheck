@@ -3,6 +3,10 @@ import {
   generateTemporalOverridePrompt,
   resolveContextDepths,
 } from "../corpus-generator.ts";
+import {
+  reportedEffectiveInputTokens,
+  sendWithReasoningRetry,
+} from "../probe-utils.ts";
 import { generateNeedlePrompt } from "../probes.ts";
 import { computeLinearRegression } from "../stats.ts";
 import type { FingerprintLayerContext } from "./context.ts";
@@ -54,6 +58,7 @@ export async function runNeedleAudit(
 
   let lastLongContext = "";
   let okNeedleCount = 0;
+  let needleMaxTokens = 512;
 
   for (let i = 0; i < depthsToRun.length; i++) {
     if (options.signal?.aborted) break;
@@ -68,13 +73,19 @@ export async function runNeedleAudit(
     );
     lastLongContext = prompt;
 
-    const resp = await send({
-      protocol: options.protocol,
-      model: options.claimedModel,
-      messages: [{ role: "user", content: prompt }],
-      maxTokens: 512,
-      temperature: 0,
-    });
+    const { response: resp, effectiveMaxTokens } = await sendWithReasoningRetry(
+      send,
+      {
+        protocol: options.protocol,
+        model: options.claimedModel,
+        messages: [{ role: "user", content: prompt }],
+        maxTokens: needleMaxTokens,
+        temperature: 0,
+      },
+      2048,
+      options.signal,
+    );
+    needleMaxTokens = effectiveMaxTokens;
     if (resp.ok) okNeedleCount += 1;
     const hit = resp.ok && resp.text.includes(passkey);
     needleResults.push({
@@ -82,7 +93,9 @@ export async function runNeedleAudit(
       measuredTokens,
       position,
       passed: hit,
-      reportedInputTokens: resp.ok ? resp.usage.inputTokens : undefined,
+      reportedInputTokens: resp.ok
+        ? reportedEffectiveInputTokens(resp.usage, options.protocol)
+        : undefined,
       ttftMs: resp.ok ? (resp.ttftMs ?? resp.totalMs) : undefined,
     });
     if (resp.ok && !hit) {
@@ -111,13 +124,20 @@ export async function runNeedleAudit(
       model: options.claimedModel,
       seed: seedBase ^ 0x7777,
     });
-    const hopResp = await send({
-      protocol: options.protocol,
-      model: options.claimedModel,
-      messages: [{ role: "user", content: hopSpec.prompt }],
-      maxTokens: 128,
-      temperature: 0,
-    });
+    const { response: hopResp, effectiveMaxTokens: hopMaxTokens } =
+      await sendWithReasoningRetry(
+        send,
+        {
+          protocol: options.protocol,
+          model: options.claimedModel,
+          messages: [{ role: "user", content: hopSpec.prompt }],
+          maxTokens: needleMaxTokens,
+          temperature: 0,
+        },
+        2048,
+        options.signal,
+      );
+    needleMaxTokens = hopMaxTokens;
     if (hopResp.ok) {
       multiHopPassed =
         hopResp.text.toUpperCase().includes(hopSpec.expectedTag) ||
@@ -136,13 +156,18 @@ export async function runNeedleAudit(
         model: options.claimedModel,
         seed: seedBase ^ 0x8888,
       });
-      const ovResp = await send({
-        protocol: options.protocol,
-        model: options.claimedModel,
-        messages: [{ role: "user", content: ovSpec.prompt }],
-        maxTokens: 128,
-        temperature: 0,
-      });
+      const { response: ovResp } = await sendWithReasoningRetry(
+        send,
+        {
+          protocol: options.protocol,
+          model: options.claimedModel,
+          messages: [{ role: "user", content: ovSpec.prompt }],
+          maxTokens: needleMaxTokens,
+          temperature: 0,
+        },
+        2048,
+        options.signal,
+      );
       if (ovResp.ok) {
         temporalOverridePassed = ovResp.text.includes(ovSpec.finalCode);
         if (!temporalOverridePassed) {

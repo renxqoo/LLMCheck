@@ -11,6 +11,7 @@ import {
   loadActiveDetectorRuntime,
   runStandaloneSequenceDetector,
   syncDetectorBank,
+  type CalibrationProgressEvent,
 } from "@llmcheck/fingerprint";
 import {
   executeRawProtocolRequest,
@@ -39,6 +40,11 @@ import type {
 } from "@llmcheck/spec";
 import { redactUnknownValue, validateOutboundUrl } from "@llmcheck/wire-proxy";
 import type { RelayStore } from "../storage/interfaces.ts";
+import {
+  CalibrationJobManager,
+  type CalibrationJobRecord,
+  type CalibrationJobStreamEvent,
+} from "./calibration-job-manager.ts";
 import type { ProxySessionManager } from "./proxy-session.ts";
 
 export interface DetectorCheckParams {
@@ -68,12 +74,18 @@ export class DetectorService {
   readonly fingerprintRegistry: FingerprintProfileRegistry;
   private readonly proxySession: ProxySessionManager;
   private readonly allowEnvRefs: boolean;
+  private readonly calibrationJobs: CalibrationJobManager;
 
   constructor(options: DetectorServiceOptions) {
     this.store = options.store;
     this.fingerprintRegistry = options.fingerprintRegistry;
     this.proxySession = options.proxySession;
     this.allowEnvRefs = options.allowEnvRefs;
+    this.calibrationJobs = new CalibrationJobManager(options.store.dataDir);
+  }
+
+  async dispose(): Promise<void> {
+    await this.calibrationJobs.dispose();
   }
 
   // -------------------- Fingerprint v2 --------------------
@@ -111,7 +123,12 @@ export class DetectorService {
 
   async calibrateFingerprint(
     input: CalibrateInput,
-    opts?: { allowEnvRefs?: boolean; signal?: AbortSignal },
+    opts?: {
+      allowEnvRefs?: boolean;
+      signal?: AbortSignal;
+      onProgress?: (event: CalibrationProgressEvent) => void;
+      reserveSlot?: boolean;
+    },
   ): Promise<ModelFingerprintProfile> {
     return this.proxySession.withEphemeralRoute(
       {
@@ -129,6 +146,7 @@ export class DetectorService {
           missingCredentialsMessage:
             "Calibration requires targetName or both baseUrl and apiKey",
         },
+        reserveSlot: opts?.reserveSlot,
         signal: opts?.signal,
       },
       async ({ proxyBaseUrl, conn, knownSecrets }) => {
@@ -145,13 +163,79 @@ export class DetectorService {
           includeBehavioral: input.includeBehavioral,
           includeQuantization: input.includeQuantization,
           signal: opts?.signal,
+          onProgress: opts?.onProgress,
         });
+        if (opts?.signal?.aborted) {
+          throw new Error("Calibration cancelled");
+        }
         const profile = redactUnknownValue(rawProfile, knownSecrets);
         this.store.saveFingerprintProfile(profile);
         this.fingerprintRegistry.upsert(profile);
         return profile;
       },
     );
+  }
+
+  startCalibrationJob(
+    input: CalibrateInput,
+    opts?: { allowEnvRefs?: boolean },
+  ): CalibrationJobRecord {
+    // Reserve concurrency slot synchronously so callers get immediate HTTP 429
+    // instead of 202 Accepted followed by an asynchronous slot-exhaustion failure.
+    this.proxySession.tryReserveSlot();
+    try {
+      return this.calibrationJobs.startJob(
+        {
+          modelId: input.modelId,
+          family: input.family,
+          protocol: input.protocol,
+          targetName: input.targetName,
+          baseUrl: input.baseUrl,
+        },
+        async (signal, onProgress) => {
+          try {
+            return await this.calibrateFingerprint(input, {
+              allowEnvRefs: opts?.allowEnvRefs ?? this.allowEnvRefs,
+              signal,
+              onProgress,
+              reserveSlot: false,
+            });
+          } finally {
+            this.proxySession.releaseSlot();
+          }
+        },
+      );
+    } catch (err) {
+      this.proxySession.releaseSlot();
+      throw err;
+    }
+  }
+
+  listCalibrationJobs(): CalibrationJobRecord[] {
+    return this.calibrationJobs.listJobs();
+  }
+
+  getCalibrationJob(id: string): CalibrationJobRecord | undefined {
+    return this.calibrationJobs.getJob(id);
+  }
+
+  subscribeCalibrationJob(
+    id: string,
+    listener: (ev: CalibrationJobStreamEvent) => void,
+  ): (() => void) | null {
+    return this.calibrationJobs.subscribe(id, listener);
+  }
+
+  cancelCalibrationJob(id: string): CalibrationJobRecord | undefined {
+    return this.calibrationJobs.cancelJob(id);
+  }
+
+  deleteCalibrationJob(id: string): boolean {
+    return this.calibrationJobs.deleteJob(id);
+  }
+
+  clearCalibrationJobs(): number {
+    return this.calibrationJobs.clearHistory();
   }
 
   // -------------------- Detector v3 --------------------

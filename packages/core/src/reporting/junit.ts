@@ -36,11 +36,36 @@ export function formatReportJunitXml(detail: RunDetail): string {
     })
     .join("\n");
 
+  const ruleResultsXml = (detail.evaluation?.ruleResults ?? [])
+    .map((r) => {
+      const attrs = `classname="testset.rule.${escapeXml(r.field)}" name="${escapeXml(`${r.ruleId}: ${r.label}`)}" time="0.000"`;
+      if (r.status === "skipped") {
+        return `    <testcase ${attrs}><skipped message="${escapeXml(r.message)}" /></testcase>`;
+      }
+      if (r.status === "fail") {
+        return `    <testcase ${attrs}><failure message="${escapeXml(r.message)}">${escapeXml(r.message)}</failure></testcase>`;
+      }
+      return `    <testcase ${attrs} />`;
+    })
+    .join("\n");
+
+  const ruleCount = detail.evaluation?.ruleResults.length ?? 0;
+  const ruleFailures = (detail.evaluation?.ruleResults ?? []).filter(
+    (r) => r.status === "fail",
+  ).length;
+  const ruleSkipped = (detail.evaluation?.ruleResults ?? []).filter(
+    (r) => r.status === "skipped",
+  ).length;
+  const totalTests = detail.cases.length + ruleCount;
+  const totalFailures = failures + ruleFailures;
+  const totalSkipped = skipped + ruleSkipped;
+
   return [
     '<?xml version="1.0" encoding="UTF-8"?>',
-    `<testsuites name="LLMCheck" tests="${detail.cases.length}" failures="${failures}" skipped="${skipped}" time="${totalTimeSec}">`,
-    `  <testsuite name="${escapeXml(detail.targetName)}" tests="${detail.cases.length}" failures="${failures}" skipped="${skipped}" time="${totalTimeSec}">`,
+    `<testsuites name="LLMCheck" tests="${totalTests}" failures="${totalFailures}" skipped="${totalSkipped}" time="${totalTimeSec}">`,
+    `  <testsuite name="${escapeXml(detail.targetName)}" tests="${totalTests}" failures="${totalFailures}" skipped="${totalSkipped}" time="${totalTimeSec}">`,
     testCasesXml,
+    ...(ruleResultsXml ? [ruleResultsXml] : []),
     "  </testsuite>",
     "</testsuites>",
     "",

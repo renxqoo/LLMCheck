@@ -40,30 +40,32 @@ export async function runSequenceFingerprintLayer(
         status: "skipped",
         weight: 0,
         confidence: 0,
-        summary: "Sequence fingerprinting disabled or skipped in quick depth",
-        details: {},
+        summary:
+          enabled && options.signal?.aborted
+            ? "Sequence fingerprinting interrupted before probing (run aborted or budget limit reached)"
+            : "Sequence fingerprinting disabled or skipped in quick depth",
+        details: options.signal?.aborted ? { aborted: true } : {},
         wireIds: [],
       },
       modelScores,
     };
   }
 
-  const seqProtocol =
-    options.sequenceProtocol ??
-    (options.depth === "forensic"
-      ? "multilingual-random-v1"
-      : "adaptive128-v2");
-
   const run = await runAdaptiveSequenceProbes({
     protocol: options.protocol,
     claimedModel: options.claimedModel,
-    sequenceProtocol: seqProtocol,
-    forceThirdProbe: options.depth === "forensic",
+    sequenceProtocol: options.sequenceProtocol,
+    // Standard & forensic multi-layer audits already run 60+ probes; always capture the
+    // 3rd 128-int sequence reply so Top-4 cross-answer rerank & calibrated probabilities engage.
+    forceThirdProbe:
+      options.depth === "standard" || options.depth === "forensic",
+    preferMultilingualWhenV2: options.depth === "forensic",
     includeAbilityQuickCheck: options.includeAbilityQuickCheck,
     seed: options.seed,
     dataDir: options.dataDir,
     sequenceBank: options.sequenceBank,
-    longMaxTokens: 2400,
+    longMaxTokens: 3000,
+    recordEmptyTextErrors: true,
     signal: options.signal,
     send,
   });
@@ -174,7 +176,7 @@ export async function runSequenceFingerprintLayer(
 
   const top1 = analysis.primaryCandidates[0];
   const summary =
-    `Sequence fingerprint (${seqProtocol}, ${analysis.usedOutputs}/${outputs.length} replies, bank=${effectiveBankSource}): ` +
+    `Sequence fingerprint (${run.protocol}, ${analysis.usedOutputs}/${outputs.length} replies, bank=${effectiveBankSource}): ` +
     `top1=${top1?.modelId ?? "n/a"} (score=${top1?.score ?? "n/a"}, margin=${analysis.topMargin ?? "n/a"}, verdict=${analysis.verdict})` +
     (abilityQuickCheck
       ? `; quickAbility=${abilityQuickCheck.passedCount}/${abilityQuickCheck.totalCount}`

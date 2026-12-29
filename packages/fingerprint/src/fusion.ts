@@ -6,25 +6,110 @@ import type {
   ModelFingerprintProfile,
   ModelMatchCandidate,
   ProtocolId,
+  SequenceCandidate,
+  SequenceDetectorAnalysis,
 } from "@llmcheck/spec";
 import { jsdToSimilarity } from "./jsd.ts";
+import { normalizeModelSlug } from "./model-identity.ts";
 import { round4 } from "./stats.ts";
 
 /**
- * Multi-engine candidate ranker combining L0 (logprobs), L3 (single-token JSD),
- * L2 (tokenizer delta vector), and L4b (behavioral/stylistic features) into a
- * calibrated Top-K candidate list with softmax posterior probabilities.
+ * Multi-engine candidate ranker combining L0 (logprobs), L3s (Detector v3 sequence bank),
+ * L3 (single-token JSD), L2 (tokenizer delta vector), and L4b (behavioral/stylistic features)
+ * into a calibrated Top-K candidate list with posterior probabilities.
+ *
+ * When a real synced/enrolled sequence bank (e.g. 90-model `shared-detector-v2`) produced
+ * candidates and exact L0 logprobs are unavailable, ranks directly from the real sequence bank
+ * so enrolled models outside the legacy 9-profile registry are never silently dropped.
  */
 export function rankCandidatesMultiEngine(params: {
   readonly profiles: readonly ModelFingerprintProfile[];
   readonly logprobScores: ReadonlyMap<string, number>;
   readonly singleTokenScores: ReadonlyMap<string, number>;
   readonly sequenceScores?: ReadonlyMap<string, number>;
+  readonly sequenceCandidates?: readonly SequenceCandidate[];
+  readonly sequenceDecision?: SequenceDetectorAnalysis["decision"];
+  readonly sequenceBankIsReal?: boolean;
   readonly tokenizerScores: ReadonlyMap<string, number>;
   readonly behavioralScores: ReadonlyMap<string, number>;
   readonly singleTokenJsdByModel?: ReadonlyMap<string, number>;
   readonly topK?: number;
 }): ModelMatchCandidate[] {
+  const limit = params.topK ?? 5;
+  const seqCandidates = params.sequenceCandidates ?? [];
+
+  // Map legacy registry profiles by exact lowercase ID and normalized slug (without loose aliases)
+  // so auxiliary engine scores can enrich matching models without cross-version contamination.
+  const profileByExact = new Map<string, ModelFingerprintProfile>();
+  const profileBySlug = new Map<string, ModelFingerprintProfile>();
+  for (const p of params.profiles) {
+    profileByExact.set(p.modelId.toLowerCase(), p);
+    const slug = normalizeModelSlug(p.modelId);
+    if (!profileBySlug.has(slug)) profileBySlug.set(slug, p);
+  }
+  const findMatchingProfile = (
+    modelId: string,
+  ): ModelFingerprintProfile | undefined =>
+    profileByExact.get(modelId.toLowerCase()) ??
+    profileBySlug.get(normalizeModelSlug(modelId));
+
+  // Authoritative real-bank sequence ranking when exact L0 logprobs are absent
+  // (Anthropic Messages, Gemini, and relays without top-K logprobs), unless the
+  // sequence bank reported `out_of_bank` and a user-calibrated official profile
+  // has direct L3/L2/L4b evidence that must remain visible in multi-engine fusion.
+  const hasCalibratedAuxiliaryMatch =
+    params.sequenceDecision === "out_of_bank" &&
+    params.profiles.some(
+      (p) =>
+        p.source === "calibrated-official" &&
+        (params.singleTokenScores.has(p.modelId) ||
+          params.tokenizerScores.has(p.modelId) ||
+          params.behavioralScores.has(p.modelId)),
+    );
+
+  if (
+    params.sequenceBankIsReal &&
+    seqCandidates.length > 0 &&
+    params.logprobScores.size === 0 &&
+    !hasCalibratedAuxiliaryMatch
+  ) {
+    const maxScore = Math.max(...seqCandidates.map((c) => c.score));
+    const fallbackExps = seqCandidates.map((c) =>
+      Math.exp(Math.max(-20, (c.score - maxScore) * 1.15)),
+    );
+    const fallbackExpSum = fallbackExps.reduce((a, b) => a + b, 0) || 1;
+
+    return seqCandidates.slice(0, limit).map((cand, idx) => {
+      const sim = round4(Math.max(0, Math.min(1, cand.similarity)));
+      const jsdDistance = round4(Math.pow(1 - sim, 2));
+      const matchedProfile = findMatchingProfile(cand.modelId);
+      const engineScores: NonNullable<ModelMatchCandidate["engineScores"]> = {
+        sequence: sim,
+      };
+      if (matchedProfile) {
+        const st = params.singleTokenScores.get(matchedProfile.modelId);
+        const tk = params.tokenizerScores.get(matchedProfile.modelId);
+        const bh = params.behavioralScores.get(matchedProfile.modelId);
+        if (st !== undefined) engineScores.singleToken = st;
+        if (tk !== undefined) engineScores.tokenizer = tk;
+        if (bh !== undefined) engineScores.behavioral = bh;
+      }
+      const posteriorProbability =
+        cand.probability !== null && cand.probability !== undefined
+          ? round4(Math.max(0, Math.min(1, cand.probability)))
+          : round4(fallbackExps[idx]! / fallbackExpSum);
+
+      return {
+        modelId: cand.modelId,
+        family: cand.family,
+        jsdDistance,
+        similarity: sim,
+        posteriorProbability,
+        engineScores,
+      };
+    });
+  }
+
   const weights = {
     logprob: 0.35,
     sequence: 0.3,
@@ -33,16 +118,43 @@ export function rankCandidatesMultiEngine(params: {
     behavioral: 0.07,
   };
 
+  // Normalized lookup for sequence scores so `claude-opus-4-6` matches `claude-opus-4.6`
+  const seqScoreByExact = new Map<string, number>();
+  const seqScoreBySlug = new Map<string, number>();
+  if (params.sequenceScores) {
+    for (const [id, score] of params.sequenceScores.entries()) {
+      seqScoreByExact.set(id.toLowerCase(), score);
+      const slug = normalizeModelSlug(id);
+      if (!seqScoreBySlug.has(slug)) seqScoreBySlug.set(slug, score);
+    }
+  }
+  for (const cand of seqCandidates) {
+    seqScoreByExact.set(cand.modelId.toLowerCase(), cand.similarity);
+    const slug = normalizeModelSlug(cand.modelId);
+    if (!seqScoreBySlug.has(slug)) seqScoreBySlug.set(slug, cand.similarity);
+  }
+
   const rows: Array<{
-    profile: ModelFingerprintProfile;
+    modelId: string;
+    family: string;
     combinedSim: number;
+    wSum: number;
     jsdDistance: number;
     engineScores: NonNullable<ModelMatchCandidate["engineScores"]>;
   }> = [];
 
+  const coveredSlugs = new Set<string>();
+  const coveredExact = new Set<string>();
+
   for (const profile of params.profiles) {
+    coveredExact.add(profile.modelId.toLowerCase());
+    coveredSlugs.add(normalizeModelSlug(profile.modelId));
+
     const lp = params.logprobScores.get(profile.modelId);
-    const sq = params.sequenceScores?.get(profile.modelId);
+    const sq =
+      params.sequenceScores?.get(profile.modelId) ??
+      seqScoreByExact.get(profile.modelId.toLowerCase()) ??
+      seqScoreBySlug.get(normalizeModelSlug(profile.modelId));
     const st = params.singleTokenScores.get(profile.modelId);
     const tk = params.tokenizerScores.get(profile.modelId);
     const bh = params.behavioralScores.get(profile.modelId);
@@ -90,15 +202,48 @@ export function rankCandidatesMultiEngine(params: {
         : round4(Math.pow(1 - combinedSim, 2));
 
     rows.push({
-      profile,
+      modelId: profile.modelId,
+      family: profile.family,
       combinedSim,
+      wSum,
       jsdDistance,
       engineScores,
     });
   }
 
+  // Union any sequence-bank candidates not already covered by legacy profiles
+  // so real-bank models remain rankable even when L0 logprobs are active.
+  for (const cand of seqCandidates) {
+    const exactKey = cand.modelId.toLowerCase();
+    const slugKey = normalizeModelSlug(cand.modelId);
+    if (coveredExact.has(exactKey) || coveredSlugs.has(slugKey)) continue;
+    coveredExact.add(exactKey);
+    coveredSlugs.add(slugKey);
+
+    const sq = round4(Math.max(0, Math.min(1, cand.similarity)));
+    // When exact L0 logprobs are present, cap sequence-only candidates (which lack L0 evidence)
+    // below an exact L0 match (~0.85+) while still letting them outrank mismatched legacy profiles (~0.35-0.65).
+    const combinedSim =
+      params.logprobScores.size > 0
+        ? cand.probability !== null && cand.probability !== undefined
+          ? round4(Math.max(0, Math.min(0.8, 0.25 + 0.55 * cand.probability)))
+          : round4(Math.min(0.78, sq * 0.78))
+        : sq;
+    rows.push({
+      modelId: cand.modelId,
+      family: cand.family,
+      combinedSim,
+      wSum: weights.sequence,
+      jsdDistance: round4(Math.pow(1 - combinedSim, 2)),
+      engineScores: { sequence: sq },
+    });
+  }
+
   rows.sort(
-    (a, b) => b.combinedSim - a.combinedSim || a.jsdDistance - b.jsdDistance,
+    (a, b) =>
+      b.combinedSim - a.combinedSim ||
+      b.wSum - a.wSum ||
+      a.jsdDistance - b.jsdDistance,
   );
 
   const tau = 0.16;
@@ -106,10 +251,9 @@ export function rankCandidatesMultiEngine(params: {
   const exps = rows.map((r) => Math.exp((r.combinedSim - maxSim) / tau));
   const expSum = exps.reduce((a, b) => a + b, 0) || 1;
 
-  const limit = params.topK ?? 5;
   return rows.slice(0, limit).map((r, i) => ({
-    modelId: r.profile.modelId,
-    family: r.profile.family,
+    modelId: r.modelId,
+    family: r.family,
     jsdDistance: r.jsdDistance,
     similarity: jsdToSimilarity(r.jsdDistance),
     posteriorProbability: round4(exps[i]! / expSum),

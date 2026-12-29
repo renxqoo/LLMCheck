@@ -63,7 +63,9 @@ export const FORMAL_REPORT_CSS = String.raw`
     flex-wrap: wrap;
   }
   body.embedded .toolbar-standalone-actions { display: none; }
-  body.embedded .sheet { margin-top: 18px; }
+  body.embedded .toolbar-brand { display: none; }
+  body.embedded .report-toolbar { padding: 6px 20px; justify-content: center; }
+  body.embedded .sheet { margin-top: 14px; }
   .toolbar-left { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
   .toolbar-brand { font-weight: 700; font-size: 13px; color: var(--ink); letter-spacing: -0.01em; display: inline-flex; align-items: center; gap: 8px; }
   .toolbar-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); display: inline-block; }
@@ -199,10 +201,13 @@ export const FORMAL_REPORT_CSS = String.raw`
   .table-wrap { width: 100%; overflow-x: auto; border: 1px solid var(--border); border-radius: 10px; }
   table { width: 100%; border-collapse: collapse; font-size: 12.5px; font-variant-numeric: tabular-nums; }
   thead { display: table-header-group; }
-  th, td { padding: 9px 11px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; overflow-wrap: anywhere; }
-  th { background: var(--surface-tint); color: var(--muted); font-weight: 600; font-size: 11.5px; }
+  th, td { padding: 9px 11px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
+  td { overflow-wrap: break-word; }
+  th { background: var(--surface-tint); color: var(--muted); font-weight: 600; font-size: 11.5px; white-space: nowrap; }
   tbody tr:last-child td { border-bottom: none; }
   tr { break-inside: avoid; }
+  .break-anywhere { overflow-wrap: anywhere; }
+  .text-right { text-align: right; }
 
   /* Panels, Evidence List, Diagnostics, Waterfall & Heatmap */
   .sub-panel { border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; background: var(--paper); margin-bottom: 12px; break-inside: avoid; }

@@ -18,15 +18,18 @@ import {
   triggerBlobDownload,
 } from "../shared/utils/download.ts";
 
+export type RunRequestPayload =
+  RunPlanInput | (Partial<RunPlanInput> & { readonly models: string[] });
+
 export const runsApi = {
-  planRun: (input: RunPlanInput, signal?: AbortSignal) =>
+  planRun: (input: RunRequestPayload, signal?: AbortSignal) =>
     reqJson<{ plan: PlannedRun }>("/api/runs/plan", {
       method: "POST",
       body: JSON.stringify(input),
       ...(signal ? { signal } : {}),
     }),
 
-  startRun: (input: RunPlanInput, signal?: AbortSignal) =>
+  startRun: (input: RunRequestPayload, signal?: AbortSignal) =>
     reqJson<{ runId: string; status: RunStatus }>("/api/runs", {
       method: "POST",
       body: JSON.stringify(input),
@@ -84,6 +87,15 @@ export const runsApi = {
       body: JSON.stringify(input),
       ...(signal ? { signal } : {}),
     }),
+
+  deleteBaseline: (name: string, signal?: AbortSignal) =>
+    reqJson<{ removed: boolean }>(
+      `/api/baselines/${encodeURIComponent(name)}`,
+      {
+        method: "DELETE",
+        ...(signal ? { signal } : {}),
+      },
+    ),
 
   diffBaseline: (name: string, runId: string, signal?: AbortSignal) =>
     reqJson<{ diff: RunDiffReport }>(

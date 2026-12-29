@@ -205,7 +205,14 @@ describe("modular storage layer & test-fixtures integration", () => {
       const verifyDb = new Database(dbPath);
       try {
         expect(getSchemaVersion(verifyDb)).toBe(SCHEMA_VERSION);
-        expect(SCHEMA_VERSION).toBe(3);
+        expect(SCHEMA_VERSION).toBe(4);
+
+        const tables = (
+          verifyDb
+            .query("SELECT name FROM sqlite_master WHERE type = 'table'")
+            .all() as Array<{ name: string }>
+        ).map((t) => t.name);
+        expect(tables).toContain("test_sets");
 
         const wireCols = (
           verifyDb.query("PRAGMA table_info(wire_exchanges)").all() as Array<{
@@ -224,8 +231,8 @@ describe("modular storage layer & test-fixtures integration", () => {
 
         const rerun = migrateSqliteDatabase(verifyDb);
         expect(rerun).toEqual({
-          previousVersion: 3,
-          currentVersion: 3,
+          previousVersion: 4,
+          currentVersion: 4,
           migrated: false,
         });
       } finally {

@@ -67,15 +67,24 @@ export async function runAntiFraudLayer(
   const wireIds = snapWires().slice(wBefore);
 
   if (needles.okNeedleCount === 0 && batch.batchAnswersCount === 0) {
+    const abortedEarly = Boolean(
+      options.signal?.aborted &&
+      needles.needleResults.length === 0 &&
+      batch.batchAnswersCount === 0,
+    );
     return {
       evidence: {
         layer: "L4_dynamic_anti_fraud",
         status: "skipped",
         weight: 0.15,
         confidence: 0,
-        summary:
-          "Dynamic anti-fraud layer skipped (no probes returned HTTP 2xx)",
-        details: { needleResults: needles.needleResults },
+        summary: abortedEarly
+          ? "Dynamic anti-fraud layer interrupted before probing (run aborted or budget limit reached)"
+          : "Dynamic anti-fraud layer skipped (no probes returned HTTP 2xx)",
+        details: {
+          needleResults: needles.needleResults,
+          ...(abortedEarly ? { aborted: true } : {}),
+        },
         wireIds,
       },
       contextTruncated: false,

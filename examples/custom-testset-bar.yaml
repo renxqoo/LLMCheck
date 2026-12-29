@@ -1,0 +1,120 @@
+# Example: Composable Custom TestSet (Probes + Parameter Matrix + Unified Rules)
+# Preview without credentials: bun run cli run.config examples/custom-testset-bar.yaml --dry-run
+# Or save into SQLite for reuse: bun run cli testset.import examples/custom-testset-bar.yaml
+baseUrl: "https://api.example-relay.com"
+apiKey: "env:RELAY_API_KEY"
+models:
+  - "claude-opus-4-6"
+testSet:
+  defaults:
+    protocols: ["openai-chat", "anthropic-messages"]
+    drivers: ["raw"]
+    concurrency: 2
+    flakeRetries: 1
+    traceMode: compact
+    budget: { maxUsd: 1.5, maxTokens: 300000, timeoutMs: 300000 }
+    modelParams: { maxTokens: 1536 }
+    thinking: { enabled: true, highEffort: "medium", budgetTokens: 1024 }
+  probes:
+    - id: cache-bar
+      label: "Prompt Cache 3-Turn"
+      suite: usage
+      includeRules: ["LC-USAGE-002"]
+      required: true
+      weight: 35
+    - id: stream-bar
+      label: "SSE Streaming & TTFT"
+      suite: protocol
+      includeRules: ["LC-STREAM-002"]
+      required: true
+      weight: 25
+    - id: agent-steps
+      label: "10-Step Tool Chain"
+      suite: long-task
+      required: true
+      weight: 25
+      options:
+        longTask:
+          templates: ["deterministic-chain"]
+          steps: 10
+          stepTimeoutMs: 45000
+  cases:
+    - id: json-structured-check
+      title: "Structured JSON + Latency Matrix"
+      tags: ["core", "json"]
+      required: true
+      weight: 15
+      useTools: false
+      system: "Return strictly valid JSON with keys status and score."
+      prompt: 'Respond with JSON: {"status":"ok","score":95}'
+      matrix:
+        streams: [false, true]
+        temperatures: [0, 0.3]
+      rules:
+        - {
+            id: c-json,
+            field: output.json,
+            op: json_valid,
+            severity: hard_fail,
+          }
+        - {
+            id: c-status,
+            field: output.json,
+            op: json_path_eq,
+            jsonPath: "$.status",
+            target: "ok",
+            severity: hard_fail,
+          }
+        - { id: c-ttft, field: ttftMs, op: "<=", target: 2500, severity: warn }
+  standard:
+    baseRubric: relay-production
+    verdictPolicy:
+      mode: all_hard_and_score
+      passScore: 85
+      warnScore: 70
+      labels:
+        pass: "达标（主用推荐）"
+        warn: "有条件可用（备选）"
+        fail: "不达标（拦截）"
+    rules:
+      - {
+          id: r-ttft,
+          label: "P95 TTFT <= 2500ms",
+          field: ttft.p95Ms,
+          op: "<=",
+          target: 2500,
+          severity: hard_fail,
+          missingPolicy: fail,
+          weight: 25,
+        }
+      - {
+          id: r-cache,
+          label: "Cache Hit >= 40%",
+          field: cache.hitRatePct,
+          op: ">=",
+          target: 40,
+          scope: { probeId: "cache-bar" },
+          severity: hard_fail,
+          missingPolicy: fail,
+          weight: 25,
+        }
+      - {
+          id: r-steps,
+          label: "LongTask Min Steps >= 10",
+          field: longTask.minStepsCompleted,
+          op: ">=",
+          target: 10,
+          severity: hard_fail,
+          missingPolicy: fail,
+          weight: 25,
+        }
+      - {
+          id: r-pass,
+          label: "Case Pass Rate >= 90%",
+          field: cases.passRate,
+          op: ">=",
+          target: 90,
+          severity: hard_fail,
+          missingPolicy: fail,
+          weight: 25,
+        }

@@ -17,6 +17,22 @@ export function channelPlan(
   connection: ChannelConnection,
   model: string,
 ): RunPlanInput {
+  if (input.testSetId || input.testSetName) {
+    return RunPlanInputSchema.parse({
+      ...connection,
+      models: [model],
+      ...(input.testSetId ? { testSetId: input.testSetId } : {}),
+      ...(input.testSetName ? { testSetName: input.testSetName } : {}),
+      ...(input.protocols.length > 0 ? { protocols: input.protocols } : {}),
+      ...(input.agents.length > 0 ? { drivers: input.agents } : {}),
+      budget: {
+        maxUsd: input.maxUsd,
+        maxTokens: 1_000_000,
+        timeoutMs: 900_000,
+      },
+    });
+  }
+
   const basic = input.level !== "agent";
   const agent = input.agents.length > 0;
   const tools = basic && input.level !== "quick";
@@ -179,15 +195,30 @@ export function recordCheck(sample: CheckSample, run: RunDetail): void {
   sample.failures = run.caseFailed;
   sample.warnings = run.caseWarned;
   sample.usd = run.estimatedCostUsd;
+  if (run.evaluation) {
+    sample.verdict = run.evaluation.verdict;
+    sample.verdictLabel = run.evaluation.verdictLabel;
+    sample.customScore = run.evaluation.customScore;
+    const failedRules = run.evaluation.ruleResults
+      .filter((r) => r.status === "fail")
+      .map((r) => r.message);
+    if (failedRules.length > 0) {
+      sample.ruleFailures = failedRules;
+    }
+  }
   sample.reason = incomplete
     ? `未完整执行 · ${run.status}`
-    : (badReason ?? (!run.gatePassed ? "未通过质量门禁" : undefined));
+    : run.evaluation?.verdict === "fail"
+      ? (sample.ruleFailures?.[0] ?? run.evaluation.summary)
+      : (badReason ?? (!run.gatePassed ? "未通过质量门禁" : undefined));
   sample.reasonCode = incomplete
     ? `INCOMPLETE_${run.status.toUpperCase()}`
-    : (badReasonCode ??
-      (!run.gatePassed
-        ? (run.gateFailureCodes?.[0] ?? "QUALITY_GATE_FAILED")
-        : undefined));
+    : run.evaluation?.verdict === "fail"
+      ? "TESTSET_STANDARD_FAILED"
+      : (badReasonCode ??
+        (!run.gatePassed
+          ? (run.gateFailureCodes?.[0] ?? "QUALITY_GATE_FAILED")
+          : undefined));
   sample.latencyMs = mean(metrics.map((c) => c.durationMs));
   sample.ttftMs = mean(metrics.map((c) => c.ttftMs ?? c.waterfall?.ttftMs));
   sample.tps =
@@ -281,6 +312,22 @@ function assess(
   const { channel, model } = samples[0]!;
   const passed = samples.reduce((sum, s) => sum + s.passed, 0);
   const total = samples.reduce((sum, s) => sum + s.total, 0);
+  const hasCustomEval = samples.some((s) => s.verdict !== undefined);
+  const avgCustomScore = mean(samples.map((s) => s.customScore));
+  const mergedRuleFailures = Array.from(
+    new Set(samples.flatMap((s) => s.ruleFailures ?? [])),
+  );
+  const evalVerdict = hasCustomEval
+    ? samples.some((s) => s.verdict === "fail")
+      ? "fail"
+      : samples.some((s) => s.verdict === "warn")
+        ? "warn"
+        : "pass"
+    : undefined;
+  const evalLabel =
+    samples.find((s) => s.verdict === evalVerdict)?.verdictLabel ??
+    samples.find((s) => s.verdictLabel)?.verdictLabel;
+
   const result: ChannelRecommendation = {
     channel,
     model,
@@ -296,6 +343,12 @@ function assess(
     cacheHitRatePct: mean(samples.map((s) => s.cacheHitRatePct)),
     cacheSpeedupRatio: mean(samples.map((s) => s.cacheSpeedupRatio)),
     protocolBreakdown: mergeProtocolBreakdowns(samples),
+    ...(evalVerdict ? { evaluationVerdict: evalVerdict } : {}),
+    ...(evalLabel ? { verdictLabel: evalLabel } : {}),
+    ...(avgCustomScore !== undefined ? { customScore: avgCustomScore } : {}),
+    ...(mergedRuleFailures.length > 0
+      ? { ruleFailures: mergedRuleFailures.slice(0, 6) }
+      : {}),
     verdict: "hold",
     reason: "没有通过的用例",
     reasonCode: "NO_PASSED_CASES",
@@ -310,6 +363,40 @@ function assess(
       verdict: "pending",
       reason: "等待本组完成",
       reasonCode: "GROUP_PENDING",
+    };
+  }
+  if (hasCustomEval) {
+    if (result.rounds !== rounds || evalVerdict === "fail") {
+      return {
+        ...result,
+        verdict: "hold",
+        reason: issue ?? evalLabel ?? "未达到测试集标准",
+        reasonCode: issueCode ?? "TESTSET_STANDARD_FAILED",
+      };
+    }
+    if (evalVerdict === "warn") {
+      return {
+        ...result,
+        verdict: "limited",
+        reason: evalLabel
+          ? `${evalLabel} (${avgCustomScore ?? 0}/100)`
+          : "达到测试集警告级标准",
+        reasonCode: "TESTSET_STANDARD_WARN",
+      };
+    }
+    if (rounds < 3) {
+      return {
+        ...result,
+        verdict: "sample",
+        reason: `${evalLabel ?? "达标"} (${avgCustomScore ?? 100}/100) · 主备推荐建议 >= 3 轮`,
+        reasonCode: "INSUFFICIENT_ROUNDS",
+      };
+    }
+    return {
+      ...result,
+      verdict: "backup",
+      reason: `${evalLabel ?? "全部轮次达标"} (${avgCustomScore ?? 100}/100)`,
+      reasonCode: "ALL_ROUNDS_PASSED",
     };
   }
   if (
@@ -375,11 +462,13 @@ export function rankChannels(
         r.reasonCode = "PEER_CHANNELS_PENDING";
       }
     } else if (ready.length) {
+      const byCustomScore = ready.every((r) => r.customScore !== undefined);
       const byFirstToken = ready.every((r) => r.ttftMs !== undefined);
       const metric = (r: ChannelRecommendation) =>
         (byFirstToken ? r.ttftMs : r.latencyMs) ?? Infinity;
       ready.sort(
         (a, b) =>
+          (byCustomScore ? (b.customScore ?? 0) - (a.customScore ?? 0) : 0) ||
           metric(a) - metric(b) ||
           a.usd - b.usd ||
           a.channel.localeCompare(b.channel),
@@ -388,16 +477,22 @@ export function rankChannels(
       winner.verdict = "primary";
       winner.reason =
         ready.length === 1
-          ? "唯一满足全轮通过的渠道"
-          : byFirstToken
-            ? "全部通过，平均首字耗时优先"
-            : "全部通过，平均用例耗时优先";
+          ? byCustomScore
+            ? `唯一满足测试集全轮达标的渠道 (${winner.customScore}/100)`
+            : "唯一满足全轮通过的渠道"
+          : byCustomScore
+            ? `全部达标，测试集得分优先 (${winner.customScore}/100)`
+            : byFirstToken
+              ? "全部通过，平均首字耗时优先"
+              : "全部通过，平均用例耗时优先";
       winner.reasonCode =
         ready.length === 1
           ? "SOLE_QUALIFIED_PRIMARY"
-          : byFirstToken
-            ? "FASTEST_TTFT_PRIMARY"
-            : "FASTEST_LATENCY_PRIMARY";
+          : byCustomScore
+            ? "HIGHEST_CUSTOM_SCORE_PRIMARY"
+            : byFirstToken
+              ? "FASTEST_TTFT_PRIMARY"
+              : "FASTEST_LATENCY_PRIMARY";
     }
     return rows;
   });

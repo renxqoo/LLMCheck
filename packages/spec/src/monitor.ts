@@ -33,6 +33,8 @@ export const MonitorCreateInputSchema = z.object({
   mode: MonitorModeSchema.optional(),
   intervalSec: z.number().int().min(15).max(86_400).default(300),
   preset: PresetIdSchema.default("smoke"),
+  testSetId: z.string().trim().min(1).max(64).optional(),
+  testSetName: z.string().trim().min(1).max(64).optional(),
   enabled: z.boolean().default(true),
   webhooks: z.array(AlertWebhookSchema).default([]),
   consecutiveFailureThreshold: z.number().int().min(1).max(20).default(2),

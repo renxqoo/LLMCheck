@@ -1,10 +1,69 @@
-import type { AuthScheme } from "@llmcheck/spec";
+import type { AuthScheme, ProtocolId, UsageMetrics } from "@llmcheck/spec";
 import {
+  effectiveInputTokens,
   executeRawProtocolRequest,
   type NormalizedRequest,
   type NormalizedResponse,
 } from "@llmcheck/protocols";
 import { round4 } from "./stats.ts";
+
+export const REASONING_SEQUENCE_RETRY_MAX_TOKENS = 16384;
+
+/**
+ * Detects responses where a reasoning-by-default model consumed the entire
+ * `max_tokens` budget on internal thinking, returning HTTP 200 with empty visible text.
+ */
+export function isReasoningLengthTruncation(resp: NormalizedResponse): boolean {
+  return (
+    resp.ok &&
+    !resp.text.trim() &&
+    resp.finishReason === "length" &&
+    ((resp.thinkingText?.length ?? 0) > 0 ||
+      (resp.usage.reasoningTokens ?? 0) > 0)
+  );
+}
+
+/**
+ * Executes a probe request and retries once with a higher `maxTokens` ceiling when
+ * a reasoning-by-default model exhausts the initial token cap on thinking tokens.
+ */
+export async function sendWithReasoningRetry(
+  send: (req: NormalizedRequest) => Promise<NormalizedResponse>,
+  req: NormalizedRequest,
+  retryMaxTokens: number,
+  signal?: AbortSignal,
+): Promise<{ response: NormalizedResponse; effectiveMaxTokens: number }> {
+  const initialMax = req.maxTokens ?? 0;
+  let response = await send(req);
+  if (
+    isReasoningLengthTruncation(response) &&
+    initialMax < retryMaxTokens &&
+    !signal?.aborted
+  ) {
+    response = await send({ ...req, maxTokens: retryMaxTokens });
+    return { response, effectiveMaxTokens: retryMaxTokens };
+  }
+  return { response, effectiveMaxTokens: initialMax };
+}
+
+/**
+ * Returns total billed input tokens (including Anthropic cache_read / cache_creation
+ * tokens) when any input token counter is present, or `undefined` if usage was omitted.
+ */
+export function reportedEffectiveInputTokens(
+  usage: UsageMetrics | undefined,
+  protocol?: ProtocolId,
+): number | undefined {
+  if (!usage) return undefined;
+  if (
+    usage.inputTokens === undefined &&
+    usage.cacheReadInputTokens === undefined &&
+    usage.cacheCreationInputTokens === undefined
+  ) {
+    return undefined;
+  }
+  return effectiveInputTokens(usage, protocol);
+}
 
 export function computeAdaptiveTimeoutMs(req: NormalizedRequest): number {
   let charLen = req.system?.length ?? 0;

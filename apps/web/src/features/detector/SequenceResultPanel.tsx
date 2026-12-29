@@ -75,11 +75,22 @@ export function SequenceResultPanel({
     return (
       <EmptyState
         icon={<Icons.Fingerprint size={18} />}
-        title={t("等待运行真伪检测", "Ready to inspect model authenticity")}
-        description={t(
-          "在左侧填写接口地址与模型 ID 后点击开始检测，或在免 Key 模式粘贴模型回复。",
-          "Enter an endpoint and model ID on the left to start, or paste replies in Keyless mode.",
-        )}
+        title={
+          mode === "manual"
+            ? t("等待粘贴模型回复", "Ready for offline reply analysis")
+            : t("等待运行真伪检测", "Ready to inspect model authenticity")
+        }
+        description={
+          mode === "manual"
+            ? t(
+                "先点击左侧「生成 2+1 探针提示词」，发送给目标模型后将回复粘贴到输入框，即可在本地离线完成比对。",
+                "Generate the 2+1 challenge prompts on the left, send them to your target model, and paste the replies to match offline.",
+              )
+            : t(
+                "在左侧选择已保存目标或填写 Base URL、API Key 与模型 ID 后，即可点击开始检测。",
+                "Select a saved target or enter Base URL, API Key, and model ID on the left to start.",
+              )
+        }
       />
     );
   }

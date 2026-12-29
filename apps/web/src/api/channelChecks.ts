@@ -3,7 +3,7 @@ import { reqJson } from "./client.ts";
 
 export type ChannelCheckSummary = Pick<
   ChannelReport,
-  "id" | "status" | "createdAt" | "level"
+  "id" | "status" | "createdAt" | "level" | "testSetName"
 >;
 
 export const channelChecksApi = {

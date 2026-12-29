@@ -8,6 +8,7 @@ import {
 } from "./protocols.ts";
 import { TargetCreateInputSchema } from "./target.ts";
 import { RunStatusSchema } from "./run.ts";
+import { EvaluationVerdictSchema } from "./test-sets.ts";
 
 const CURSOR_DRIVERS = Object.keys(CURSOR_PROTOCOL) as [
   CursorDriver,
@@ -49,6 +50,8 @@ export const ChannelCheckSchema = z
     rounds: z.number().int().min(1).max(10),
     maxUsd: z.number().min(0.01).max(1000),
     includePromptCache: z.boolean().optional(),
+    testSetId: z.string().trim().min(1).max(64).optional(),
+    testSetName: z.string().trim().min(1).max(64).optional(),
   })
   .superRefine((v, ctx) => {
     const problem = (message: string) =>
@@ -62,7 +65,11 @@ export const ChannelCheckSchema = z
       )
     )
       problem("Duplicate channel, protocol, model or agent");
-    if (v.level === "agent" ? !v.agents.length : !v.protocols.length)
+    const hasCustomTestSet = Boolean(v.testSetId || v.testSetName);
+    if (
+      !hasCustomTestSet &&
+      (v.level === "agent" ? !v.agents.length : !v.protocols.length)
+    )
       problem("Select the required agents and protocols");
     if (v.connections.length * v.models.length * v.rounds > 100)
       problem(
@@ -116,6 +123,10 @@ export const CheckSampleSchema = z.object({
   protocolBreakdown: z.array(ProtocolCheckBreakdownSchema).optional(),
   reason: z.string().optional(),
   reasonCode: z.string().optional(),
+  verdict: EvaluationVerdictSchema.optional(),
+  verdictLabel: z.string().optional(),
+  customScore: z.number().min(0).max(100).optional(),
+  ruleFailures: z.array(z.string()).optional(),
   agents: z.array(CheckSampleAgentSchema),
 });
 export type CheckSample = z.infer<typeof CheckSampleSchema>;
@@ -138,6 +149,10 @@ export const ChannelRecommendationSchema = z.object({
   verdict: ChannelRecommendationVerdictSchema,
   reason: z.string(),
   reasonCode: z.string().optional(),
+  evaluationVerdict: EvaluationVerdictSchema.optional(),
+  verdictLabel: z.string().optional(),
+  customScore: z.number().min(0).max(100).optional(),
+  ruleFailures: z.array(z.string()).optional(),
   passed: z.number().int().nonnegative(),
   total: z.number().int().nonnegative(),
   rounds: z.number().int().nonnegative(),
@@ -165,6 +180,8 @@ export const ChannelReportSchema = z.object({
   status: ChannelReportStatusSchema,
   createdAt: z.string(),
   level: ChannelCheckLevelSchema,
+  testSetId: z.string().optional(),
+  testSetName: z.string().optional(),
   rounds: z.number().int().positive(),
   samples: z.array(CheckSampleSchema),
   rankings: z.array(ChannelRecommendationSchema),

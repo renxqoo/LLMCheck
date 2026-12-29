@@ -1,4 +1,5 @@
 import type { AssertionResult, ProtocolId } from "@llmcheck/spec";
+import { reportedEffectiveInputTokens } from "@llmcheck/fingerprint";
 import {
   countTokensForModel,
   createAntiDownscalePng,
@@ -58,7 +59,10 @@ export function buildImageVisionCase(
           model: ctx.model,
           images: [{ width: 512, height: 512, detail: "high" }],
         }).totalTokens;
-      const reportedMmIn = resp.usage.inputTokens;
+      const reportedMmIn = reportedEffectiveInputTokens(
+        resp.usage,
+        ctx.protocol,
+      );
       const mmBillingInflated =
         reportedMmIn !== undefined &&
         reportedMmIn > expectedMmTokens * 3.0 &&

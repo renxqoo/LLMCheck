@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 
 export interface MigrationResult {
   readonly previousVersion: number;
@@ -244,10 +244,37 @@ function applyV3WireOffsetIndex(db: Database): void {
   );
 }
 
+function applyV4TestSetsSchema(db: Database): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS test_sets (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL UNIQUE,
+      title TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      tags_json TEXT NOT NULL DEFAULT '[]',
+      version INTEGER NOT NULL DEFAULT 1,
+      definition_json TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_test_sets_updated_at ON test_sets(updated_at DESC);
+  `);
+  ensureColumns(db, "runs", [
+    ["test_set_id", "TEXT"],
+    ["test_set_name", "TEXT"],
+    ["test_set_version", "INTEGER"],
+    ["evaluation_json", "TEXT"],
+  ]);
+  ensureColumns(db, "monitors", [
+    ["test_set_id", "TEXT"],
+    ["test_set_name", "TEXT"],
+  ]);
+}
+
 /**
  * Versioned idempotent SQLite schema migration driven by PRAGMA user_version.
- * Existing databases at user_version = 0 upgrade cleanly to SCHEMA_VERSION = 3;
- * subsequent startups at user_version >= 3 skip all DDL & PRAGMA table_info scans.
+ * Existing databases at user_version = 0 upgrade cleanly to SCHEMA_VERSION = 4;
+ * subsequent startups at user_version >= 4 skip all DDL & PRAGMA table_info scans.
  */
 export function migrateSqliteDatabase(db: Database): MigrationResult {
   const previousVersion = getSchemaVersion(db);
@@ -271,6 +298,9 @@ export function migrateSqliteDatabase(db: Database): MigrationResult {
     }
     if (version < 3) {
       applyV3WireOffsetIndex(db);
+    }
+    if (version < 4) {
+      applyV4TestSetsSchema(db);
     }
 
     db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);

@@ -1,7 +1,8 @@
-import type { AssertionResult, ProtocolId } from "@llmcheck/spec";
+import type { AssertionResult, ProtocolId, UsageMetrics } from "@llmcheck/spec";
 import {
   countTokensForModel,
   effectiveInputTokens,
+  mergeUsage,
   type NormalizedResponse,
 } from "@llmcheck/protocols";
 import { sendRaw } from "../helpers/raw-client.ts";
@@ -140,18 +141,10 @@ export function buildPromptCacheCase(
         diagnostics: turns
           .map((t) => t.diagnostic)
           .filter((d): d is NonNullable<typeof d> => Boolean(d)),
-        usage: {
-          inputTokens: turns.reduce(
-            (s, r) => s + (r.usage.inputTokens ?? 0),
-            0,
-          ),
-          outputTokens: turns.reduce(
-            (s, r) => s + (r.usage.outputTokens ?? 0),
-            0,
-          ),
-          cacheCreationInputTokens: turn1.usage.cacheCreationInputTokens,
-          cacheReadInputTokens: cacheReadTokens,
-        },
+        usage: turns.reduce<UsageMetrics>(
+          (acc, r) => mergeUsage(acc, r.usage),
+          {},
+        ),
         usageAudit: {
           reported: turn2.usage,
           estimatedLocalInputTokens: localSys.tokens,

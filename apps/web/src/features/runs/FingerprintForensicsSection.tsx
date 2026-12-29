@@ -46,6 +46,14 @@ export function FingerprintForensicsSection({
         {reports.map((fp) => {
           const stats = fp.statisticalSummary;
           const topCandidates = fp.topCandidates.slice(0, 5);
+          const activeLayers = fp.layers.filter((l) => l.status !== "skipped");
+          const abortedLayers = fp.layers.filter(
+            (l) =>
+              l.details?.aborted === true ||
+              l.summary.includes("budget limit reached") ||
+              l.summary.includes("run aborted"),
+          );
+          const outOfBank = stats?.sequenceDecision === "out_of_bank";
           return (
             <div
               key={`${fp.claimedModel}-${fp.protocol}`}
@@ -57,6 +65,11 @@ export function FingerprintForensicsSection({
                     {fp.claimedModel}
                   </strong>
                   <span className="pill mono">{fp.protocol}</span>
+                  {stats?.sequenceBankSource && (
+                    <span className="pill mono">
+                      {stats.sequenceBankSource}
+                    </span>
+                  )}
                   <StatusPill
                     label={formatVerdict(fp.verdict, locale)}
                     tone={toneForStatus(fp.verdict)}
@@ -72,6 +85,35 @@ export function FingerprintForensicsSection({
                   </div>
                 )}
               </div>
+
+              {(abortedLayers.length > 0 ||
+                activeLayers.length === 0 ||
+                outOfBank) && (
+                <div
+                  className="inset-tile mb-md text-xs"
+                  style={{
+                    background: "var(--warn-bg)",
+                    border: "1px solid var(--warn-border)",
+                    color: "var(--warn-ink)",
+                    lineHeight: 1.5,
+                  }}
+                >
+                  {abortedLayers.length > 0
+                    ? t(
+                        `部分指纹检测层（${abortedLayers.length} 项）因触发单次预算上限或任务中止而提前结束；建议在测试集「运行与复用」中提高单次预算上限后重测。`,
+                        `${abortedLayers.length} fingerprint layer(s) were interrupted by the run budget cap or abort signal; raise the budget cap and re-run for complete verification.`,
+                      )
+                    : activeLayers.length === 0
+                      ? t(
+                          "全部指纹检测层均未采集到有效样本（常见原因：上游不支持该模型名返回 404/错误，或预算在检测前已耗尽）。",
+                          "All fingerprint layers were skipped with no valid samples (commonly HTTP 404 for an unavailable model name or budget exhaustion).",
+                        )
+                      : t(
+                          `模型「${fp.claimedModel}」尚未收录在当前序列指纹库（${stats?.sequenceBankSource ?? "builtin-starter"}）中，仅展示最接近的参考模型候选；可在「模型真伪检测」中同步开源真实库或录入官方基线。`,
+                          `Model "${fp.claimedModel}" is not enrolled in the active sequence bank (${stats?.sequenceBankSource ?? "builtin-starter"}); sync the open bank or calibrate a baseline for definitive matching.`,
+                        )}
+                </div>
+              )}
 
               <div className="inset-grid-4 mb-md">
                 <InsetTile
@@ -128,58 +170,10 @@ export function FingerprintForensicsSection({
               </div>
 
               {topCandidates.length > 0 && (
-                <div className="bento-2 mb-md">
-                  <div className="table-wrap">
-                    <table className="table">
-                      <thead>
-                        <tr>
-                          <th>{t("候选模型", "Candidate")}</th>
-                          <th>{t("后验概率", "Posterior")}</th>
-                          <th>JSD</th>
-                          <th>Logprob</th>
-                          <th>{t("单 Token", "Single-Tok")}</th>
-                          <th>{t("分词器", "Tokenizer")}</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {topCandidates.map((c) => (
-                          <tr key={c.modelId}>
-                            <td>
-                              <div className="mono fw-semibold">
-                                {c.modelId}
-                              </div>
-                              <div className="muted">{c.family}</div>
-                            </td>
-                            <td className="mono fw-semibold">
-                              {c.posteriorProbability !== undefined
-                                ? `${(c.posteriorProbability * 100).toFixed(1)}%`
-                                : `${(c.similarity * 100).toFixed(1)}%`}
-                            </td>
-                            <td className="mono">{c.jsdDistance.toFixed(3)}</td>
-                            <td className="mono">
-                              {c.engineScores?.logprob !== undefined
-                                ? `${(c.engineScores.logprob * 100).toFixed(0)}%`
-                                : "—"}
-                            </td>
-                            <td className="mono">
-                              {c.engineScores?.singleToken !== undefined
-                                ? `${(c.engineScores.singleToken * 100).toFixed(0)}%`
-                                : "—"}
-                            </td>
-                            <td className="mono">
-                              {c.engineScores?.tokenizer !== undefined
-                                ? `${(c.engineScores.tokenizer * 100).toFixed(0)}%`
-                                : "—"}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-
+                <div className="stack-md mb-md">
                   <CandidateRankChart
                     title={t("候选模型后验匹配", "Candidate Posterior Match")}
-                    maxLabelLength={12}
+                    maxLabelLength={22}
                     items={topCandidates.map((c) => {
                       const raw = c.posteriorProbability ?? c.similarity;
                       return {
@@ -190,6 +184,64 @@ export function FingerprintForensicsSection({
                       };
                     })}
                   />
+
+                  <div className="table-wrap">
+                    <table className="table">
+                      <thead>
+                        <tr>
+                          <th className="nowrap" style={{ minWidth: 180 }}>
+                            {t("候选模型", "Candidate")}
+                          </th>
+                          <th className="nowrap">{t("后验", "Posterior")}</th>
+                          <th className="nowrap">JSD</th>
+                          <th className="nowrap">Logprob</th>
+                          <th className="nowrap">{t("序列", "Seq")}</th>
+                          <th className="nowrap">{t("单 Token", "1-Tok")}</th>
+                          <th className="nowrap">{t("分词器", "Tok")}</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {topCandidates.map((c) => (
+                          <tr key={c.modelId}>
+                            <td className="nowrap">
+                              <div className="mono fw-semibold">
+                                {c.modelId}
+                              </div>
+                              <div className="muted text-xs">{c.family}</div>
+                            </td>
+                            <td className="mono fw-semibold nowrap">
+                              {c.posteriorProbability !== undefined
+                                ? `${(c.posteriorProbability * 100).toFixed(1)}%`
+                                : `${(c.similarity * 100).toFixed(1)}%`}
+                            </td>
+                            <td className="mono nowrap">
+                              {c.jsdDistance.toFixed(3)}
+                            </td>
+                            <td className="mono nowrap">
+                              {c.engineScores?.logprob !== undefined
+                                ? `${(c.engineScores.logprob * 100).toFixed(0)}%`
+                                : "—"}
+                            </td>
+                            <td className="mono nowrap">
+                              {c.engineScores?.sequence !== undefined
+                                ? `${(c.engineScores.sequence * 100).toFixed(0)}%`
+                                : "—"}
+                            </td>
+                            <td className="mono nowrap">
+                              {c.engineScores?.singleToken !== undefined
+                                ? `${(c.engineScores.singleToken * 100).toFixed(0)}%`
+                                : "—"}
+                            </td>
+                            <td className="mono nowrap">
+                              {c.engineScores?.tokenizer !== undefined
+                                ? `${(c.engineScores.tokenizer * 100).toFixed(0)}%`
+                                : "—"}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
                 </div>
               )}
 
@@ -197,16 +249,18 @@ export function FingerprintForensicsSection({
                 <table className="table">
                   <thead>
                     <tr>
-                      <th>{t("检测层", "Layer")}</th>
-                      <th>{t("状态", "Status")}</th>
+                      <th className="nowrap">{t("检测层", "Layer")}</th>
+                      <th className="nowrap">{t("状态", "Status")}</th>
                       <th>{t("取证结论", "Evidence")}</th>
                     </tr>
                   </thead>
                   <tbody>
                     {fp.layers.map((l) => (
                       <tr key={l.layer}>
-                        <td className="mono">{formatLayer(l.layer, locale)}</td>
-                        <td>
+                        <td className="mono nowrap">
+                          {formatLayer(l.layer, locale)}
+                        </td>
+                        <td className="nowrap">
                           <StatusPill
                             label={formatStatus(l.status, locale)}
                             tone={toneForStatus(l.status)}

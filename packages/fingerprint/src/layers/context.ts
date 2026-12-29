@@ -1,5 +1,6 @@
 import type {
   AuthScheme,
+  FingerprintLayerEvidence,
   ModelFingerprintProfile,
   ProtocolId,
   SequenceChallengeProtocol,
@@ -39,6 +40,12 @@ export interface FingerprintRunOptions {
   readonly dataDir?: string;
   readonly signal?: AbortSignal;
   readonly onUsage?: (usage: UsageMetrics) => void;
+  readonly onLayerProgress?: (info: {
+    readonly stepIndex: number;
+    readonly totalSteps: number;
+    readonly evidence: FingerprintLayerEvidence;
+    readonly durationMs: number;
+  }) => void;
   readonly getWireIds?: () => string[];
   readonly requester?: (req: NormalizedRequest) => Promise<NormalizedResponse>;
   readonly maxJsdSameModel?: number;

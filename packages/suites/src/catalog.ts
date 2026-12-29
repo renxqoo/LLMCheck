@@ -835,8 +835,8 @@ const COMPILED_CATALOG: ReadonlyArray<{
 export function findCatalogRuleForCase(
   caseId: string,
 ): CaseSpecCatalogEntry | undefined {
-  // Strip optional multi-model discriminator suffix (@model-slug) before matching
-  const baseId = caseId.replace(/@[^@]+$/, "");
+  // Strip optional multi-probe prefix (probeId::) and multi-model suffix (@model-slug)
+  const baseId = caseId.replace(/^[^:]+::/, "").replace(/@[^@]+$/, "");
   for (const item of COMPILED_CATALOG) {
     if (item.regex.test(baseId)) return item.entry;
   }

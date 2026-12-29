@@ -5,6 +5,7 @@ import type {
   ModelFingerprintProfile,
   RunSummary,
   TargetSummary,
+  TestSetSummary,
 } from "@llmcheck/spec";
 import { api } from "../api/index.ts";
 import { toErrorMessage } from "../shared/utils/errors.ts";
@@ -13,6 +14,7 @@ export interface UseWorkspaceDataResult {
   health: HealthResponse | null;
   drivers: DriverAvailability[];
   targets: TargetSummary[];
+  testSets: TestSetSummary[];
   runs: RunSummary[];
   profiles: ModelFingerprintProfile[];
   loading: boolean;
@@ -24,6 +26,7 @@ export interface UseWorkspaceDataResult {
   refreshHealth: () => Promise<HealthResponse | null>;
   refreshDrivers: () => Promise<void>;
   refreshTargets: () => Promise<void>;
+  refreshTestSets: () => Promise<void>;
   refreshRuns: () => Promise<void>;
   refreshProfiles: () => Promise<void>;
   refreshAll: () => Promise<void>;
@@ -37,6 +40,7 @@ export function useWorkspaceData(): UseWorkspaceDataResult {
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [drivers, setDrivers] = useState<DriverAvailability[]>([]);
   const [targets, setTargets] = useState<TargetSummary[]>([]);
+  const [testSets, setTestSets] = useState<TestSetSummary[]>([]);
   const [runs, setRuns] = useState<RunSummary[]>([]);
   const [profiles, setProfiles] = useState<ModelFingerprintProfile[]>([]);
   const [loading, setLoading] = useState(true);
@@ -106,6 +110,18 @@ export function useWorkspaceData(): UseWorkspaceDataResult {
     }
   }, [canAccessProtected]);
 
+  const refreshTestSets = useCallback(async () => {
+    if (!canAccessProtected(healthRef.current)) return;
+    try {
+      const res = await api.listTestSets({ includeTemplates: true });
+      if (mountedRef.current) setTestSets(res.testSets);
+    } catch (err) {
+      if (mountedRef.current && !isAbortError(err)) {
+        setError(toErrorMessage(err));
+      }
+    }
+  }, [canAccessProtected]);
+
   const refreshRuns = useCallback(async () => {
     if (!canAccessProtected(healthRef.current)) return;
     try {
@@ -150,20 +166,23 @@ export function useWorkspaceData(): UseWorkspaceDataResult {
       if (h.authRequired && !tokenPresent) {
         setDrivers([]);
         setTargets([]);
+        setTestSets([]);
         setRuns([]);
         setProfiles([]);
         return;
       }
 
-      const [d, tList, r, fp] = await Promise.all([
+      const [d, tList, tsList, r, fp] = await Promise.all([
         api.drivers(ac.signal),
         api.listTargets(ac.signal),
+        api.listTestSets({ includeTemplates: true }, ac.signal),
         api.listRuns(50, ac.signal),
         api.listFingerprints(ac.signal),
       ]);
       if (!mountedRef.current || seq !== refreshSeqRef.current) return;
       setDrivers(d.drivers);
       setTargets(tList.targets);
+      setTestSets(tsList.testSets);
       setRuns(r.runs);
       setProfiles(fp.profiles);
     } catch (err) {
@@ -200,6 +219,7 @@ export function useWorkspaceData(): UseWorkspaceDataResult {
     health,
     drivers,
     targets,
+    testSets,
     runs,
     profiles,
     loading,
@@ -211,6 +231,7 @@ export function useWorkspaceData(): UseWorkspaceDataResult {
     refreshHealth,
     refreshDrivers,
     refreshTargets,
+    refreshTestSets,
     refreshRuns,
     refreshProfiles,
     refreshAll,

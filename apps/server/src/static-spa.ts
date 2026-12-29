@@ -19,6 +19,9 @@ const MIME_BY_EXT: Record<string, string> = {
 const HASHED_ASSET_RE =
   /(?:^|\/)assets\/.+[.-](?=[a-z0-9_-]*\d)[a-z0-9_-]{8,}\.[a-z0-9]+$|(?:[.-](?=[a-f0-9]*\d)[a-f0-9]{8,})\.[a-z0-9]+$/i;
 
+const STATIC_ASSET_EXT_RE =
+  /\.(?:js|mjs|cjs|css|map|svg|png|jpe?g|gif|webp|ico|woff2?|ttf|eot|json|wasm)$/i;
+
 function guessMime(filePath: string): string {
   const dot = filePath.lastIndexOf(".");
   const ext = dot >= 0 ? filePath.slice(dot).toLowerCase() : "";
@@ -201,6 +204,11 @@ export function mountStaticSpa(app: Hono, webDistDir?: string): void {
         );
         if (response) return response;
       }
+    }
+
+    // Never return index.html for missing JS/CSS/media assets (avoids MIME mismatch on stale lazy chunks)
+    if (STATIC_ASSET_EXT_RE.test(reqPath)) {
+      return c.text("Not found", 404);
     }
 
     const indexPath = join(realDistDir, "index.html");

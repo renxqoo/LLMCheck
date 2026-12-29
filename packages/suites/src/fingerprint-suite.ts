@@ -19,6 +19,7 @@ export function buildFingerprintSuiteCases(params: {
       driver: "raw",
       model,
       estimatedTokens: 3600,
+      totalSteps: 8,
       run: async (ctx) => {
         const fpOpts = ctx.plan.fingerprint;
         const totalUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
@@ -58,6 +59,16 @@ export function buildFingerprintSuiteCases(params: {
               u.totalTokens ?? (u.inputTokens ?? 0) + (u.outputTokens ?? 0);
             ctx.recordUsage?.(ctx.model, u);
           },
+          onLayerProgress: ({ stepIndex, evidence, durationMs }) => {
+            ctx.onStep?.({
+              stepIndex,
+              action: evidence.layer,
+              toolCallsCount: 0,
+              durationMs,
+              ok: evidence.status !== "fail",
+              summary: `[${evidence.layer}] ${evidence.status}: ${evidence.summary}`,
+            });
+          },
           getWireIds: () => ctx.getWireExchanges().map((w) => w.id),
         });
 
@@ -76,23 +87,48 @@ export function buildFingerprintSuiteCases(params: {
           message: layer.summary,
         }));
 
+        const activeLayerCount = report.layers.filter(
+          (l) => l.status !== "skipped",
+        ).length;
+        const allLayersSkipped = activeLayerCount === 0;
+        const abortedMidRun = Boolean(ctx.signal?.aborted);
+        const wireList = ctx.getWireExchanges();
+        const hadOnlyErrorWires =
+          wireList.length > 0 &&
+          wireList.every(
+            (w) => w.statusCode === undefined || w.statusCode >= 400,
+          );
+
         assertions.push({
           id: "verdict_gate",
           name: "Overall model authenticity verdict",
-          passed:
-            report.verdict === "verified_genuine" ||
-            report.verdict === "likely_genuine" ||
-            report.verdict === "inconclusive",
-          severity:
-            report.verdict === "confirmed_tampered_or_substituted"
+          passed: allLayersSkipped
+            ? false
+            : report.verdict === "verified_genuine" ||
+              report.verdict === "likely_genuine" ||
+              report.verdict === "inconclusive",
+          severity: allLayersSkipped
+            ? hadOnlyErrorWires
+              ? "critical"
+              : "warning"
+            : report.verdict === "confirmed_tampered_or_substituted"
               ? "critical"
               : report.verdict === "suspicious"
                 ? "warning"
                 : "info",
           expected: "verified_genuine or likely_genuine",
-          actual: `${report.verdict} (score=${report.authenticityScore}, fullBlood=${report.fullBloodScore ?? report.authenticityScore}, conf=${report.confidence})`,
-          message:
-            report.flags.length > 0
+          actual: allLayersSkipped
+            ? abortedMidRun
+              ? "interrupted (0 active layers)"
+              : "all layers skipped (0 active layers)"
+            : `${report.verdict} (score=${report.authenticityScore}, fullBlood=${report.fullBloodScore ?? report.authenticityScore}, conf=${report.confidence})`,
+          message: allLayersSkipped
+            ? abortedMidRun
+              ? "Fingerprint verification interrupted before any layer completed (run aborted or budget limit exceeded)"
+              : hadOnlyErrorWires
+                ? `All fingerprint probes failed (0/ ${wireList.length} HTTP 2xx — verify model "${ctx.model}" exists on target)`
+                : "No fingerprint verification layers produced evidence (all layers skipped)"
+            : report.flags.length > 0
               ? `Authenticity flags: ${report.flags.join(", ")}`
               : `Verdict: ${report.verdict} (top candidate: ${report.topCandidates[0]?.modelId ?? "n/a"}, fullBlood=${report.fullBloodScore ?? report.authenticityScore}/100)`,
         });

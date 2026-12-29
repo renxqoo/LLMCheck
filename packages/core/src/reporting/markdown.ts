@@ -34,6 +34,11 @@ export function formatReportMarkdown(
       : `# LLMCheck Audit Report — ${detail.targetName}`,
     "",
     `- **${zh ? "报告编号" : "Run ID"}**: \`${detail.id}\``,
+    ...(detail.testSetName
+      ? [
+          `- **${zh ? "自定义测试集" : "Custom TestSet"}**: \`${detail.testSetName}@v${detail.testSetVersion ?? 1}\`${detail.evaluation ? ` | **${zh ? "达标结论" : "Verdict"}**: **${detail.evaluation.verdictLabel} (${detail.evaluation.customScore}/100)**` : ""}`,
+        ]
+      : []),
     `- **${zh ? "任务状态" : "Status"}**: \`${reportStatusLabel(detail.status, locale)}\` | **${zh ? "综合评级" : "Grade"}**: **${s.grade} (${s.overall}/100)** | **${zh ? "质量门禁" : "Gate"}**: ${gateText}`,
     `- **${zh ? "评分标准" : "Standard Rubric"}**: ${rubricLabel} (\`${detail.rubricId}@${detail.rubricVersion}\`) | **${zh ? "抓包模式" : "Trace Mode"}**: ${reportStatusLabel(detail.traceMode, locale)} | **${zh ? "波动用例" : "Flaky Cases"}**: ${detail.caseFlaky}`,
     `- **${zh ? "被测模型" : "Models"}**: ${detail.models.join(", ")}`,
@@ -62,6 +67,49 @@ export function formatReportMarkdown(
       : []),
     "",
   ];
+
+  if (detail.evaluation && detail.evaluation.ruleResults.length > 0) {
+    const ev = detail.evaluation;
+    lines.push(
+      zh ? "## 自定义测试集判定规则明细" : "## Custom TestSet Evaluation Rules",
+      "",
+      `- **${zh ? "结论" : "Verdict"}**: **${ev.verdictLabel}** (${ev.customScore}/100) — ${ev.summary}`,
+      ...(ev.baselineName
+        ? [`- **${zh ? "对比基线" : "Baseline"}**: \`${ev.baselineName}\``]
+        : []),
+      "",
+      zh
+        ? "| 规则 | 指标字段 | 观测值 | 目标 | 基线偏差 | 结果 |"
+        : "| Rule | Field | Observed | Target | Baseline Delta | Status |",
+      "| :--- | :--- | :---: | :---: | :---: | :---: |",
+      ...ev.ruleResults.map((r) => {
+        const obs =
+          r.observedValue !== undefined && r.observedValue !== null
+            ? String(r.observedValue)
+            : "—";
+        const tgt =
+          r.target !== undefined
+            ? `${r.op} ${typeof r.target === "string" ? r.target : JSON.stringify(r.target)}`
+            : r.op;
+        const base =
+          r.baselineValue !== undefined
+            ? `${r.baselineDelta !== undefined && r.baselineDelta >= 0 ? "+" : ""}${r.baselineDelta ?? 0}`
+            : "—";
+        const st =
+          r.status === "pass"
+            ? "PASS"
+            : r.status === "warn"
+              ? "WARN"
+              : r.status === "info"
+                ? "INFO"
+                : r.status === "skipped"
+                  ? "SKIP"
+                  : "FAIL";
+        return `| ${r.label.replaceAll("|", "\\|")} | \`${r.field}\` | ${obs} | ${tgt.replaceAll("|", "\\|")} | ${base} | **${st}** |`;
+      }),
+      "",
+    );
+  }
 
   for (const table of compatibilityTables(detail.cases, detail.protocols)) {
     lines.push(
@@ -107,7 +155,7 @@ export function formatReportMarkdown(
       const e = detail.economics;
       lines.push(
         zh
-          ? `- **成本与吞吐**：有效输出单价 \\$${e.effectiveUsdPer1MOutput ?? "-"}/百万词元 | 输出速度 ${e.avgDecodeTps ?? e.avgE2eTps ?? "-"} 词元/秒 | Prefill ${e.avgPrefillTps ?? "-"} | TPOT ${e.avgTpotMs ?? "-"}ms | 性价比 ${e.tpsPerUsd ?? "-"} TPS/\\$`
+          ? `- **成本与吞吐**：有效输出单价 \\$${e.effectiveUsdPer1MOutput ?? "-"}/百万 token | 输出速度 ${e.avgDecodeTps ?? e.avgE2eTps ?? "-"} token/秒 | Prefill ${e.avgPrefillTps ?? "-"} | TPOT ${e.avgTpotMs ?? "-"}ms | 性价比 ${e.tpsPerUsd ?? "-"} TPS/\\$`
           : `- **Economics**: Effective \\$${e.effectiveUsdPer1MOutput ?? "-"}/1M output tok | Avg Decode TPS=${e.avgDecodeTps ?? e.avgE2eTps ?? "-"} | Prefill=${e.avgPrefillTps ?? "-"} | TPOT=${e.avgTpotMs ?? "-"}ms | TPS/\\$=${e.tpsPerUsd ?? "-"}`,
       );
       lines.push(
@@ -153,9 +201,24 @@ export function formatReportMarkdown(
           `- **${zh ? "异常标记" : "Flags"}**: ${fp.flags.join(", ")}`,
         );
       }
+      if (fp.statisticalSummary?.sequenceBankSource) {
+        lines.push(
+          `- **${zh ? "序列指纹参考库" : "Sequence Bank"}**: \`${fp.statisticalSummary.sequenceBankSource}\``,
+        );
+      }
       if (fp.topCandidates.length > 0) {
         lines.push(
-          `- **${zh ? "最接近候选模型 (JSD)" : "Closest Models (JSD)"}**: ${fp.topCandidates.map((c) => `${c.modelId} (JSD=${c.jsdDistance})`).join(", ")}`,
+          `- **${zh ? "最接近候选模型" : "Top Candidate Matches"}**: ${fp.topCandidates
+            .slice(0, 5)
+            .map((c) => {
+              const prob = `${((c.posteriorProbability ?? c.similarity) * 100).toFixed(1)}%`;
+              const detailStr =
+                c.engineScores?.sequence !== undefined
+                  ? `seq=${(c.engineScores.sequence * 100).toFixed(0)}%, JSD=${c.jsdDistance}`
+                  : `JSD=${c.jsdDistance}`;
+              return `${c.modelId} (${prob}, ${detailStr})`;
+            })
+            .join(", ")}`,
         );
       }
       for (const layer of fp.layers) {

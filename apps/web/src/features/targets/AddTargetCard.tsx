@@ -5,7 +5,11 @@ import {
   type ProtocolId,
 } from "@llmcheck/spec";
 import { api } from "../../api/index.ts";
-import { useI18n } from "../../shared/i18n/index.tsx";
+import {
+  formatProtocolCompact,
+  formatProtocolLabel,
+  useI18n,
+} from "../../shared/i18n/index.tsx";
 import { Icons } from "../../shared/ui/index.ts";
 import { toggleItem } from "../../shared/utils/collections.ts";
 import { toErrorMessage } from "../../shared/utils/errors.ts";
@@ -16,10 +20,11 @@ interface AddTargetCardProps {
 }
 
 export function AddTargetCard({ onSaved, onError }: AddTargetCardProps) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const [name, setName] = useState("");
   const [baseUrl, setBaseUrl] = useState("");
   const [apiKeyRef, setApiKeyRef] = useState("");
+  const [showKey, setShowKey] = useState(false);
   const [protocols, setProtocols] = useState<ProtocolId[]>([
     "openai-chat",
     "anthropic-messages",
@@ -121,12 +126,26 @@ export function AddTargetCard({ onSaved, onError }: AddTargetCardProps) {
 
       <label className="field">
         API Key
-        <input
-          type="password"
-          placeholder="sk-..."
-          value={apiKeyRef}
-          onChange={(e) => setApiKeyRef(e.target.value)}
-        />
+        <div className="input-password-wrap">
+          <input
+            type={showKey ? "text" : "password"}
+            placeholder="sk-..."
+            value={apiKeyRef}
+            onChange={(e) => setApiKeyRef(e.target.value)}
+          />
+          <button
+            type="button"
+            className="input-password-toggle"
+            aria-label={
+              showKey
+                ? t("隐藏 API Key", "Hide API key")
+                : t("显示 API Key", "Show API key")
+            }
+            onClick={() => setShowKey((v) => !v)}
+          >
+            {showKey ? <Icons.EyeOff size={14} /> : <Icons.Eye size={14} />}
+          </button>
+        </div>
       </label>
 
       <div className="section-label">
@@ -137,12 +156,13 @@ export function AddTargetCard({ onSaved, onError }: AddTargetCardProps) {
           <button
             key={p}
             type="button"
-            className={`chip mono ${protocols.includes(p) ? "selected" : ""}`}
+            title={formatProtocolLabel(p, locale)}
+            className={`chip ${protocols.includes(p) ? "selected" : ""}`}
             onClick={() =>
               setProtocols((prev) => toggleItem(prev, p, { min: 1 }))
             }
           >
-            {p}
+            {formatProtocolCompact(p, locale)}
           </button>
         ))}
       </div>
@@ -218,6 +238,14 @@ export function AddTargetCard({ onSaved, onError }: AddTargetCardProps) {
           <span>{t("保存目标", "Save Target")}</span>
           <Icons.ArrowRight size={14} />
         </button>
+        {(!name.trim() || !baseUrl.trim() || !apiKeyRef.trim()) && (
+          <span className="form-hint-inline warn">
+            {t(
+              "请补全目标名称、Base URL 与 API Key",
+              "Enter target name, Base URL, and API Key",
+            )}
+          </span>
+        )}
       </div>
     </section>
   );

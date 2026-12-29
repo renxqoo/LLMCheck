@@ -27,6 +27,28 @@ import {
   type EnrichedRunMetrics,
 } from "../runs/runMetricsHelper.ts";
 
+function localizeCheckChannelName(name: string, locale: "zh" | "en"): string {
+  if (locale === "en" && name === "临时渠道") return "Temporary";
+  return name;
+}
+
+function localizeCheckReason(reason: string, locale: "zh" | "en"): string {
+  if (locale !== "en") return reason;
+  const sampleMatch = reason.match(
+    /^当前样本全部通过，主备建议至少需要\s*(\d+)\s*轮$/,
+  );
+  if (sampleMatch) {
+    return `All sampled rounds passed; at least ${sampleMatch[1]} rounds are required for Primary/Backup recommendation.`;
+  }
+  return reason
+    .replaceAll("临时渠道", "Temporary")
+    .replace(/全部通过/g, "all passed")
+    .replace(
+      /主备建议至少需要\s*(\d+)\s*轮/g,
+      "min $1 rounds for Primary/Backup",
+    );
+}
+
 function fmtNum(n?: number) {
   return n === undefined ? "—" : n.toFixed(1);
 }
@@ -275,6 +297,9 @@ export function ChannelResults({
           )}
           tone={toneForStatus(report.status)}
         />
+        {report.testSetName && (
+          <span className="pill mono">{report.testSetName}</span>
+        )}
         <span className="muted text-sm">
           {formatDateTime(report.createdAt, locale)}
         </span>
@@ -309,7 +334,9 @@ export function ChannelResults({
               <tr key={`${r.channel}::${r.model}`}>
                 <td>
                   <div className="mono fw-semibold">{r.model}</div>
-                  <div className="muted">{r.channel}</div>
+                  <div className="muted">
+                    {localizeCheckChannelName(r.channel, locale)}
+                  </div>
                 </td>
                 <td className="mono">
                   {r.passed}/{r.total} ·{" "}
@@ -341,11 +368,21 @@ export function ChannelResults({
                 <td className="mono">{fmtNum(r.latencyMs)}</td>
                 <td className="mono">${r.usd.toFixed(5)}</td>
                 <td className="check-reason-cell">
-                  <StatusPill
-                    label={formatVerdict(r.verdict, locale)}
-                    tone={toneForStatus(r.verdict)}
-                  />
-                  <div className="muted mt-xxs">{r.reason}</div>
+                  <div className="row row-wrap gap-xs">
+                    <StatusPill
+                      label={formatVerdict(r.verdict, locale)}
+                      tone={toneForStatus(r.verdict)}
+                    />
+                    {r.customScore !== undefined && (
+                      <span className="pill mono">
+                        {r.verdictLabel ? `${r.verdictLabel} · ` : ""}
+                        {r.customScore}/100
+                      </span>
+                    )}
+                  </div>
+                  <div className="muted mt-xxs">
+                    {localizeCheckReason(r.reason, locale)}
+                  </div>
                 </td>
                 <td>
                   {targets.some((target) => target.name === r.channel) ? (
@@ -403,7 +440,9 @@ export function ChannelResults({
                   <tr key={`${channel}::${model}::${row.protocol}`}>
                     <td>
                       <span className="mono fw-semibold">{model}</span>{" "}
-                      <span className="muted">· {channel}</span>
+                      <span className="muted">
+                        · {localizeCheckChannelName(channel, locale)}
+                      </span>
                     </td>
                     <td>{formatProtocolLabel(row.protocol, locale)}</td>
                     <td className="mono">
@@ -432,7 +471,7 @@ export function ChannelResults({
 
       <p className="muted m-0">
         {t(
-          "速度与耗时仅统计通过用例；Agent 多步任务自动从抓包报文汇总平均 TTFT 与端到端速度，KV 缓存命中率按各协议有效输入词元口径计算。",
+          "速度与耗时仅统计通过用例；Agent 多步任务自动从抓包报文汇总平均 TTFT 与端到端速度，KV 缓存命中率按各协议有效输入 token 口径计算。",
           "Speed and latency aggregate passing cases; multi-step agent tasks backfill TTFT & E2E TPS from captured wires, and KV cache hit rate uses protocol-aware effective input tokens.",
         )}
       </p>
@@ -539,14 +578,18 @@ export function ChannelResults({
               {enrichedSamples.map((s) => (
                 <tr key={sampleKey(s)}>
                   <td className="mono">{s.round}</td>
-                  <td>{s.channel}</td>
+                  <td>{localizeCheckChannelName(s.channel, locale)}</td>
                   <td className="mono">{s.model}</td>
                   <td className="check-reason-cell">
                     <StatusPill
                       label={formatStatus(s.state, locale)}
                       tone={toneForStatus(s.state)}
                     />
-                    {s.reason && <div className="muted mt-xxs">{s.reason}</div>}
+                    {s.reason && (
+                      <div className="muted mt-xxs">
+                        {localizeCheckReason(s.reason, locale)}
+                      </div>
+                    )}
                   </td>
                   <td className="mono">
                     {s.passed} / {s.warnings} / {s.failures}

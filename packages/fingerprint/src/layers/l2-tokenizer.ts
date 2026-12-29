@@ -8,6 +8,7 @@ import {
   resolveTokenizerMethod,
 } from "@llmcheck/protocols";
 import { matchesClaimedModelName } from "../model-identity.ts";
+import { reportedEffectiveInputTokens } from "../probe-utils.ts";
 import { formatTokenizerProbePrompt } from "../probes.ts";
 import { cosineSimilarityVec, relativeL1Distance, round4 } from "../stats.ts";
 import type { FingerprintLayerContext } from "./context.ts";
@@ -56,8 +57,11 @@ export async function runTokenizerMetadataLayer(
       maxTokensField: "auto",
       temperature: 0,
     });
-    if (anchorResp.ok && anchorResp.usage.inputTokens !== undefined) {
-      anchorInputTokens = anchorResp.usage.inputTokens;
+    const anchorTokens = anchorResp.ok
+      ? reportedEffectiveInputTokens(anchorResp.usage, options.protocol)
+      : undefined;
+    if (anchorTokens !== undefined) {
+      anchorInputTokens = anchorTokens;
     }
   }
 
@@ -92,10 +96,14 @@ export async function runTokenizerMetadataLayer(
       if (!systemFingerprint && resp.systemFingerprint) {
         systemFingerprint = resp.systemFingerprint;
       }
-      if (resp.usage.inputTokens !== undefined) {
+      const observedTokens = reportedEffectiveInputTokens(
+        resp.usage,
+        options.protocol,
+      );
+      if (observedTokens !== undefined) {
         observedEntries.push({
           index: idx,
-          observed: resp.usage.inputTokens,
+          observed: observedTokens,
           local: countTokensForModel(wrapped, options.claimedModel).tokens,
         });
       }
@@ -107,14 +115,17 @@ export async function runTokenizerMetadataLayer(
 
   const wireIds = snapWires().slice(wBefore);
   if (okProbes === 0) {
+    const abortedEarly = Boolean(options.signal?.aborted);
     return {
       evidence: {
         layer: "L2_tokenizer_metadata",
         status: "skipped",
         weight: 0.15,
         confidence: 0,
-        summary: "Tokenizer metadata probes skipped (all requests failed)",
-        details: {},
+        summary: abortedEarly
+          ? "Tokenizer metadata probes interrupted (run aborted or budget limit reached)"
+          : "Tokenizer metadata probes skipped (all requests failed)",
+        details: abortedEarly ? { aborted: true } : {},
         wireIds,
       },
       modelScores,

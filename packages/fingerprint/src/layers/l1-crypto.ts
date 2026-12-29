@@ -10,11 +10,23 @@ export async function runCryptoSignatureLayer(
 ): Promise<FingerprintLayerEvidence> {
   const { options, claimedProfile, flags, send, snapWires } = ctx;
 
+  if (options.signal?.aborted) {
+    return {
+      layer: "L1_crypto_signature",
+      status: "skipped",
+      weight: 0,
+      confidence: 0,
+      summary:
+        "Cryptographic signature layer interrupted (run aborted or budget limit reached)",
+      details: { aborted: true },
+      wireIds: [],
+    };
+  }
+
   if (
-    options.signal?.aborted ||
-    (options.protocol !== "anthropic-messages" &&
-      options.protocol !== "gemini-generate" &&
-      options.protocol !== "openai-responses")
+    options.protocol !== "anthropic-messages" &&
+    options.protocol !== "gemini-generate" &&
+    options.protocol !== "openai-responses"
   ) {
     return {
       layer: "L1_crypto_signature",

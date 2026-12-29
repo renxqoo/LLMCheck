@@ -1,13 +1,23 @@
 import React from "react";
 import type { WireExchange } from "@llmcheck/spec";
-import { useI18n } from "../../shared/i18n/index.tsx";
-import { CopyButton } from "../../shared/ui/index.ts";
+import { formatDurationCompact, useI18n } from "../../shared/i18n/index.tsx";
+import { CopyButton, StatusPill } from "../../shared/ui/index.ts";
 
 interface WireInspectorTabProps {
   wires: WireExchange[];
   selectedWire: WireExchange | null;
   onSelectWire: (wire: WireExchange) => void;
   onCopyError: () => void;
+}
+
+function wireStatusTone(statusCode: number | undefined): "ok" | "warn" | "err" {
+  if (statusCode !== undefined && statusCode >= 200 && statusCode < 300) {
+    return "ok";
+  }
+  if (statusCode !== undefined && statusCode >= 300 && statusCode < 400) {
+    return "warn";
+  }
+  return "err";
 }
 
 export function WireInspectorTab({
@@ -17,6 +27,13 @@ export function WireInspectorTab({
   onCopyError,
 }: WireInspectorTabProps) {
   const { t } = useI18n();
+
+  // Compute per-case turn numbering when a multi-step case produces multiple wires
+  const caseTotals = new Map<string, number>();
+  for (const w of wires) {
+    caseTotals.set(w.caseId, (caseTotals.get(w.caseId) ?? 0) + 1);
+  }
+  const caseSeen = new Map<string, number>();
 
   return (
     <section className="card">
@@ -47,39 +64,75 @@ export function WireInspectorTab({
       </div>
 
       <div className="bento-2">
-        <div className="table-wrap table-scroll">
-          <table className="table">
-            <thead>
-              <tr>
-                <th>{t("用例", "Case")}</th>
-                <th>HTTP</th>
-                <th>{t("TTFB / TTFT / 总耗时", "TTFB / TTFT / Total")}</th>
-                <th>SSE</th>
-              </tr>
-            </thead>
-            <tbody>
-              {wires.map((w) => (
-                <tr
+        <div
+          className="wire-list"
+          role="listbox"
+          aria-label={t("抓包请求列表", "Captured wire exchanges")}
+        >
+          {wires.length === 0 ? (
+            <div className="muted text-center p-md">
+              {t("暂无抓包报文记录。", "No wire exchanges recorded.")}
+            </div>
+          ) : (
+            wires.map((w, idx) => {
+              const turnNum = (caseSeen.get(w.caseId) ?? 0) + 1;
+              caseSeen.set(w.caseId, turnNum);
+              const totalForCase = caseTotals.get(w.caseId) ?? 1;
+              const isSelected = selectedWire?.id === w.id;
+              const frameCount = w.sseStats?.frameCount ?? 0;
+              return (
+                <button
                   key={w.id}
-                  className={
-                    selectedWire?.id === w.id
-                      ? "cursor-pointer row-selected"
-                      : "cursor-pointer"
-                  }
+                  type="button"
+                  role="option"
+                  aria-selected={isSelected}
+                  className={`wire-list-item${isSelected ? " active" : ""}`}
                   onClick={() => onSelectWire(w)}
                 >
-                  <td className="mono">{w.caseId}</td>
-                  <td className="mono">{w.statusCode ?? "ERR"}</td>
-                  <td className="mono">
-                    {w.timings.ttfbMs ? Math.round(w.timings.ttfbMs) : "—"}/
-                    {w.timings.ttftMs ? Math.round(w.timings.ttftMs) : "—"}/
-                    {Math.round(w.timings.totalMs)}ms
-                  </td>
-                  <td className="mono">{w.sseStats?.frameCount ?? 0}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+                  <div className="wire-item-head">
+                    <span className="wire-item-seq mono">#{idx + 1}</span>
+                    <span className="wire-item-case mono" title={w.caseId}>
+                      {w.caseId}
+                    </span>
+                    <StatusPill
+                      label={
+                        w.statusCode !== undefined
+                          ? `HTTP ${w.statusCode}`
+                          : "ERR"
+                      }
+                      tone={wireStatusTone(w.statusCode)}
+                      mono
+                    />
+                  </div>
+                  <div className="wire-item-meta mono">
+                    <span>
+                      {totalForCase > 1 && (
+                        <>
+                          {t(
+                            `第 ${turnNum}/${totalForCase} 轮`,
+                            `Turn ${turnNum}/${totalForCase}`,
+                          )}
+                          {" · "}
+                        </>
+                      )}
+                      {w.timings.ttftMs !== undefined
+                        ? `TTFT ${formatDurationCompact(w.timings.ttftMs)} · `
+                        : w.timings.ttfbMs !== undefined
+                          ? `TTFB ${formatDurationCompact(w.timings.ttfbMs)} · `
+                          : ""}
+                      {t("总", "Total")}{" "}
+                      {formatDurationCompact(w.timings.totalMs)}
+                    </span>
+                    <span className="wire-item-sse">
+                      {frameCount > 0
+                        ? `SSE ${frameCount}`
+                        : t("非流式", "JSON")}
+                    </span>
+                  </div>
+                </button>
+              );
+            })
+          )}
         </div>
 
         <div className="console-box console-box-tall">

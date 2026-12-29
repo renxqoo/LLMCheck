@@ -1,4 +1,4 @@
-import React, { useMemo } from "react";
+import React, { useMemo, useState } from "react";
 import {
   ALL_PROTOCOLS,
   type ProtocolId,
@@ -64,6 +64,10 @@ export function ChannelPickerCard({
   onManualChange,
 }: ChannelPickerCardProps) {
   const { locale, t } = useI18n();
+  const [showKey, setShowKey] = useState(false);
+  const effectiveReadyChannels =
+    saved.length +
+    (temporary && url.trim().length > 0 && apiKey.trim().length > 0 ? 1 : 0);
 
   const catalogCounts = useMemo(() => {
     const counts = new Map<string, number>();
@@ -94,8 +98,8 @@ export function ChannelPickerCard({
         </div>
         <span className="pill">
           {t(
-            `${connectionCount} 渠道 · ${selectedModelCount} 模型`,
-            `${connectionCount} ch · ${selectedModelCount} models`,
+            `${effectiveReadyChannels} 渠道就绪 · ${selectedModelCount} 模型`,
+            `${effectiveReadyChannels} ready · ${selectedModelCount} models`,
           )}
         </span>
       </div>
@@ -132,18 +136,33 @@ export function ChannelPickerCard({
               className="mono"
               autoComplete="off"
               value={url}
-              placeholder="https://example.com/v1"
+              placeholder="https://api.vendor.com"
               onChange={(e) => onUrlChange(e.target.value)}
             />
           </label>
           <label className="field">
             {t("API Key（仅本次使用）", "API Key (this batch only)")}
-            <input
-              type="password"
-              autoComplete="off"
-              value={apiKey}
-              onChange={(e) => onApiKeyChange(e.target.value)}
-            />
+            <div className="input-password-wrap">
+              <input
+                type={showKey ? "text" : "password"}
+                autoComplete="off"
+                placeholder="sk-..."
+                value={apiKey}
+                onChange={(e) => onApiKeyChange(e.target.value)}
+              />
+              <button
+                type="button"
+                className="input-password-toggle"
+                aria-label={
+                  showKey
+                    ? t("隐藏 API Key", "Hide API key")
+                    : t("显示 API Key", "Show API key")
+                }
+                onClick={() => setShowKey((v) => !v)}
+              >
+                {showKey ? <Icons.EyeOff size={14} /> : <Icons.Eye size={14} />}
+              </button>
+            </div>
           </label>
         </div>
       )}
@@ -264,12 +283,19 @@ export function ChannelPickerCard({
 
       <div className="inset-grid mt-md">
         <InsetTile
-          label={t("已选渠道", "Channels")}
-          value={connectionCount}
-          sub={t(
-            `最多 ${MAX_CHECK_CHANNELS} 个渠道`,
-            `Max ${MAX_CHECK_CHANNELS} channels`,
-          )}
+          label={t("已就绪渠道", "Ready Channels")}
+          value={effectiveReadyChannels}
+          sub={
+            temporary && (!url.trim() || !apiKey.trim())
+              ? t(
+                  "临时渠道待填 Base URL 与 Key",
+                  "Enter temporary URL & API Key",
+                )
+              : t(
+                  `最多 ${MAX_CHECK_CHANNELS} 个渠道`,
+                  `Max ${MAX_CHECK_CHANNELS} channels`,
+                )
+          }
         />
         <InsetTile
           label={t("已选模型", "Models")}

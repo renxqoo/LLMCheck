@@ -103,7 +103,7 @@ export class SqliteMonitorRepository implements MonitorRepository {
       const now = new Date().toISOString();
       this.db
         .query(
-          `INSERT INTO monitors (id, name, target_id, target_name, model, protocol, mode, interval_sec, preset, enabled, webhooks_json, consecutive_failure_threshold, drift_alert_threshold, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO monitors (id, name, target_id, target_name, model, protocol, mode, interval_sec, preset, test_set_id, test_set_name, enabled, webhooks_json, consecutive_failure_threshold, drift_alert_threshold, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           id,
@@ -115,6 +115,8 @@ export class SqliteMonitorRepository implements MonitorRepository {
           input.mode ?? "availability",
           input.intervalSec,
           input.preset,
+          input.testSetId ?? null,
+          input.testSetName ?? null,
           input.enabled ? 1 : 0,
           JSON.stringify(protectedWebhooks),
           input.consecutiveFailureThreshold,
@@ -356,6 +358,8 @@ export class SqliteMonitorRepository implements MonitorRepository {
         : "availability") as MonitorRecord["mode"],
       intervalSec: Number(row.interval_sec),
       preset: row.preset as MonitorRecord["preset"],
+      ...(row.test_set_id ? { testSetId: String(row.test_set_id) } : {}),
+      ...(row.test_set_name ? { testSetName: String(row.test_set_name) } : {}),
       enabled: Number(row.enabled) === 1,
       webhooks,
       consecutiveFailureThreshold: Number(

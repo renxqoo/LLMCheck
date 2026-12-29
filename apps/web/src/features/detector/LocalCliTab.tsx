@@ -25,7 +25,7 @@ export function LocalCliTab({ onError, onHandoffToKeyless }: LocalCliTabProps) {
     useState<SequenceChallengeProtocol>("adaptive128-v2");
   const [challenge, setChallenge] = useState<SequenceChallengeSet | null>(null);
   const [shellKind, setShellKind] = useState<"bash" | "powershell">("bash");
-  const [cliBaseUrl, setCliBaseUrl] = useState("https://api.vendor.com");
+  const [cliBaseUrl, setCliBaseUrl] = useState("");
   const [cliModel, setCliModel] = useState("claude-opus-4-6");
   const [cliProtocol, setCliProtocol] = useState<ProtocolId>("openai-chat");
   const [cliEffort, setCliEffort] = useState<
@@ -225,6 +225,7 @@ export function LocalCliTab({ onError, onHandoffToKeyless }: LocalCliTabProps) {
           <button
             type="button"
             className="btn btn-primary"
+            disabled={!cliBaseUrl.trim() || !cliModel.trim()}
             onClick={() => void handleGenerateShellCmd()}
           >
             <span>{t("生成本机请求命令", "Generate Local Command")}</span>
@@ -237,6 +238,14 @@ export function LocalCliTab({ onError, onHandoffToKeyless }: LocalCliTabProps) {
           >
             {t("刷新探针集", "Refresh Challenge")}
           </button>
+          {(!cliBaseUrl.trim() || !cliModel.trim()) && (
+            <span className="form-hint-inline warn">
+              {t(
+                "请先填写目标 API 地址与模型 ID",
+                "Enter target Base URL and model ID first",
+              )}
+            </span>
+          )}
         </div>
       </section>
 
@@ -286,11 +295,11 @@ export function LocalCliTab({ onError, onHandoffToKeyless }: LocalCliTabProps) {
             "# Generated curl / PowerShell command will appear here...",
           )}
         />
-        {generatedCmd && onHandoffToKeyless && (
+        {onHandoffToKeyless && (
           <div className="btn-row">
             <button
               type="button"
-              className="btn btn-secondary"
+              className={generatedCmd ? "btn btn-primary" : "btn btn-secondary"}
               onClick={() => onHandoffToKeyless(seqProtocol, cliModel.trim())}
             >
               <span>

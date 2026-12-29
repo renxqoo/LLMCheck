@@ -33,6 +33,7 @@ export function createMonitorTools(engine: RelayAuditEngine): AnyLocalTool[] {
       mode: MonitorModeSchema.default("availability"),
       intervalSec: z.number().int().min(15).max(86_400).default(300),
       preset: PresetIdSchema.default("smoke"),
+      testSet: z.string().optional().describe("Optional saved TestSet name/ID"),
       driftAlertThreshold: z.number().min(0).max(100).default(75),
     }),
     run: (_ctx, input) => {
@@ -44,6 +45,7 @@ export function createMonitorTools(engine: RelayAuditEngine): AnyLocalTool[] {
         mode: input.mode,
         intervalSec: input.intervalSec,
         preset: input.preset,
+        ...(input.testSet ? { testSetName: input.testSet } : {}),
         enabled: true,
         webhooks: [],
         consecutiveFailureThreshold: 2,

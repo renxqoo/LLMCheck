@@ -15,7 +15,7 @@ import {
   streamRunToCompletion,
   type RelayAuditEngine,
 } from "@llmcheck/core";
-import { loadRunPlanFromFile } from "./config-file.ts";
+import { loadRunPlanWithMeta } from "./config-file.ts";
 import { version as CLI_VERSION } from "../package.json";
 import {
   formatBaselineListHuman,
@@ -27,6 +27,7 @@ import {
   formatPlanHuman,
   formatRunHuman,
   formatTargetListHuman,
+  formatTestSetListHuman,
   formatTimelineHuman,
   renderLiveEventLine,
 } from "./formatters.ts";
@@ -82,6 +83,7 @@ export function createLLMCheckCli(options: LLMCheckCliOptions): ConfiguredCli {
     onRunEvent,
     onRunComplete: recordRunSummary,
     allowEnvRefs: true,
+    allowLocalFiles: true,
   });
 
   const configRunTool = defineTool({
@@ -99,14 +101,18 @@ export function createLLMCheckCli(options: LLMCheckCliOptions): ConfiguredCli {
         .describe("Write exported report to this file path"),
     }),
     positionalArgs: ["file"] as const,
-    dryRunPreview: async (_ctx, input) => ({
-      data: await engine.plan(loadRunPlanFromFile(input.file)),
-      meta: { dryRun: true },
-    }),
+    dryRunPreview: async (_ctx, input) => {
+      const { plan, explicitKeys } = loadRunPlanWithMeta(input.file);
+      return {
+        data: await engine.plan(plan, { explicitKeys }),
+        meta: { dryRun: true },
+      };
+    },
     run: async (ctx, input) => {
-      const planInput = loadRunPlanFromFile(input.file);
+      const { plan: planInput, explicitKeys } = loadRunPlanWithMeta(input.file);
       const { summary } = await streamRunToCompletion(engine, planInput, {
         allowEnvRefs: true,
+        explicitKeys,
         signal: ctx.signal,
         onEvent: onRunEvent ? (ev) => onRunEvent(ev) : undefined,
         onComplete: recordRunSummary,
@@ -150,6 +156,7 @@ export function createLLMCheckCli(options: LLMCheckCliOptions): ConfiguredCli {
       "runs.timeline": formatTimelineHuman,
       "runs.curl": formatCurlHuman,
       "target.list": formatTargetListHuman,
+      "testset.list": formatTestSetListHuman,
     },
   });
 

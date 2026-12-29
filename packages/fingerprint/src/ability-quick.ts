@@ -8,7 +8,10 @@ import type {
   NormalizedRequest,
   NormalizedResponse,
 } from "@llmcheck/protocols";
-import { summarizeProbeError } from "./probe-utils.ts";
+import {
+  isReasoningLengthTruncation,
+  summarizeProbeError,
+} from "./probe-utils.ts";
 import { createSeededRng } from "./stats.ts";
 
 export interface CspScheduleProblem {
@@ -434,20 +437,32 @@ function prefersNoTemperature(model: string): boolean {
 async function sendWithTemperatureFallback(
   send: (req: NormalizedRequest) => Promise<NormalizedResponse>,
   req: NormalizedRequest,
+  signal?: AbortSignal,
 ): Promise<NormalizedResponse> {
   const useTemp = !prefersNoTemperature(req.model);
-  const first = await send(useTemp ? req : { ...req, temperature: undefined });
+  const effectiveReq = useTemp ? req : { ...req, temperature: undefined };
+  let resp = await send(effectiveReq);
+  let activeReq = effectiveReq;
   if (
-    !first.ok &&
+    !resp.ok &&
     useTemp &&
     req.temperature !== undefined &&
-    (first.statusCode === 400 ||
-      first.statusCode === 422 ||
-      first.statusCode === 502)
+    (resp.statusCode === 400 ||
+      resp.statusCode === 422 ||
+      resp.statusCode === 502)
   ) {
-    return send({ ...req, temperature: undefined });
+    activeReq = { ...req, temperature: undefined };
+    resp = await send(activeReq);
   }
-  return first;
+  const retryMax = 4096;
+  if (
+    isReasoningLengthTruncation(resp) &&
+    (activeReq.maxTokens ?? 0) < retryMax &&
+    !signal?.aborted
+  ) {
+    resp = await send({ ...activeReq, maxTokens: retryMax });
+  }
+  return resp;
 }
 
 /**
@@ -467,14 +482,18 @@ export async function runCompanionAbilityQuickCheck(params: {
   const [cspRes, svgRes] = await Promise.all([
     (async (): Promise<AbilityQuickCheckItem> => {
       const t0 = performance.now();
-      const resp = await sendWithTemperatureFallback(params.send, {
-        protocol: params.protocol,
-        model: params.model,
-        messages: [{ role: "user", content: csp.prompt }],
-        maxTokens: 1024,
-        temperature: 0,
-        stream: true,
-      });
+      const resp = await sendWithTemperatureFallback(
+        params.send,
+        {
+          protocol: params.protocol,
+          model: params.model,
+          messages: [{ role: "user", content: csp.prompt }],
+          maxTokens: 1024,
+          temperature: 0,
+          stream: true,
+        },
+        params.signal,
+      );
       const latencyMs = Math.round(performance.now() - t0);
       if (!resp.ok) {
         return {
@@ -498,14 +517,18 @@ export async function runCompanionAbilityQuickCheck(params: {
     })(),
     (async (): Promise<AbilityQuickCheckItem> => {
       const t0 = performance.now();
-      const resp = await sendWithTemperatureFallback(params.send, {
-        protocol: params.protocol,
-        model: params.model,
-        messages: [{ role: "user", content: svg.prompt }],
-        maxTokens: 1024,
-        temperature: 0,
-        stream: true,
-      });
+      const resp = await sendWithTemperatureFallback(
+        params.send,
+        {
+          protocol: params.protocol,
+          model: params.model,
+          messages: [{ role: "user", content: svg.prompt }],
+          maxTokens: 1024,
+          temperature: 0,
+          stream: true,
+        },
+        params.signal,
+      );
       const latencyMs = Math.round(performance.now() - t0);
       if (!resp.ok) {
         return {

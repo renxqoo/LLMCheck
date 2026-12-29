@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import type {
   CaseResult,
   EconomicsMetrics,
+  EvaluationReport,
   FingerprintReport,
   LatencyDistribution,
   RubricProfileId,
@@ -81,7 +82,7 @@ export class SqliteRunRepository implements RunRepository {
       params.ownerPid !== undefined ? params.ownerPid : process.pid;
     this.db
       .query(
-        `INSERT INTO runs (id, target_id, target_name, preset, config_json, status, owner_pid, owner_instance_id, budget_limit_usd, case_total, scorecard_json, rubric_id, rubric_version, trace_mode, rubric_json, started_at, created_at) VALUES (?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO runs (id, target_id, target_name, preset, config_json, test_set_id, test_set_name, test_set_version, status, owner_pid, owner_instance_id, budget_limit_usd, case_total, scorecard_json, rubric_id, rubric_version, trace_mode, rubric_json, started_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         params.id,
@@ -89,6 +90,9 @@ export class SqliteRunRepository implements RunRepository {
         params.targetName,
         params.config.preset,
         JSON.stringify(params.config),
+        params.testSetId ?? null,
+        params.testSetName ?? null,
+        params.testSetVersion ?? null,
         ownerPid,
         this.instanceId,
         params.budgetLimitUsd,
@@ -154,7 +158,7 @@ export class SqliteRunRepository implements RunRepository {
     // Enforce Run terminal-state immutability in SQL
     const res = this.db
       .query(
-        `UPDATE runs SET status = ?, estimated_cost_usd = ?, total_input_tokens = ?, total_output_tokens = ?, case_passed = ?, case_failed = ?, case_warned = ?, case_flaky = ?, scorecard_json = ?, fingerprint_reports_json = ?, gate_passed = ?, gate_failures_json = ?, summary_metrics_json = ?, error_message = ?, finished_at = ? WHERE id = ? AND status IN ('pending', 'running')`,
+        `UPDATE runs SET status = ?, estimated_cost_usd = ?, total_input_tokens = ?, total_output_tokens = ?, case_passed = ?, case_failed = ?, case_warned = ?, case_flaky = ?, scorecard_json = ?, fingerprint_reports_json = ?, evaluation_json = ?, gate_passed = ?, gate_failures_json = ?, summary_metrics_json = ?, error_message = ?, finished_at = ? WHERE id = ? AND status IN ('pending', 'running')`,
       )
       .run(
         params.status,
@@ -167,6 +171,7 @@ export class SqliteRunRepository implements RunRepository {
         params.caseFlaky ?? 0,
         JSON.stringify(params.scorecard),
         JSON.stringify(params.fingerprintReports),
+        params.evaluation ? JSON.stringify(params.evaluation) : null,
         params.gatePassed ? 1 : 0,
         JSON.stringify(params.gateFailures),
         JSON.stringify(summaryMetrics),
@@ -390,6 +395,18 @@ export class SqliteRunRepository implements RunRepository {
       targetId: row.target_id ? String(row.target_id) : null,
       targetName: String(row.target_name),
       preset: row.preset as RunSummary["preset"],
+      ...(row.test_set_id ? { testSetId: String(row.test_set_id) } : {}),
+      ...(row.test_set_name ? { testSetName: String(row.test_set_name) } : {}),
+      ...(row.test_set_version !== null && row.test_set_version !== undefined
+        ? { testSetVersion: Number(row.test_set_version) }
+        : {}),
+      ...(row.evaluation_json
+        ? {
+            evaluation: JSON.parse(
+              String(row.evaluation_json),
+            ) as EvaluationReport,
+          }
+        : {}),
       models: config.models ?? [],
       protocols: config.protocols ?? ["openai-chat"],
       suites: config.suites ?? [],

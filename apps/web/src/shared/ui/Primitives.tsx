@@ -100,6 +100,34 @@ interface ErrorBoundaryState {
   error: Error | null;
 }
 
+const CHUNK_LOAD_ERROR_RE =
+  /Failed to fetch dynamically imported module|Importing a module script failed|Loading chunk|ChunkLoadError/i;
+
+function isZhErrorLocale(): boolean {
+  try {
+    if (
+      typeof document !== "undefined" &&
+      document.documentElement.lang.toLowerCase().startsWith("zh")
+    ) {
+      return true;
+    }
+    if (typeof localStorage !== "undefined") {
+      const saved = localStorage.getItem("llmcheck_locale");
+      if (saved === "zh") return true;
+      if (saved === "en") return false;
+    }
+    if (
+      typeof navigator !== "undefined" &&
+      navigator.language.toLowerCase().startsWith("zh")
+    ) {
+      return true;
+    }
+  } catch {
+    // ignore environment access errors
+  }
+  return false;
+}
+
 export class ErrorBoundary extends React.Component<
   ErrorBoundaryProps,
   ErrorBoundaryState
@@ -124,32 +152,50 @@ export class ErrorBoundary extends React.Component<
       return this.props.children;
     }
 
+    const zh = isZhErrorLocale();
+    const message = toErrorMessage(error);
+    const isChunkError = CHUNK_LOAD_ERROR_RE.test(message);
+
     return (
       <div className="error-boundary-shell">
         <section className="card error-boundary-card" role="alert">
           <h2 className="card-title">
-            {this.props.fallbackTitle ?? "Something went wrong"}
+            {this.props.fallbackTitle ??
+              (isChunkError
+                ? zh
+                  ? "前端资源已更新，请刷新页面"
+                  : "App assets updated — please reload"
+                : zh
+                  ? "界面渲染出现异常"
+                  : "Something went wrong")}
           </h2>
           <p className="card-desc">
-            The interface encountered an unexpected rendering error. Your
-            backend state is unaffected.
+            {isChunkError
+              ? zh
+                ? "当前页面引用的旧版分包已失效（服务端已重新构建）。刷新页面即可加载最新版本，后端数据不受影响。"
+                : "This tab referenced a stale JS chunk from an earlier build. Reload the page to fetch the latest bundle; your backend state is unaffected."
+              : zh
+                ? "当前界面遇到意外渲染错误，后端运行数据不受影响。"
+                : "The interface encountered an unexpected rendering error. Your backend state is unaffected."}
           </p>
-          <pre className="console-box mt-md">{toErrorMessage(error)}</pre>
+          <pre className="console-box mt-md">{message}</pre>
           <div className="btn-row">
             <button
               type="button"
               className="btn btn-primary"
-              onClick={this.handleReset}
-            >
-              Retry Render
-            </button>
-            <button
-              type="button"
-              className="btn btn-secondary"
               onClick={() => window.location.reload()}
             >
-              Reload Page
+              {zh ? "刷新页面" : "Reload Page"}
             </button>
+            {!isChunkError && (
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={this.handleReset}
+              >
+                {zh ? "重试渲染" : "Retry Render"}
+              </button>
+            )}
           </div>
         </section>
       </div>

@@ -42,10 +42,10 @@ const VERDICT_MAP_EN: Readonly<Record<string, string>> = {
 };
 
 const LAYER_MAP_ZH: Readonly<Record<string, string>> = {
-  L0_logprob_distribution: "L0 词元概率分布",
+  L0_logprob_distribution: "L0 token 概率分布",
   L1_crypto_signature: "L1 加密思考签名",
   L2_tokenizer_metadata: "L2 分词器与元数据",
-  L3_single_token_jsd: "L3 单词元分布散度",
+  L3_single_token_jsd: "L3 单 token 分布散度",
   L3s_sequence_fingerprint: "L3s 整数序列指纹",
   L4_dynamic_anti_fraud: "L4 动态反作弊校验",
   L4b_behavioral_quantization: "L4b 行为与量化检测",
@@ -117,7 +117,7 @@ export function localizeReportText(text: string, locale: ReportLocale): string {
   return text
     .replace(
       /Six-engine model authenticity, logprobs, behavioral & anti-downgrade forensics/gi,
-      "7 引擎模型真伪、词元概率分布、行为特征与防降级深度取证",
+      "7 引擎模型真伪、token 概率分布、行为特征与防降级深度取证",
     )
     .replace(
       /Interrupted \(CANCELLED\): Cancelled via API/gi,

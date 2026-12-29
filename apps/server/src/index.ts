@@ -35,10 +35,13 @@ if (!isLoopbackHost && !apiToken) {
   process.exit(1);
 }
 
+const allowCustomSandbox = process.env.LLMCHECK_ALLOW_CUSTOM_SANDBOX === "1";
+
 const engine = new RelayAuditEngine({
   blockPrivateNetwork,
   allowEnvRefs: false,
   allowStoredEnvRefs: true,
+  allowCustomSandbox,
 });
 const bundle = createLLMCheckServer({
   engine,

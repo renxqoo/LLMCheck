@@ -64,15 +64,19 @@ export function TrajectoriesTimelineTab({
               <tbody>
                 {stepRows.map((row) => (
                   <tr key={`${row.caseId}-${row.stepIndex}`}>
-                    <td className="mono fw-semibold">#{row.stepIndex + 1}</td>
-                    <td className="mono muted">{row.driver}</td>
-                    <td className="mono">{Math.round(row.durationMs)}ms</td>
-                    <td className="mono">
+                    <td className="mono fw-semibold nowrap">
+                      #{row.stepIndex + 1}
+                    </td>
+                    <td className="mono muted nowrap">{row.driver}</td>
+                    <td className="mono nowrap">
+                      {Math.round(row.durationMs)}ms
+                    </td>
+                    <td className="mono nowrap">
                       {row.inputTokens > 0
                         ? row.inputTokens.toLocaleString()
                         : "—"}
                     </td>
-                    <td className="mono">
+                    <td className="mono nowrap">
                       {row.cacheReadTokens > 0 ? (
                         <span className="kv-hit-badge">
                           {row.cacheReadTokens.toLocaleString()}
@@ -81,7 +85,7 @@ export function TrajectoriesTimelineTab({
                         "—"
                       )}
                     </td>
-                    <td>
+                    <td className="nowrap">
                       {row.cacheHitRatePct !== undefined ? (
                         <div className="row gap-xs">
                           <div
@@ -101,7 +105,7 @@ export function TrajectoriesTimelineTab({
                         <span className="muted">—</span>
                       )}
                     </td>
-                    <td className="mono">
+                    <td className="mono nowrap">
                       {row.outputTokens.toLocaleString()}
                       {row.reasoningTokens > 0
                         ? ` / ${row.reasoningTokens.toLocaleString()}`

@@ -2,6 +2,7 @@ import type { Context } from "hono";
 import { LLMCheckError } from "@llmcheck/spec";
 
 export const MAX_JSON_BODY_BYTES = 2 * 1024 * 1024;
+export const MAX_LARGE_JSON_BODY_BYTES = 12 * 1024 * 1024;
 
 async function readStreamTextWithByteLimit(
   body: ReadableStream<Uint8Array> | null,
@@ -74,7 +75,9 @@ async function readStreamTextWithByteLimit(
 
 export async function parseJsonObject(
   c: Context,
+  opts?: { readonly maxBytes?: number },
 ): Promise<Record<string, unknown>> {
+  const maxBytes = opts?.maxBytes ?? MAX_JSON_BODY_BYTES;
   const ct = (c.req.header("content-type") ?? "").toLowerCase();
   const mime = ct.split(";")[0]?.trim() ?? "";
   if (mime !== "application/json") {
@@ -87,18 +90,15 @@ export async function parseJsonObject(
   const rawCl = c.req.header("content-length");
   if (rawCl !== undefined) {
     const cl = Number(rawCl);
-    if (Number.isFinite(cl) && cl > MAX_JSON_BODY_BYTES) {
+    if (Number.isFinite(cl) && cl > maxBytes) {
       throw new LLMCheckError(
         "VALIDATION_ERROR",
-        `Request body exceeds ${MAX_JSON_BODY_BYTES} byte limit`,
+        `Request body exceeds ${maxBytes} byte limit`,
       );
     }
   }
 
-  const rawText = await readStreamTextWithByteLimit(
-    c.req.raw.body,
-    MAX_JSON_BODY_BYTES,
-  );
+  const rawText = await readStreamTextWithByteLimit(c.req.raw.body, maxBytes);
 
   let parsed: unknown;
   try {

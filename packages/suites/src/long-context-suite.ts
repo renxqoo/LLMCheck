@@ -7,6 +7,8 @@ import {
   generateMultiPositionNeedlePrompt,
   generateMultiTurnLongContextMessages,
   generateTemporalOverridePrompt,
+  isReasoningLengthTruncation,
+  reportedEffectiveInputTokens,
   resolveContextDepths,
   runDeepContextSequenceSwap,
 } from "@llmcheck/fingerprint";
@@ -53,10 +55,11 @@ function resolveLongContextDepths(plan: {
   );
 }
 
-function sendAdaptive(
+async function sendAdaptive(
   ctx: SuiteExecutionContext,
   tracker: UsageTracker,
   req: RawRequestInput,
+  opts?: { readonly skipReasoningRetry?: boolean },
 ) {
   const timeoutMs = computeAdaptiveTimeoutMs({
     ...req,
@@ -64,7 +67,16 @@ function sendAdaptive(
     model: req.model ?? ctx.model,
     authScheme: req.authScheme ?? ctx.authScheme,
   });
-  return tracker.send(req, { timeoutMs });
+  let resp = await tracker.send(req, { timeoutMs });
+  if (
+    !opts?.skipReasoningRetry &&
+    isReasoningLengthTruncation(resp) &&
+    (req.maxTokens ?? 0) < 2048 &&
+    !ctx.signal.aborted
+  ) {
+    resp = await tracker.send({ ...req, maxTokens: 2048 }, { timeoutMs });
+  }
+  return resp;
 }
 
 export interface LongContextHeatmapCell {
@@ -89,6 +101,7 @@ export function buildLongContextSuiteCases(params: {
       driver: "raw",
       model,
       estimatedTokens: 36_000,
+      totalSteps: 4,
       run: async (ctx) => {
         const opts = ctx.plan.longContext;
         const depths = resolveLongContextDepths(ctx.plan);
@@ -141,8 +154,18 @@ export function buildLongContextSuiteCases(params: {
             depthTokens,
             measuredTokens: spec.measuredTokens,
             recallRate,
-            reportedInputTokens: resp.ok ? resp.usage.inputTokens : undefined,
+            reportedInputTokens: resp.ok
+              ? reportedEffectiveInputTokens(resp.usage, ctx.protocol)
+              : undefined,
             ttftMs: resp.ok ? (resp.ttftMs ?? resp.totalMs) : undefined,
+          });
+          ctx.onStep?.({
+            stepIndex: dIdx,
+            action: `needle_depth_${depthTokens}`,
+            toolCallsCount: 0,
+            durationMs: Math.round(resp.totalMs),
+            ok: resp.ok && recallRate >= 0.8,
+            summary: `Depth ~${depthTokens} tok: recall ${Math.round(recallRate * 100)}% (${hits}/${spec.needles.length})`,
           });
 
           if (recallRate >= 0.8) {
@@ -224,7 +247,9 @@ export function buildLongContextSuiteCases(params: {
             eclTrace.push({
               depthTokens: mid,
               recallRate: Math.round(rr * 1000) / 1000,
-              reportedInputTokens: resp.ok ? resp.usage.inputTokens : undefined,
+              reportedInputTokens: resp.ok
+                ? reportedEffectiveInputTokens(resp.usage, ctx.protocol)
+                : undefined,
             });
             if (rr >= 0.8) {
               lo = mid;
@@ -315,6 +340,7 @@ export function buildLongContextSuiteCases(params: {
       driver: "raw",
       model,
       estimatedTokens: 32_000,
+      totalSteps: 3,
       run: async (ctx) => {
         const opts = ctx.plan.longContext;
         const depths = resolveLongContextDepths(ctx.plan);
@@ -346,6 +372,14 @@ export function buildLongContextSuiteCases(params: {
                 .replace(/,/g, "")
                 .includes(String(sem.expectedCeiling)));
           metrics.implicitSemanticPassed = ok;
+          ctx.onStep?.({
+            stepIndex: 0,
+            action: "implicit_semantic_multihop",
+            toolCallsCount: 0,
+            durationMs: Math.round(resp.totalMs),
+            ok,
+            summary: `Implicit semantic multi-hop (~${maxDepth} tok): ${ok ? "passed" : "failed"}`,
+          });
           assertions.push({
             id: "implicit_semantic_multihop",
             ruleId: "LC-LCTX-002",
@@ -380,6 +414,14 @@ export function buildLongContextSuiteCases(params: {
             (resp.text.toUpperCase().includes(expectedTag) ||
               resp.text.replace(/,/g, "").includes(String(agg.expectedTotal)));
           metrics.globalAggregationPassed = ok;
+          ctx.onStep?.({
+            stepIndex: 1,
+            action: "global_4point_aggregation",
+            toolCallsCount: 0,
+            durationMs: Math.round(resp.totalMs),
+            ok,
+            summary: `Global 4-point aggregation (~${maxDepth} tok): ${ok ? "passed" : "failed"}`,
+          });
           assertions.push({
             id: "global_4point_aggregation",
             ruleId: "LC-LCTX-002",
@@ -410,6 +452,14 @@ export function buildLongContextSuiteCases(params: {
           });
           const ok = resp.ok && resp.text.includes(temp.finalCode);
           metrics.temporalOverridePassed = ok;
+          ctx.onStep?.({
+            stepIndex: 2,
+            action: "temporal_override",
+            toolCallsCount: 0,
+            durationMs: Math.round(resp.totalMs),
+            ok,
+            summary: `Temporal override recall (~${maxDepth} tok): ${ok ? "passed" : "failed"}`,
+          });
           assertions.push({
             id: "full_depth_temporal_override",
             ruleId: "LC-LCTX-002",
@@ -443,6 +493,7 @@ export function buildLongContextSuiteCases(params: {
       driver: "raw",
       model,
       estimatedTokens: 28_000,
+      totalSteps: 2,
       run: async (ctx) => {
         const opts = ctx.plan.longContext;
         const depths = resolveLongContextDepths(ctx.plan);
@@ -484,6 +535,14 @@ export function buildLongContextSuiteCases(params: {
           const hasLate = resp.ok && resp.text.includes(mt.lateCode);
           metrics.multiTurnEarlyRecalled = hasEarly;
           metrics.multiTurnLateRecalled = hasLate;
+          ctx.onStep?.({
+            stepIndex: 0,
+            action: "multi_turn_retention",
+            toolCallsCount: 0,
+            durationMs: Math.round(resp.totalMs),
+            ok: hasEarly && hasLate,
+            summary: `Multi-turn retention (~${maxDepth} tok): early=${hasEarly}, late=${hasLate}`,
+          });
           assertions.push({
             id: "multi_turn_retention",
             ruleId: "LC-LCTX-003",
@@ -507,10 +566,19 @@ export function buildLongContextSuiteCases(params: {
             deepPrefixMessages: mt.messages,
             dataDir: ctx.dataDir,
             signal: ctx.signal,
-            send: (req) => sendAdaptive(ctx, tracker, req),
+            send: (req) =>
+              sendAdaptive(ctx, tracker, req, { skipReasoningRetry: true }),
           });
 
           if (swap.evaluated) {
+            ctx.onStep?.({
+              stepIndex: 1,
+              action: "deep_context_sequence_swap",
+              toolCallsCount: 0,
+              durationMs: 0,
+              ok: !swap.swapDetected,
+              summary: `Deep-context swap check (${swap.mode}): top1=${swap.deepTop1 ?? "n/a"}, swap=${swap.swapDetected}`,
+            });
             if (
               swap.shortTop1 !== undefined ||
               swap.shortMargin !== undefined

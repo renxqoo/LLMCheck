@@ -18,6 +18,10 @@ import { splitCsv } from "./shared.ts";
 
 export const runInputSchema = z.object({
   target: z.string().optional().describe("Saved target name"),
+  testSet: z
+    .string()
+    .optional()
+    .describe("Saved custom TestSet ID or name (or built-in template)"),
   baseUrl: HttpUrlSchema.optional().describe("Direct relay base URL"),
   apiKey: z.string().optional().describe("Direct API key override"),
   models: z.string().min(1).describe("Comma-separated model IDs"),
@@ -37,22 +41,19 @@ export const runInputSchema = z.object({
     .describe(
       "Comma-separated drivers (raw,openai-sdk,anthropic-sdk,gemini-sdk,pi-agent,claude-agent-sdk,codex-sdk,codebuddy-sdk)",
     ),
-  preset: PresetIdSchema.optional().default("standard"),
-  rubric: RubricProfileIdSchema.optional()
-    .default("relay-production")
-    .describe(
-      "Standard rubric profile (strict-official, relay-production, dev-relaxed)",
-    ),
-  traceMode: TraceModeSchema.optional()
-    .default("compact")
-    .describe("Wire capture mode: compact (truncated) or full (uncapped)"),
+  preset: PresetIdSchema.optional(),
+  rubric: RubricProfileIdSchema.optional().describe(
+    "Standard rubric profile (strict-official, relay-production, dev-relaxed)",
+  ),
+  traceMode: TraceModeSchema.optional().describe(
+    "Wire capture mode: compact (truncated) or full (uncapped)",
+  ),
   flakeRetries: z
     .number()
     .int()
     .min(0)
     .max(3)
     .optional()
-    .default(0)
     .describe("Retry failed cases up to N times to classify flaky relays"),
   embeddingModel: z
     .string()
@@ -62,14 +63,13 @@ export const runInputSchema = z.object({
     "Scenario tools and cases for plan and run",
   ),
   suites: z.string().optional().describe("Comma-separated suites override"),
-  concurrency: z.number().int().min(1).max(20).optional().default(3),
-  maxBudgetUsd: z.number().positive().optional().default(1.0),
+  concurrency: z.number().int().min(1).max(20).optional(),
+  maxBudgetUsd: z.number().positive().optional(),
   maxTokens: z
     .number()
     .int()
     .positive()
     .optional()
-    .default(500_000)
     .describe("Total token budget across the run"),
   maxOutputTokens: ModelParamsSchema.shape.maxTokens.describe(
     "Output token limit per model request, including each raw long-task step",
@@ -140,6 +140,7 @@ export function toRunPlanInput(
   );
 
   return {
+    ...(input.testSet ? { testSetName: input.testSet } : {}),
     targetName: input.target,
     baseUrl: input.baseUrl,
     apiKey: input.apiKey,
@@ -155,11 +156,16 @@ export function toRunPlanInput(
     suites,
     scenarios: input.scenarios,
     concurrency: input.concurrency ?? 3,
-    budget: {
-      maxUsd: input.maxBudgetUsd ?? 1.0,
-      maxTokens: input.maxTokens ?? 500_000,
-      timeoutMs: 300_000,
-    },
+    budget:
+      input.maxBudgetUsd !== undefined ||
+      input.maxTokens !== undefined ||
+      !input.testSet
+        ? {
+            maxUsd: input.maxBudgetUsd ?? 1.0,
+            maxTokens: input.maxTokens ?? 500_000,
+            timeoutMs: 300_000,
+          }
+        : undefined,
     modelParams:
       input.temperature !== undefined || input.maxOutputTokens !== undefined
         ? { temperature: input.temperature, maxTokens: input.maxOutputTokens }

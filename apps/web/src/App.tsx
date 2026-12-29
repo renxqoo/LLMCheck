@@ -51,6 +51,11 @@ const WorkbenchView = lazy(() =>
     default: m.WorkbenchView,
   })),
 );
+const TestSetsView = lazy(() =>
+  import("./features/testsets/TestSetsView.tsx").then((m) => ({
+    default: m.TestSetsView,
+  })),
+);
 
 interface NavItem {
   id: TabId;
@@ -129,6 +134,7 @@ export function App() {
     health,
     drivers,
     targets,
+    testSets,
     runs,
     profiles,
     loading,
@@ -142,6 +148,7 @@ export function App() {
     refreshRuns,
     refreshProfiles,
     refreshTargets,
+    refreshTestSets,
   } = useWorkspaceData();
 
   const initialRoute = readInitialRoute();
@@ -149,6 +156,10 @@ export function App() {
   const [selectedRunId, setSelectedRunId] = useState<string | null>(
     initialRoute.runId,
   );
+  const [workbenchTestSet, setWorkbenchTestSet] = useState<{
+    name: string;
+    seq: number;
+  } | null>(null);
   const [visitedTabs, setVisitedTabs] = useState<Set<TabId>>(
     () => new Set([initialRoute.tab]),
   );
@@ -233,6 +244,8 @@ export function App() {
     void applyToken(tokenDraft);
   };
 
+  const runningRuns = runs.filter((r) => r.status === "running");
+
   const navGroups: NavGroup[] = [
     {
       label: t("审计评测", "Audit"),
@@ -241,6 +254,12 @@ export function App() {
           id: "workbench",
           label: t("审计工作台", "Workbench"),
           icon: <Icons.Sliders size={16} />,
+        },
+        {
+          id: "testsets",
+          label: t("自定义测试集", "TestSets"),
+          icon: <Icons.Layers size={16} />,
+          badge: testSets.filter((ts) => !ts.isTemplate).length,
         },
         {
           id: "checks",
@@ -372,6 +391,30 @@ export function App() {
             ))}
 
             <div className="nav-card sidebar-system">
+              {runningRuns.length > 0 && (
+                <button
+                  type="button"
+                  className="nav-item"
+                  style={{
+                    background: "var(--warn-bg)",
+                    border: "1px solid var(--warn-border)",
+                    color: "var(--warn-ink)",
+                    marginBottom: 4,
+                  }}
+                  onClick={() => openRunDetail(runningRuns[0]!.id)}
+                >
+                  <span className="nav-item-left">
+                    <span className="live-pulse-dot" aria-hidden="true" />
+                    <span>
+                      {t(
+                        `${runningRuns.length} 项审计运行中`,
+                        `${runningRuns.length} run active`,
+                      )}
+                    </span>
+                  </span>
+                  <Icons.ArrowRight size={13} />
+                </button>
+              )}
               <div className="system-row">
                 <span className="system-heading">
                   {t("运行环境", "Runtime")}
@@ -387,7 +430,7 @@ export function App() {
                 />
               </div>
 
-              <div className="system-row">
+              <div className="system-row sidebar-lang-row">
                 <span>{t("语言", "Language")}</span>
                 <LanguageToggle />
               </div>
@@ -477,11 +520,39 @@ export function App() {
                 >
                   <ChannelChecksView
                     targets={targets}
+                    testSets={testSets}
                     drivers={drivers}
                     onOpen={openRunDetail}
                     onMonitor={() => {
                       void refreshHealth();
                       navigateTab("monitors");
+                    }}
+                  />
+                </LazyTabPanel>
+              )}
+
+              {visitedTabs.has("testsets") && (
+                <LazyTabPanel
+                  active={tab === "testsets"}
+                  loadingMessage={t(
+                    "正在加载测试集编辑器…",
+                    "Loading TestSets…",
+                  )}
+                >
+                  <TestSetsView
+                    testSets={testSets}
+                    targets={targets}
+                    drivers={drivers}
+                    customSandboxEnabled={Boolean(health?.customSandboxEnabled)}
+                    onChanged={async () => {
+                      await Promise.all([refreshTestSets(), refreshHealth()]);
+                    }}
+                    onRunInWorkbench={(tsName) => {
+                      setWorkbenchTestSet((prev) => ({
+                        name: tsName,
+                        seq: (prev?.seq ?? 0) + 1,
+                      }));
+                      navigateTab("workbench");
                     }}
                   />
                 </LazyTabPanel>
@@ -494,11 +565,17 @@ export function App() {
                 >
                   <WorkbenchView
                     targets={targets}
+                    testSets={testSets}
+                    runs={runs}
+                    active={tab === "workbench"}
+                    initialTestSetName={workbenchTestSet}
                     drivers={drivers}
+                    onRunStarted={() => void refreshRuns()}
                     onRunFinished={async (runId) => {
                       await refreshRuns();
                       navigateTab("runs", runId);
                     }}
+                    onNavigateTestSets={() => navigateTab("testsets")}
                   />
                 </LazyTabPanel>
               )}
@@ -511,8 +588,13 @@ export function App() {
                   <DetectorView
                     targets={targets}
                     profiles={profiles}
+                    runs={runs}
+                    active={tab === "detector"}
+                    onRunStarted={() => void refreshRuns()}
+                    onRunsChanged={() => void refreshRuns()}
                     onProfilesChanged={() => void refreshProfiles()}
                     onOpenRun={openRunDetail}
+                    onNavigateTargets={() => navigateTab("targets")}
                   />
                 </LazyTabPanel>
               )}
@@ -526,6 +608,7 @@ export function App() {
                     runs={runs}
                     selectedRunId={selectedRunId}
                     onSelectRun={handleSelectRun}
+                    onRefreshRuns={() => void refreshRuns()}
                     onNavigateWorkbench={() => navigateTab("workbench")}
                   />
                 </LazyTabPanel>
@@ -547,6 +630,7 @@ export function App() {
                 >
                   <MonitorsView
                     targets={targets}
+                    testSets={testSets}
                     active={tab === "monitors"}
                     onTargetsChanged={refreshTargets}
                     onMonitorsChanged={refreshHealth}
@@ -566,6 +650,7 @@ export function App() {
                     onRefresh={() =>
                       void Promise.all([refreshTargets(), refreshProfiles()])
                     }
+                    onNavigateDetector={() => navigateTab("detector")}
                   />
                 </LazyTabPanel>
               )}

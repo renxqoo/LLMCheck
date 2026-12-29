@@ -176,10 +176,13 @@ export const HTML_REPORT_STYLES = String.raw`
   .table-wrap { width: 100%; overflow-x: auto; border: 1px solid var(--border); border-radius: 10px; }
   table { width: 100%; border-collapse: collapse; font-size: 12.5px; font-variant-numeric: tabular-nums; }
   thead { display: table-header-group; }
-  th, td { padding: 9px 11px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; overflow-wrap: anywhere; }
-  th { background: var(--surface-tint); color: var(--muted); font-weight: 600; font-size: 11.5px; }
+  th, td { padding: 9px 11px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
+  td { overflow-wrap: break-word; }
+  th { background: var(--surface-tint); color: var(--muted); font-weight: 600; font-size: 11.5px; white-space: nowrap; }
   tbody tr:last-child td { border-bottom: none; }
   tr { break-inside: avoid; }
+  .break-anywhere { overflow-wrap: anywhere; }
+  .text-right { text-align: right; }
 
   /* Panels, Diagnostics, Waterfall & Heatmap */
   .sub-panel { border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; background: var(--paper); margin-bottom: 12px; break-inside: avoid; }

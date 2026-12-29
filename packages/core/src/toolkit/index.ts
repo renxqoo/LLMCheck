@@ -11,6 +11,7 @@ import { createMonitorTools } from "./tools-monitors.ts";
 import { createRunTools } from "./tools-runs.ts";
 import { createSystemTools } from "./tools-system.ts";
 import { createTargetTools } from "./tools-targets.ts";
+import { createTestSetTools } from "./tools-testsets.ts";
 
 export type { CreateToolkitOptions } from "./shared.ts";
 export {
@@ -20,6 +21,7 @@ export {
   createRunTools,
   createSystemTools,
   createTargetTools,
+  createTestSetTools,
 };
 
 export function createLLMCheckTools(
@@ -29,6 +31,7 @@ export function createLLMCheckTools(
   return [
     ...createSystemTools(engine),
     ...createTargetTools(engine, options),
+    ...createTestSetTools(engine, options),
     ...createRunTools(engine, options),
     ...createDetectorTools(engine, options),
     ...createFingerprintTools(engine, options),

@@ -58,6 +58,7 @@ export interface ChannelCheckValidationInput {
   rounds: number;
   maxUsd: number;
   includePromptCache?: boolean;
+  testSetName?: string;
 }
 
 export interface ChannelCheckValidationResult {
@@ -110,6 +111,7 @@ export function validateChannelCheck(
   );
   const selectedModels = mergeSelectedModels(input.models, input.manual);
   const agentOnly = input.level === "agent";
+  const hasCustomTestSet = Boolean(input.testSetName?.trim());
   const issues: ChannelCheckValidationIssue[] = [];
 
   const temporaryComplete =
@@ -132,12 +134,14 @@ export function validateChannelCheck(
   if (selectedModels.length > MAX_CHECK_MODELS) {
     issues.push("too_many_models");
   }
-  if (agentOnly) {
-    if (input.agents.length === 0) {
-      issues.push("no_agent");
+  if (!hasCustomTestSet) {
+    if (agentOnly) {
+      if (input.agents.length === 0) {
+        issues.push("no_agent");
+      }
+    } else if (input.protocols.length === 0) {
+      issues.push("no_protocol");
     }
-  } else if (input.protocols.length === 0) {
-    issues.push("no_protocol");
   }
   if (input.tasks.length === 0) {
     issues.push("no_task");
@@ -171,15 +175,16 @@ export function validateChannelCheck(
 
   const payload: ChannelCheckInput = {
     connections,
-    protocols: agentOnly ? [] : [...input.protocols],
+    protocols: hasCustomTestSet ? [] : agentOnly ? [] : [...input.protocols],
     models: selectedModels,
-    agents: [...input.agents],
+    agents: hasCustomTestSet ? [] : [...input.agents],
     tasks: [...input.tasks],
     steps: input.steps,
     rounds: input.rounds,
     maxUsd: input.maxUsd,
     level: input.level,
-    ...(input.includePromptCache && !agentOnly
+    ...(hasCustomTestSet ? { testSetName: input.testSetName!.trim() } : {}),
+    ...(input.includePromptCache && !agentOnly && !hasCustomTestSet
       ? { includePromptCache: true }
       : {}),
   };

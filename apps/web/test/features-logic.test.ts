@@ -87,6 +87,7 @@ import {
   MODALITY_OPTIONS,
   PRESET_OPTIONS,
   STANDARD_LONG_TASK_TEMPLATES,
+  buildEffectiveRunPayload,
   buildRunPayload,
   createInitialWorkbenchState,
   isCursorChainActive,
@@ -94,6 +95,33 @@ import {
   parseScenarioJson,
   workbenchReducer,
 } from "../src/features/workbench/buildRunPayload.ts";
+import { CheckTaskConfigCard } from "../src/features/channel-checks/CheckTaskConfigCard.tsx";
+import {
+  analyzeTestSetReadiness,
+  buildVerdictTierPreviews,
+  countCaseMatrixVariants,
+  createStarterTestSetDraft,
+  duplicateCustomCase,
+  formatRuleTargetValue,
+  getDefaultOperatorAndTarget,
+  getImportSampleContent,
+  getOperatorsForMetric,
+  localizeTemplateMeta,
+  parseRuleTargetInput,
+} from "../src/features/testsets/testSetHelpers.ts";
+import {
+  createInitialCalibrationStages,
+  extractProfileSignals,
+  formatCalibrationStageLabel,
+  redactCalibrationEndpoint,
+} from "../src/features/targets/calibrationHistory.ts";
+import {
+  applyRunEventToLiveState,
+  createInitialLiveRunState,
+  formatLiveRunEvent,
+  localizeStepSummary,
+} from "../src/shared/live/liveRunState.ts";
+import { METRIC_CATALOG } from "@llmcheck/spec";
 
 function createValidCheckInput(
   overrides: Partial<ChannelCheckValidationInput> = {},
@@ -709,7 +737,7 @@ describe("Detector v3 helpers & regressions", () => {
     expect(formatForensicEvent(wireEv, "zh")).toContain("HTTP 200");
     expect(formatForensicEvent(wireEv, "zh")).toContain("526ms");
     expect(formatForensicEvent(budgetEv, "zh")).toContain("$0.1234");
-    expect(formatForensicEvent(budgetEv, "zh")).toContain("1200 词元");
+    expect(formatForensicEvent(budgetEv, "zh")).toContain("1200 token");
     expect(formatForensicEvent(budgetEv, "en")).toContain("1200 tokens");
   });
 
@@ -1672,5 +1700,378 @@ describe("TargetEndpointFields & CreateMonitorCard direct endpoint support", () 
     expect(html).not.toContain("No targets saved");
     expect(html).toContain('placeholder="https://api.vendor.com"');
     expect(html).toContain('placeholder="sk-..."');
+  });
+});
+
+describe("TestSets UX helpers: localization, type-aware operators, readiness & verdict previews", () => {
+  test("localizeTemplateMeta returns crisp non-truncated localized titles for built-in templates", () => {
+    const zh = localizeTemplateMeta(
+      "tpl-cache-ttft-bar",
+      "KV Cache & Latency Bar",
+      "fallback",
+      "zh",
+    );
+    expect(zh.title).toBe("缓存命中与首字延迟验收");
+    expect(zh.audience).toContain("适合：");
+    expect(zh.badge).toBe("性能与缓存");
+
+    const en = localizeTemplateMeta(
+      "tpl-authenticity-billing",
+      "Model Authenticity",
+      "fallback",
+      "en",
+    );
+    expect(en.title).toBe("Authenticity & Billing Audit");
+    expect(en.badge).toBe("Forensics");
+  });
+
+  test("getOperatorsForMetric restricts operators by metric valueType and picks sensible defaults", () => {
+    const ttft = METRIC_CATALOG.find((m) => m.key === "ttft.p95Ms");
+    const ttftOps = getOperatorsForMetric(ttft).map((o) => o.value);
+    expect(ttftOps).toContain("<=");
+    expect(ttftOps).toContain("between");
+    expect(ttftOps).not.toContain("contains");
+    expect(ttftOps).not.toContain("json_valid");
+    expect(getDefaultOperatorAndTarget(ttft)).toEqual({
+      op: "<=",
+      target: 2500,
+    });
+
+    const outText = METRIC_CATALOG.find((m) => m.key === "output.text");
+    const textOps = getOperatorsForMetric(outText).map((o) => o.value);
+    expect(textOps).toContain("contains");
+    expect(textOps).toContain("json_valid");
+    expect(textOps).not.toContain("<=");
+
+    const aiPassed = METRIC_CATALOG.find((m) => m.key === "ai.passed");
+    expect(getDefaultOperatorAndTarget(aiPassed)).toEqual({
+      op: "==",
+      target: true,
+    });
+  });
+
+  test("analyzeTestSetReadiness detects empty prompts, oversized matrices, and missing probe dependencies", () => {
+    const draft = createStarterTestSetDraft("custom_prompt", "1");
+    // Blank custom prompt starter starts with empty prompt -> blocking error
+    const blankIssues = analyzeTestSetReadiness(draft);
+    expect(blankIssues.some((i) => i.id.startsWith("empty-prompt-"))).toBe(
+      true,
+    );
+
+    // Fill prompt and add a cache summary rule without usage probe -> actionable warning with quickFixProbeSuite
+    draft.definition.cases[0]!.prompt = "Say hello";
+    draft.definition.standard!.rules.push({
+      id: "r-cache",
+      field: "cache.hitRatePct",
+      op: ">=",
+      target: 50,
+      caseSensitive: true,
+      severity: "hard_fail",
+      missingPolicy: "fail",
+      weight: 20,
+    });
+    const depIssues = analyzeTestSetReadiness(draft);
+    expect(depIssues.filter((i) => i.severity === "error")).toHaveLength(0);
+    const cacheWarn = depIssues.find((i) => i.id === "dep-usage-probe");
+    expect(cacheWarn?.severity).toBe("warn");
+    expect(cacheWarn?.quickFixProbeSuite).toBe("usage");
+    expect(cacheWarn?.quickFixProbeRule).toBe("LC-USAGE-002");
+  });
+
+  test("buildVerdictTierPreviews, duplicateCustomCase, and getImportSampleContent work cleanly", () => {
+    const probeBar = createStarterTestSetDraft("probe_bar", "1");
+    const tiers = buildVerdictTierPreviews(probeBar.definition.standard!, "zh");
+    expect(tiers).toHaveLength(3);
+    expect(tiers[0]?.tone).toBe("ok");
+    expect(tiers[0]?.condition).toContain("2 条底线全过");
+    expect(tiers[2]?.tone).toBe("err");
+
+    const promptDraft = createStarterTestSetDraft("custom_prompt", "2");
+    const copy = duplicateCustomCase(promptDraft.definition.cases[0]!, [
+      "case-1",
+    ]);
+    expect(copy.id).toBe("case-1-copy");
+    expect(copy.title).toContain("副本");
+
+    expect(getImportSampleContent("yaml")).toContain("definition:");
+    expect(getImportSampleContent("csv")).toContain("id,title,prompt");
+    expect(JSON.parse(getImportSampleContent("json")).name).toBe(
+      "demo-release-bar",
+    );
+  });
+
+  test("liveRunState reducer tracks planned cases, active steps, rich wire metrics, budget, and findings cleanly", () => {
+    let state = createInitialLiveRunState("run_live_1");
+    expect(state.status).toBe("connecting");
+
+    state = applyRunEventToLiveState(
+      state,
+      {
+        seq: 1,
+        runId: "run_live_1",
+        timestamp: "2026-12-29T10:00:00.000Z",
+        type: "run.started",
+        totalCases: 2,
+        targetName: "127.0.0.1:8080",
+        budgetLimitUsd: 8,
+        testSetName: "relay-full-audit",
+        plannedCases: [
+          {
+            caseId: "fingerprint.anthropic-messages.five_layer",
+            suiteId: "fingerprint",
+            protocol: "anthropic-messages",
+            driver: "raw",
+            model: "claude-opus-5.6",
+            title: "Six-engine model authenticity forensics",
+            totalSteps: 8,
+          },
+          {
+            caseId: "protocol.anthropic-messages.basic",
+            suiteId: "protocol",
+            protocol: "anthropic-messages",
+            driver: "raw",
+            model: "claude-opus-5.6",
+            title: "Basic connectivity",
+          },
+        ],
+      },
+      "zh",
+    );
+    expect(state.status).toBe("running");
+    expect(state.cases).toHaveLength(2);
+    expect(state.cases[0]?.status).toBe("queued");
+    expect(state.budgetLimitUsd).toBe(8);
+
+    state = applyRunEventToLiveState(
+      state,
+      {
+        seq: 2,
+        runId: "run_live_1",
+        timestamp: "2026-12-29T10:00:01.000Z",
+        type: "case.started",
+        caseId: "fingerprint.anthropic-messages.five_layer",
+        suiteId: "fingerprint",
+        protocol: "anthropic-messages",
+        driver: "raw",
+        model: "claude-opus-5.6",
+        title: "Six-engine model authenticity forensics",
+        totalSteps: 8,
+      },
+      "zh",
+    );
+    expect(state.cases[0]?.status).toBe("running");
+
+    const wireEv: RunEvent = {
+      seq: 3,
+      runId: "run_live_1",
+      timestamp: "2026-12-29T10:00:02.000Z",
+      type: "wire.captured",
+      caseId: "fingerprint.anthropic-messages.five_layer",
+      wireId: "w_1",
+      protocol: "anthropic-messages",
+      method: "POST",
+      endpoint: "/v1/messages",
+      stream: true,
+      statusCode: 200,
+      ttftMs: 380,
+      totalMs: 2400,
+      inputTokens: 12000,
+      outputTokens: 320,
+      reasoningTokens: 190,
+      cacheReadTokens: 11200,
+    };
+    state = applyRunEventToLiveState(state, wireEv, "zh");
+    expect(state.wireCount).toBe(1);
+    expect(state.cases[0]?.lastWire?.endpoint).toBe("/v1/messages");
+    expect(state.cases[0]?.lastWire?.cacheReadTokens).toBe(11200);
+    const formattedWire = formatLiveRunEvent(wireEv, "zh");
+    expect(formattedWire).toContain("/v1/messages");
+    expect(formattedWire).toContain("HTTP 200");
+    expect(formattedWire).toContain("TTFT 380ms");
+    expect(formattedWire).not.toBe("wire.captured");
+
+    state = applyRunEventToLiveState(
+      state,
+      {
+        seq: 4,
+        runId: "run_live_1",
+        timestamp: "2026-12-29T10:00:04.000Z",
+        type: "step.completed",
+        caseId: "fingerprint.anthropic-messages.five_layer",
+        stepIndex: 3,
+        totalSteps: 8,
+        summary:
+          "[L3s_sequence_fingerprint] fail: top1=deepseek-v4.1-flash-1214 (margin=0.69)",
+        durationMs: 3100,
+      },
+      "zh",
+    );
+    expect(state.cases[0]?.completedSteps).toBe(4);
+    expect(
+      localizeStepSummary(state.cases[0]!.latestStep!.summary, "zh"),
+    ).toContain("序列指纹");
+
+    state = applyRunEventToLiveState(
+      state,
+      {
+        seq: 5,
+        runId: "run_live_1",
+        timestamp: "2026-12-29T10:00:05.000Z",
+        type: "budget.updated",
+        estimatedCostUsd: 1.25,
+        budgetLimitUsd: 8,
+        totalTokens: 45000,
+      },
+      "zh",
+    );
+    expect(state.estimatedCostUsd).toBe(1.25);
+    expect(state.totalTokens).toBe(45000);
+  });
+
+  test("calibrationHistory helpers format all 6 stages, redact endpoint query secrets, and extract v2 signals", () => {
+    const stages = createInitialCalibrationStages();
+    expect(stages).toHaveLength(6);
+    expect(formatCalibrationStageLabel("tokenizer", "zh")).toContain("12 维");
+    expect(formatCalibrationStageLabel("crypto_signature", "en")).toContain(
+      "Signature",
+    );
+    expect(
+      redactCalibrationEndpoint(
+        "",
+        "https://relay.example.com/v1?api_key=sk-secret-123",
+      ),
+    ).toBe("https://relay.example.com/v1");
+    expect(
+      redactCalibrationEndpoint("prod-official", "https://ignored.example.com"),
+    ).toBe("prod-official");
+    const signals = extractProfileSignals({
+      schemaVersion: 2,
+      modelId: "claude-opus-5.6",
+      family: "claude",
+      aliases: [],
+      source: "calibrated-official",
+      version: "2.0.0",
+      tokenizerDeltaVector: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+      supportsCryptoSignature: true,
+      singleTokenCells: { num_1_100_en: { "42": 1 } },
+      behavioralFeatures: { conciseness_norm: 0.7 },
+      quantizationBaseline: { determinismRate: 1 },
+      updatedAt: "2026-12-29T00:00:00.000Z",
+    });
+    expect(signals).toEqual(["1TOK", "12D", "BHV", "QNT", "SIG"]);
+  });
+
+  test("CheckTaskConfigCard renders Custom TestSet summary card exactly once", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(
+        I18nProvider,
+        null,
+        React.createElement(CheckTaskConfigCard, {
+          drivers: [],
+          testSets: [
+            {
+              id: "ts_1",
+              name: "my-bar",
+              title: "Unique Production Bar",
+              description: "desc",
+              tags: [],
+              version: 2,
+              probeCount: 2,
+              caseCount: 3,
+              ruleCount: 4,
+              hasAiReview: false,
+              createdAt: "2026-01-01T00:00:00.000Z",
+              updatedAt: "2026-01-01T00:00:00.000Z",
+            },
+          ],
+          testSetName: "my-bar",
+          level: "quick",
+          levelLabels: {
+            quick: "Quick",
+            standard: "Standard",
+            thorough: "Thorough",
+            agent: "Agent",
+          },
+          protocols: ["openai-chat"],
+          agents: [],
+          tasks: ["cursor-chain"],
+          steps: 10,
+          rounds: 2,
+          maxUsd: 1,
+          includePromptCache: false,
+          totalRuns: 2,
+          valid: true,
+          estimate: "",
+          onSelectTestSet: () => undefined,
+          onSelectLevel: () => undefined,
+          onToggleProtocol: () => undefined,
+          onToggleTask: () => undefined,
+          onToggleAgent: () => undefined,
+          onTogglePromptCache: () => undefined,
+          onStepsChange: () => undefined,
+          onRoundsChange: () => undefined,
+          onMaxUsdChange: () => undefined,
+          onPreviewPlan: () => undefined,
+          onStartCheck: () => undefined,
+        }),
+      ),
+    );
+    const occurrences = html.split("Unique Production Bar").length - 1;
+    // Appears once in <option> and once in the summary card (never 3x duplicated!)
+    expect(occurrences).toBe(2);
+    expect(html.split("inset-tile stack-xs mb-md").length - 1).toBe(1);
+  });
+
+  test("TestSets helpers count defaultMatrix/efforts/variants, format between cleanly, and buildEffectiveRunPayload clears deleted TestSet", () => {
+    const baseCase = {
+      id: "c1",
+      tags: [],
+      required: false,
+      weight: 1,
+      thinkingModes: ["default" as const],
+      useTools: false,
+      prompt: "hi",
+      streams: [false],
+      toolChoice: "auto" as const,
+      calls: [],
+      rules: [],
+    };
+    expect(
+      countCaseMatrixVariants(baseCase, {
+        streams: [false, true],
+        thinkingModes: ["disabled", "enabled"],
+      }),
+    ).toBe(4);
+    expect(
+      countCaseMatrixVariants({
+        ...baseCase,
+        matrix: {
+          streams: [false, true],
+          thinkingEfforts: ["low", "high"],
+          variants: [{ id: "v1" }, { id: "v2" }],
+        },
+      }),
+    ).toBe(8);
+
+    expect(formatRuleTargetValue([10, 100], "between")).toBe("10, 100");
+    expect(parseRuleTargetInput("10, 100", "between")).toEqual([10, 100]);
+    expect(parseRuleTargetInput("0.25", "<=")).toBe(0.25);
+
+    const state = {
+      ...createInitialWorkbenchState("relay-a"),
+      testSetName: "deleted-bar",
+      modelsText: "gpt-5",
+    };
+    const activePayload = buildEffectiveRunPayload(state, {
+      name: "deleted-bar",
+    });
+    expect("testSetName" in activePayload && activePayload.testSetName).toBe(
+      "deleted-bar",
+    );
+    expect("protocols" in activePayload).toBe(false);
+
+    const fallbackPayload = buildEffectiveRunPayload(state, null);
+    expect("testSetName" in fallbackPayload).toBe(false);
+    expect("protocols" in fallbackPayload).toBe(true);
   });
 });

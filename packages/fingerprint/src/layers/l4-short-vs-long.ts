@@ -1,5 +1,6 @@
 import type { CellDistribution } from "@llmcheck/spec";
 import { countsToDistribution } from "../jsd.ts";
+import { sendWithReasoningRetry } from "../probe-utils.ts";
 import { normalizeSingleTokenAnswer, type SingleTokenCell } from "../probes.ts";
 import { runDeepContextSequenceSwap } from "../sequence/swap-check.ts";
 import { jensenShannonDivergence, permutationTestJsd } from "../stats.ts";
@@ -57,23 +58,32 @@ export async function runShortVsLongAudit(
 
     const lateCounts: Record<string, number> = Object.create(null);
     const lateTokens: string[] = [];
+    let turnMaxTokens = 256;
     const sampleLateTurn = async (count: number) => {
       for (let i = 0; i < count; i++) {
         if (options.signal?.aborted) break;
-        const resp = await send({
-          protocol: options.protocol,
-          model: options.claimedModel,
-          messages: [
-            { role: "user", content: cleanLongPrefix },
+        const { response: resp, effectiveMaxTokens } =
+          await sendWithReasoningRetry(
+            send,
             {
-              role: "assistant",
-              content: "Understood, I have processed the full telemetry log.",
+              protocol: options.protocol,
+              model: options.claimedModel,
+              messages: [
+                { role: "user", content: cleanLongPrefix },
+                {
+                  role: "assistant",
+                  content:
+                    "Understood, I have processed the full telemetry log.",
+                },
+                { role: "user", content: firstCell.prompt },
+              ],
+              maxTokens: turnMaxTokens,
+              temperature: 1.0,
             },
-            { role: "user", content: firstCell.prompt },
-          ],
-          maxTokens: 256,
-          temperature: 1.0,
-        });
+            1024,
+            options.signal,
+          );
+        turnMaxTokens = effectiveMaxTokens;
         if (resp.ok) {
           const tok = normalizeSingleTokenAnswer(firstCell, resp.text);
           lateCounts[tok] = (lateCounts[tok] ?? 0) + 1;
@@ -105,13 +115,20 @@ export async function runShortVsLongAudit(
         const extraShort = Math.max(0, 6 - shortTokens.length);
         for (let i = 0; i < extraShort; i++) {
           if (options.signal?.aborted) break;
-          const resp = await send({
-            protocol: options.protocol,
-            model: options.claimedModel,
-            messages: [{ role: "user", content: firstCell.prompt }],
-            maxTokens: 256,
-            temperature: 1.0,
-          });
+          const { response: resp, effectiveMaxTokens } =
+            await sendWithReasoningRetry(
+              send,
+              {
+                protocol: options.protocol,
+                model: options.claimedModel,
+                messages: [{ role: "user", content: firstCell.prompt }],
+                maxTokens: turnMaxTokens,
+                temperature: 1.0,
+              },
+              1024,
+              options.signal,
+            );
+          turnMaxTokens = effectiveMaxTokens;
           if (resp.ok) {
             const tok = normalizeSingleTokenAnswer(firstCell, resp.text);
             shortCounts[tok] = (shortCounts[tok] ?? 0) + 1;

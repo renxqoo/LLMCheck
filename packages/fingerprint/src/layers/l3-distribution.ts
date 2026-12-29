@@ -8,6 +8,7 @@ import {
   countsToDistribution,
   jsdToSimilarity,
 } from "../jsd.ts";
+import { sendWithReasoningRetry } from "../probe-utils.ts";
 import { normalizeSingleTokenAnswer, selectCellsForDepth } from "../probes.ts";
 import {
   createSeededRng,
@@ -64,6 +65,7 @@ export async function runSingleTokenLayer(
 
   let lastSprtDecision: "accept_same" | "reject_different" | "continue" =
     "continue";
+  let cellMaxTokens = 256;
 
   for (const cell of cells) {
     const counts: Record<string, number> = Object.create(null);
@@ -72,13 +74,20 @@ export async function runSingleTokenLayer(
 
     for (let s = 0; s < maxSamples; s++) {
       if (options.signal?.aborted) break;
-      const resp = await send({
-        protocol: options.protocol,
-        model: options.claimedModel,
-        messages: [{ role: "user", content: cell.prompt }],
-        maxTokens: 256,
-        temperature: 1.0,
-      });
+      const { response: resp, effectiveMaxTokens } =
+        await sendWithReasoningRetry(
+          send,
+          {
+            protocol: options.protocol,
+            model: options.claimedModel,
+            messages: [{ role: "user", content: cell.prompt }],
+            maxTokens: cellMaxTokens,
+            temperature: 1.0,
+          },
+          1024,
+          options.signal,
+        );
+      cellMaxTokens = effectiveMaxTokens;
       if (!resp.ok) continue;
       const token = normalizeSingleTokenAnswer(cell, resp.text);
       counts[token] = (counts[token] ?? 0) + 1;
@@ -133,16 +142,24 @@ export async function runSingleTokenLayer(
   const wireIds = snapWires().slice(l3Before);
 
   if (!claimedProfile || totalSamples < 4) {
+    const abortedEarly = Boolean(options.signal?.aborted && totalSamples < 4);
     return {
       evidence: {
         layer: "L3_single_token_jsd",
         status: "skipped",
         weight: 0.25,
         confidence: 0.2,
-        summary: claimedProfile
-          ? `Insufficient single-token samples (${totalSamples})`
-          : `No reference fingerprint baseline found for "${options.claimedModel}" (run calibrate to build one); closest known: ${bestMatch?.modelId ?? "none"}`,
-        details: { totalSamples, observedCells, topCandidates },
+        summary: abortedEarly
+          ? `Single-token distribution interrupted (${totalSamples} sample(s) collected; run aborted or budget limit reached)`
+          : claimedProfile
+            ? `Insufficient single-token samples (${totalSamples})`
+            : `No reference fingerprint baseline found for "${options.claimedModel}" (run calibrate to build one); closest known: ${bestMatch?.modelId ?? "none"}`,
+        details: {
+          totalSamples,
+          observedCells,
+          topCandidates,
+          ...(abortedEarly ? { aborted: true } : {}),
+        },
         wireIds,
       },
       observedCells,

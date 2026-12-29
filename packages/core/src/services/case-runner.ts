@@ -5,6 +5,7 @@ import type { FingerprintProfileRegistry } from "@llmcheck/fingerprint";
 import {
   diagnoseResponseIssue,
   effectiveInputTokens,
+  estimateCostUsd,
   extractUsageFromWires,
   getProtocolAdapter,
   mergeUsage,
@@ -12,7 +13,7 @@ import {
 import {
   LLMCheckError,
   UsageMetricsSchema,
-  isCursorTemplate,
+  type AiJudgeRef,
   type AuthScheme,
   type CaseResult,
   type ErrorDiagnostic,
@@ -28,14 +29,23 @@ import {
 } from "@llmcheck/spec";
 import {
   findCatalogRuleForCase,
+  type ResolvedJudgeEndpoint,
   type SuiteCaseDefinition,
   type SuiteCaseOutcome,
 } from "@llmcheck/suites";
-import { redactSecretsInText, redactUnknownValue } from "@llmcheck/wire-proxy";
+import {
+  redactSecretsInText,
+  redactUnknownValue,
+  validateOutboundUrl,
+} from "@llmcheck/wire-proxy";
 import type { BudgetGuard } from "../budget.ts";
 import type { RunEventChannel } from "../event-channel.ts";
 import type { RelayStore } from "../storage/interfaces.ts";
-import type { ResolvedConnection } from "./connection-resolver.ts";
+import {
+  collectConnectionSecrets,
+  type ConnectionResolver,
+  type ResolvedConnection,
+} from "./connection-resolver.ts";
 import type { ProxySessionManager } from "./proxy-session.ts";
 
 const ALL_AUTH_HEADERS = [
@@ -44,6 +54,69 @@ const ALL_AUTH_HEADERS = [
   "api-key",
   "x-goog-api-key",
 ] as const;
+
+function extractWireEndpointPath(urlRedacted: string): string {
+  try {
+    return new URL(urlRedacted).pathname || urlRedacted;
+  } catch {
+    return urlRedacted.slice(0, 80);
+  }
+}
+
+function buildWireCapturedEvent(params: {
+  seq: number;
+  runId: string;
+  caseId: string;
+  exchange: WireExchange;
+  labelSuffix?: string;
+}): Extract<RunEvent, { type: "wire.captured" }> {
+  const { exchange } = params;
+  const usage = extractUsageFromWires([exchange]);
+  const hasIn =
+    usage.inputTokens !== undefined ||
+    usage.cacheReadInputTokens !== undefined ||
+    usage.cacheCreationInputTokens !== undefined;
+  const effIn = hasIn
+    ? effectiveInputTokens(usage, exchange.protocol)
+    : undefined;
+  const rawPath = extractWireEndpointPath(exchange.urlRedacted);
+  const endpoint = params.labelSuffix
+    ? `${rawPath} (${params.labelSuffix})`
+    : rawPath;
+  const errMsg =
+    exchange.error ??
+    (exchange.statusCode !== undefined && exchange.statusCode >= 400
+      ? `HTTP ${exchange.statusCode}`
+      : undefined);
+
+  return {
+    seq: params.seq,
+    runId: params.runId,
+    timestamp: new Date().toISOString(),
+    type: "wire.captured",
+    caseId: params.caseId,
+    wireId: exchange.id,
+    protocol: exchange.protocol,
+    method: exchange.method,
+    endpoint,
+    stream: Boolean(exchange.sseStats?.isEventStream),
+    statusCode: exchange.statusCode,
+    ttftMs: exchange.timings.ttftMs,
+    totalMs: exchange.timings.totalMs,
+    ...(effIn !== undefined ? { inputTokens: effIn } : {}),
+    ...(usage.outputTokens !== undefined
+      ? { outputTokens: usage.outputTokens }
+      : {}),
+    ...(usage.reasoningTokens !== undefined && usage.reasoningTokens > 0
+      ? { reasoningTokens: usage.reasoningTokens }
+      : {}),
+    ...(usage.cacheReadInputTokens !== undefined &&
+    usage.cacheReadInputTokens > 0
+      ? { cacheReadTokens: usage.cacheReadInputTokens }
+      : {}),
+    ...(errMsg ? { errorMessage: errMsg.slice(0, 160) } : {}),
+  };
+}
 
 function hasUsageData(usage: UsageMetrics | undefined): boolean {
   if (!usage) return false;
@@ -317,9 +390,21 @@ export interface ExecuteSingleCaseParams {
   readonly sandboxesDir: string;
   readonly store: Pick<
     RelayStore,
-    "dataDir" | "saveWireExchange" | "saveImage" | "saveCaseArtifact"
+    | "dataDir"
+    | "saveWireExchange"
+    | "saveImage"
+    | "saveCaseArtifact"
+    | "getTargetByName"
   >;
   readonly proxySession: ProxySessionManager;
+  readonly connectionResolver?: ConnectionResolver;
+  readonly allowEnvRefs?: boolean;
+  readonly allowCustomSandbox?: boolean;
+  readonly onJudgeUsage?: (
+    usd: number,
+    usage: UsageMetrics,
+    protocol?: ProtocolId,
+  ) => void;
   readonly driverRegistry: DriverRegistry;
   readonly fingerprintRegistry: FingerprintProfileRegistry;
   readonly budgetGuard: BudgetGuard;
@@ -345,6 +430,10 @@ export async function executeSingleCase(
     sandboxesDir,
     store,
     proxySession,
+    connectionResolver,
+    allowEnvRefs,
+    allowCustomSandbox,
+    onJudgeUsage,
     driverRegistry,
     fingerprintRegistry,
     budgetGuard,
@@ -365,6 +454,7 @@ export async function executeSingleCase(
     driver: def.driver,
     model: def.model,
     title: def.title,
+    ...(def.totalSteps ? { totalSteps: def.totalSteps } : {}),
   });
 
   const caseWires: WireExchange[] = [];
@@ -384,11 +474,30 @@ export async function executeSingleCase(
       )
     : undefined;
 
+  // Built-in forensic, boundary, thinking, long-context, prompt-integrity, and safety suites
+  // intentionally craft probe-specific token budgets (e.g. 2048-16384 reasoning-truncation
+  // retries, highBudget+1024 thinking caps, and oversized negative boundary checks) that must
+  // not be clamped by generic TestSet/run `modelParams.maxTokens`.
+  const UNCLAMPED_PROBE_SUITES = new Set([
+    "negative",
+    "fingerprint",
+    "thinking",
+    "long-context",
+    "prompt-integrity",
+    "safety",
+  ]);
+  const effectiveMaxOutputTokens =
+    def.maxOutputTokens === null
+      ? undefined
+      : def.maxOutputTokens !== undefined
+        ? def.maxOutputTokens
+        : UNCLAMPED_PROBE_SUITES.has(def.suiteId)
+          ? undefined
+          : input.modelParams?.maxTokens;
   let meterExchange: ((wire: WireExchange) => void) | undefined;
   const { routeId, proxyBaseUrl } = proxySession.registerRoute({
     signal: abortController.signal,
-    maxOutputTokens:
-      def.suiteId === "negative" ? undefined : input.modelParams?.maxTokens,
+    maxOutputTokens: effectiveMaxOutputTokens,
     runId,
     caseId: def.caseId,
     protocol: def.protocol,
@@ -406,24 +515,120 @@ export async function executeSingleCase(
       captured.emit("wire");
       store.saveWireExchange(exchange);
       meterExchange?.(exchange);
-      emitEvent({
-        seq: channel.nextSeq(),
-        runId,
-        timestamp: new Date().toISOString(),
-        type: "wire.captured",
-        caseId: def.caseId,
-        wireId: exchange.id,
-        statusCode: exchange.statusCode,
-        ttftMs: exchange.timings.ttftMs,
-        totalMs: exchange.timings.totalMs,
-      });
+      emitEvent(
+        buildWireCapturedEvent({
+          seq: channel.nextSeq(),
+          runId,
+          caseId: def.caseId,
+          exchange,
+        }),
+      );
     },
   });
 
   const started = performance.now();
   const priorDiagnostics: ErrorDiagnostic[] = [];
+  const judgeRouteIds: string[] = [];
+  const dynamicKnownSecrets: string[] = [...knownSecrets];
   let attempts = 0;
   let hadPriorFailure = false;
+
+  const resolveJudgeEndpoint = async (
+    ref: AiJudgeRef,
+  ): Promise<ResolvedJudgeEndpoint> => {
+    const mode = ref.mode ?? (ref.targetName ? "target" : "self");
+    if (mode === "self") {
+      // Dedicated ::judge route isolates candidate wires, diagnostics, usage, and maxOutputTokens!
+      const judgeProto: ProtocolId = ref.protocol ?? def.protocol;
+      const judgeReg = proxySession.registerRoute({
+        signal: abortController.signal,
+        runId,
+        caseId: `${def.caseId}::judge`,
+        protocol: judgeProto,
+        upstreamBaseUrl: conn.baseUrl,
+        knownSecrets: dynamicKnownSecrets,
+        extraHeaders: conn.headers,
+        extraQueryParams: conn.queryParams,
+        blockPrivateNetwork: proxySession.blockPrivateNetwork,
+        traceMode,
+        onExchange: (exchange) => {
+          caseWireIds.push(exchange.id);
+          store.saveWireExchange(exchange);
+          emitEvent(
+            buildWireCapturedEvent({
+              seq: channel.nextSeq(),
+              runId,
+              caseId: def.caseId,
+              exchange,
+              labelSuffix: "AI judge",
+            }),
+          );
+        },
+      });
+      judgeRouteIds.push(judgeReg.routeId);
+      return {
+        proxyBaseUrl: judgeReg.proxyBaseUrl,
+        apiKey: conn.apiKey,
+        protocol: judgeProto,
+        authScheme: conn.authOverrides[judgeProto],
+        model: ref.model ?? def.model,
+        targetName: conn.targetName,
+      };
+    }
+    if (!connectionResolver || !ref.targetName) {
+      throw new LLMCheckError(
+        "VALIDATION_ERROR",
+        `Cannot resolve AI judge target "${ref.targetName ?? ""}"`,
+      );
+    }
+    const savedJudgeTarget = store.getTargetByName(ref.targetName);
+    const judgeProto: ProtocolId =
+      ref.protocol ?? savedJudgeTarget?.protocols[0] ?? "openai-chat";
+    const judgeModel = ref.model ?? savedJudgeTarget?.defaultModel ?? def.model;
+    const judgeConn = connectionResolver.resolve(
+      { targetName: ref.targetName },
+      { allowEnvRefs: allowEnvRefs ?? false },
+    );
+    const judgeSecrets = collectConnectionSecrets(judgeConn);
+    for (const s of judgeSecrets) dynamicKnownSecrets.push(s);
+    await validateOutboundUrl(judgeConn.baseUrl, {
+      blockPrivateNetwork: proxySession.blockPrivateNetwork,
+    });
+    const judgeReg = proxySession.registerRoute({
+      signal: abortController.signal,
+      runId,
+      caseId: `${def.caseId}::judge`,
+      protocol: judgeProto,
+      upstreamBaseUrl: judgeConn.baseUrl,
+      knownSecrets: dynamicKnownSecrets,
+      extraHeaders: judgeConn.headers,
+      extraQueryParams: judgeConn.queryParams,
+      blockPrivateNetwork: proxySession.blockPrivateNetwork,
+      traceMode,
+      onExchange: (exchange) => {
+        caseWireIds.push(exchange.id);
+        store.saveWireExchange(exchange);
+        emitEvent(
+          buildWireCapturedEvent({
+            seq: channel.nextSeq(),
+            runId,
+            caseId: def.caseId,
+            exchange,
+            labelSuffix: "AI judge",
+          }),
+        );
+      },
+    });
+    judgeRouteIds.push(judgeReg.routeId);
+    return {
+      proxyBaseUrl: judgeReg.proxyBaseUrl,
+      apiKey: judgeConn.apiKey,
+      protocol: judgeProto,
+      authScheme: judgeConn.authOverrides[judgeProto],
+      model: judgeModel,
+      targetName: judgeConn.targetName,
+    };
+  };
 
   try {
     let finalOutcome: SuiteCaseOutcome | undefined;
@@ -437,8 +642,7 @@ export async function executeSingleCase(
       const wiresBeforeAttempt = caseWires.length;
       if (
         def.suiteId === "long-task" &&
-        (def.driver === "codex-sdk" || def.driver === "claude-agent-sdk") &&
-        input.longTask?.templates.some(isCursorTemplate)
+        (def.driver === "codex-sdk" || def.driver === "claude-agent-sdk")
       ) {
         let cumulative: UsageMetrics = {};
         meterExchange = (wire) => {
@@ -475,16 +679,25 @@ export async function executeSingleCase(
               caseId: def.caseId,
               stepIndex: step.stepIndex,
               totalSteps: def.totalSteps ?? input.longTask?.steps ?? 5,
-              summary: redactSecretsInText(step.summary, knownSecrets),
+              summary: redactSecretsInText(step.summary, dynamicKnownSecrets),
               durationMs: step.durationMs,
             });
           },
           recordUsage: (model, usage) => {
             charge.record(model, usage);
           },
+          recordJudgeUsage: (judgeModel, usage, judgeProtocol) => {
+            budgetGuard.record(judgeModel, usage, judgeProtocol);
+            const judgeUsd = estimateCostUsd(judgeModel, usage, judgeProtocol);
+            onJudgeUsage?.(judgeUsd, usage, judgeProtocol);
+          },
+          resolveJudgeEndpoint,
+          allowCustomSandbox,
           saveImage: (bytes) => store.saveImage(runId, bytes),
           saveArtifact: (artifact) => {
-            store.saveCaseArtifact(redactUnknownValue(artifact, knownSecrets));
+            store.saveCaseArtifact(
+              redactUnknownValue(artifact, dynamicKnownSecrets),
+            );
           },
           getWireExchanges: () => [...caseWires],
           waitForWire: async (before, signal) => {
@@ -514,8 +727,22 @@ export async function executeSingleCase(
         Math.round((performance.now() - attemptStarted) * 100) / 100;
       const failedThisAttempt =
         outcome.status === "failed" || outcome.status === "error";
+      const attemptWires = caseWires.slice(wiresBeforeAttempt);
+      const hadTransientWireFailure = attemptWires.some(
+        (w) =>
+          Boolean(w.error) ||
+          w.statusCode === 429 ||
+          (w.statusCode !== undefined && w.statusCode >= 500),
+      );
+      const isDeterministicForensicTamper =
+        def.suiteId === "fingerprint" &&
+        outcome.fingerprintReport?.verdict ===
+          "confirmed_tampered_or_substituted" &&
+        outcome.fingerprintReport.layers.some((l) => l.status !== "skipped") &&
+        !hadTransientWireFailure;
       if (
         failedThisAttempt &&
+        !isDeterministicForensicTamper &&
         attempt <= flakeRetries &&
         !abortController.signal.aborted
       ) {
@@ -532,7 +759,7 @@ export async function executeSingleCase(
     const durationMs = Math.round((performance.now() - started) * 100) / 100;
     if (outcome.fingerprintReport) {
       onFingerprintReport(
-        redactUnknownValue(outcome.fingerprintReport, knownSecrets),
+        redactUnknownValue(outcome.fingerprintReport, dynamicKnownSecrets),
       );
     }
 
@@ -607,11 +834,17 @@ export async function executeSingleCase(
       finalAttemptWires,
       def.suiteId,
     );
-    const resolvedMetrics = backfillStepUsagesFromWires(
-      outcome.metrics,
-      finalAttemptWires,
-      def.suiteId,
-    );
+    const resolvedMetrics = {
+      ...(def.probeId ? { probeId: def.probeId } : {}),
+      ...(def.required !== undefined ? { required: def.required } : {}),
+      ...(def.weight !== undefined ? { weight: def.weight } : {}),
+      ...(def.tags && def.tags.length > 0 ? { tags: [...def.tags] } : {}),
+      ...backfillStepUsagesFromWires(
+        outcome.metrics,
+        finalAttemptWires,
+        def.suiteId,
+      ),
+    };
     const resolvedWaterfall =
       outcome.waterfall ??
       synthesizeWaterfallFromWires(
@@ -652,12 +885,12 @@ export async function executeSingleCase(
         error: outcome.error,
         createdAt: new Date().toISOString(),
       },
-      knownSecrets,
+      dynamicKnownSecrets,
     );
   } catch (err) {
     const durationMs = Math.round((performance.now() - started) * 100) / 100;
     const rawMsg = err instanceof Error ? err.message : String(err);
-    const message = redactSecretsInText(rawMsg, knownSecrets);
+    const message = redactSecretsInText(rawMsg, dynamicKnownSecrets);
     const interruptedByRunAbort = abortController.signal.aborted;
     const code = interruptedByRunAbort
       ? budgetGuard.isExceeded()
@@ -714,15 +947,23 @@ export async function executeSingleCase(
               },
             ]
           : [],
-        metrics: {},
+        metrics: {
+          ...(def.probeId ? { probeId: def.probeId } : {}),
+          ...(def.required !== undefined ? { required: def.required } : {}),
+          ...(def.weight !== undefined ? { weight: def.weight } : {}),
+          ...(def.tags && def.tags.length > 0 ? { tags: [...def.tags] } : {}),
+        },
         wireIds: caseWireIds,
         reproCurl: lastWire?.reproCurl,
         error: { code, message },
         createdAt: new Date().toISOString(),
       },
-      knownSecrets,
+      dynamicKnownSecrets,
     );
   } finally {
     proxySession.unregisterRoute(routeId);
+    for (const jid of judgeRouteIds) {
+      proxySession.unregisterRoute(jid);
+    }
   }
 }

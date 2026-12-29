@@ -2,10 +2,15 @@ import { createHash, randomUUID } from "node:crypto";
 import type { DriverRegistry } from "@llmcheck/drivers";
 import type { FingerprintProfileRegistry } from "@llmcheck/fingerprint";
 import {
+  effectiveInputTokens,
+  effectiveOutputTokens,
+} from "@llmcheck/protocols";
+import {
   ALL_PROTOCOLS,
   LLMCheckError,
   RunPlanInputSchema,
   type CaseResult,
+  type EvaluationReport,
   type FingerprintReport,
   type PlannedRun,
   type RunDetail,
@@ -14,6 +19,7 @@ import {
   type RunStatus,
   type RunSummary,
   type Scorecard,
+  type TestSetSnapshot,
 } from "@llmcheck/spec";
 import {
   buildPlannedRun,
@@ -31,6 +37,7 @@ import {
 } from "@llmcheck/wire-proxy";
 import { BudgetGuard } from "../budget.ts";
 import { RunEventChannel } from "../event-channel.ts";
+import { evaluateTestSetStandard } from "../scoring/evaluation-engine.ts";
 import { computeRunSummaryMetrics } from "../scoring/run-metrics.ts";
 import {
   computeScorecard,
@@ -44,6 +51,8 @@ import {
   collectConnectionSecrets,
 } from "./connection-resolver.ts";
 import type { ProxySessionManager } from "./proxy-session.ts";
+import { resolveTestSetForRunPlan } from "./test-set-resolver.ts";
+import type { TestSetService } from "./test-set-service.ts";
 
 const IDEMPOTENCY_TTL_MS = 10 * 60_000;
 const DEFAULT_RUN_BUDGET = {
@@ -51,6 +60,73 @@ const DEFAULT_RUN_BUDGET = {
   maxTokens: 500_000,
   timeoutMs: 300_000,
 } as const;
+
+const SCHEMA_DEFAULT_KEYS = [
+  "preset",
+  "protocols",
+  "crossProtocolMatrix",
+  "drivers",
+  "concurrency",
+] as const;
+
+function isUnchangedSchemaDefault(key: string, value: unknown): boolean {
+  switch (key) {
+    case "preset":
+      return value === "standard";
+    case "protocols":
+      return (
+        Array.isArray(value) && value.length === 1 && value[0] === "openai-chat"
+      );
+    case "crossProtocolMatrix":
+      return value === false;
+    case "drivers":
+      return Array.isArray(value) && value.length === 1 && value[0] === "raw";
+    case "rubric":
+      return value === "relay-production";
+    case "traceMode":
+      return value === "compact";
+    case "flakeRetries":
+      return value === 0;
+    case "concurrency":
+      return value === 3;
+    case "budget":
+      return (
+        Boolean(value) &&
+        typeof value === "object" &&
+        !Array.isArray(value) &&
+        (value as Record<string, unknown>).maxUsd ===
+          DEFAULT_RUN_BUDGET.maxUsd &&
+        (value as Record<string, unknown>).maxTokens ===
+          DEFAULT_RUN_BUDGET.maxTokens &&
+        (value as Record<string, unknown>).timeoutMs ===
+          DEFAULT_RUN_BUDGET.timeoutMs
+      );
+    default:
+      return false;
+  }
+}
+
+/**
+ * Infers which keys a programmatic caller explicitly supplied when `opts.explicitKeys`
+ * is omitted. If the caller already ran `RunPlanInputSchema.parse(...)`, all schema-default
+ * keys are present; unchanged schema defaults are excluded so TestSet `defaults.*` still apply.
+ */
+function inferExplicitKeys(
+  rawInput: unknown,
+  explicitKeys?: ReadonlySet<string>,
+): ReadonlySet<string> | undefined {
+  if (explicitKeys) return explicitKeys;
+  if (!rawInput || typeof rawInput !== "object" || Array.isArray(rawInput)) {
+    return undefined;
+  }
+  const rec = rawInput as Record<string, unknown>;
+  const keys = Object.keys(rec);
+  const looksPreParsed = SCHEMA_DEFAULT_KEYS.every((k) => k in rec);
+  if (!looksPreParsed) {
+    return new Set(keys);
+  }
+  return new Set(keys.filter((k) => !isUnchangedSchemaDefault(k, rec[k])));
+}
 
 export interface RunHandle {
   readonly runId: string;
@@ -74,10 +150,12 @@ export interface RunOrchestratorOptions {
   readonly store: RelayStore;
   readonly connectionResolver: ConnectionResolver;
   readonly proxySession: ProxySessionManager;
+  readonly testSetService: TestSetService;
   readonly driverRegistry: DriverRegistry;
   readonly fingerprintRegistry: FingerprintProfileRegistry;
   readonly sandboxesDir: string;
   readonly allowEnvRefs: boolean;
+  readonly allowCustomSandbox?: boolean;
 }
 
 function canonicalJson(value: unknown): string {
@@ -125,10 +203,12 @@ export class RunOrchestrator {
   private readonly store: RelayStore;
   private readonly connectionResolver: ConnectionResolver;
   private readonly proxySession: ProxySessionManager;
+  private readonly testSetService: TestSetService;
   private readonly driverRegistry: DriverRegistry;
   private readonly fingerprintRegistry: FingerprintProfileRegistry;
   private readonly sandboxesDir: string;
   private readonly allowEnvRefs: boolean;
+  private readonly allowCustomSandbox: boolean;
 
   private readonly activeRuns = new Map<string, RunHandle>();
   private readonly idempotencyMap = new Map<string, IdempotencyEntry>();
@@ -137,14 +217,25 @@ export class RunOrchestrator {
     this.store = options.store;
     this.connectionResolver = options.connectionResolver;
     this.proxySession = options.proxySession;
+    this.testSetService = options.testSetService;
     this.driverRegistry = options.driverRegistry;
     this.fingerprintRegistry = options.fingerprintRegistry;
     this.sandboxesDir = options.sandboxesDir;
     this.allowEnvRefs = options.allowEnvRefs;
+    this.allowCustomSandbox = options.allowCustomSandbox ?? false;
   }
 
-  async plan(rawInput: RunPlanInput): Promise<PlannedRun> {
-    const input = RunPlanInputSchema.parse(rawInput);
+  async plan(
+    rawInput: RunPlanInput,
+    opts?: { explicitKeys?: ReadonlySet<string> },
+  ): Promise<PlannedRun> {
+    const rawKeys = inferExplicitKeys(rawInput, opts?.explicitKeys);
+    const parsed = RunPlanInputSchema.parse(rawInput);
+    const { plan: input } = resolveTestSetForRunPlan(
+      parsed,
+      this.testSetService,
+      rawKeys,
+    );
     const label =
       input.targetName ??
       (input.baseUrl ? new URL(input.baseUrl).host : "ad-hoc");
@@ -153,17 +244,18 @@ export class RunOrchestrator {
 
   async startRun(
     rawInput: RunPlanInput,
-    opts?: { allowEnvRefs?: boolean },
+    opts?: { allowEnvRefs?: boolean; explicitKeys?: ReadonlySet<string> },
   ): Promise<RunHandle> {
-    const input = RunPlanInputSchema.parse(rawInput);
+    const rawKeys = inferExplicitKeys(rawInput, opts?.explicitKeys);
+    const parsed = RunPlanInputSchema.parse(rawInput);
     this.sweepIdempotencyCache();
 
-    // Synchronous promise-level idempotency deduplication within 10-minute window
-    // with canonical SHA-256 payload equivalence verification (409 on mismatch).
+    // Synchronous promise-level idempotency deduplication BEFORE resolving TestSet
+    // snapshot so retries after TestSet edits still hit the original run cleanly.
     const effectiveAllowEnvRefs = opts?.allowEnvRefs ?? this.allowEnvRefs;
-    const idemKey = input.idempotencyKey;
+    const idemKey = parsed.idempotencyKey;
     const payloadHash = idemKey
-      ? computeIdempotencyPayloadHash(input, {
+      ? computeIdempotencyPayloadHash(parsed, {
           allowEnvRefs: effectiveAllowEnvRefs,
         })
       : undefined;
@@ -189,8 +281,15 @@ export class RunOrchestrator {
       }
     }
 
+    const { plan: input, snapshot } = resolveTestSetForRunPlan(
+      parsed,
+      this.testSetService,
+      rawKeys,
+    );
+
     const startPromise = this.launchNewRun(input, {
       allowEnvRefs: effectiveAllowEnvRefs,
+      snapshot,
     });
     if (idemKey && payloadHash) {
       const entry: IdempotencyEntry = {
@@ -265,7 +364,7 @@ export class RunOrchestrator {
 
   private async launchNewRun(
     input: RunPlanInput,
-    opts?: { allowEnvRefs?: boolean },
+    opts?: { allowEnvRefs?: boolean; snapshot?: TestSetSnapshot },
   ): Promise<RunHandle> {
     // Reserve concurrency slot synchronously BEFORE any await to eliminate race window
     this.proxySession.tryReserveSlot(
@@ -305,6 +404,17 @@ export class RunOrchestrator {
         scenarios:
           safeConfig.scenarios &&
           redactUnknownValue(safeConfig.scenarios, knownSecrets),
+        ...(safeConfig.testSet
+          ? { testSet: redactUnknownValue(safeConfig.testSet, knownSecrets) }
+          : {}),
+        ...(safeConfig.testSetSnapshot
+          ? {
+              testSetSnapshot: redactUnknownValue(
+                safeConfig.testSetSnapshot,
+                knownSecrets,
+              ),
+            }
+          : {}),
         ...(safeConfig.baseUrl
           ? { baseUrl: redactUrl(safeConfig.baseUrl, knownSecrets) }
           : {}),
@@ -323,11 +433,15 @@ export class RunOrchestrator {
           : {}),
       };
 
+      const snapshot = opts?.snapshot ?? input.testSetSnapshot;
       this.store.createRun({
         id: runId,
         targetId: conn.targetId,
         targetName: conn.targetName,
         config: redactedConfig,
+        testSetId: snapshot?.id,
+        testSetName: snapshot?.name,
+        testSetVersion: snapshot?.version,
         budgetLimitUsd: budgetCfg.maxUsd,
         caseTotal: caseDefs.length,
         scorecard: emptyScorecard(),
@@ -375,6 +489,7 @@ export class RunOrchestrator {
       const donePromise = (async (): Promise<RunSummary> => {
         const results: CaseResult[] = [];
         const fingerprintReports: FingerprintReport[] = [];
+        const judgeTotals = { costUsd: 0, inputTokens: 0, outputTokens: 0 };
         let caseSeq = 0;
         let finalized = false;
         let finalizedSummary: RunSummary | undefined;
@@ -382,6 +497,7 @@ export class RunOrchestrator {
         const finalizeAndEmit = (finalization: {
           status: RunStatus;
           scorecard?: Scorecard;
+          evaluation?: EvaluationReport;
           gatePassed: boolean;
           gateFailures: string[];
           gateFailureCodes: string[];
@@ -402,7 +518,11 @@ export class RunOrchestrator {
           const scorecard =
             finalization.scorecard ??
             computeScorecard(results, fingerprintReports, rubric);
-          const summaryMetrics = computeRunSummaryMetrics(results, budgetSnap);
+          const summaryMetrics = computeRunSummaryMetrics(
+            results,
+            budgetSnap,
+            judgeTotals,
+          );
 
           this.store.finalizeRun({
             id: runId,
@@ -418,6 +538,7 @@ export class RunOrchestrator {
             caseFlaky: results.filter((c) => c.status === "flaky").length,
             scorecard,
             fingerprintReports,
+            evaluation: finalization.evaluation,
             gatePassed: finalization.gatePassed,
             gateFailures: finalization.gateFailures,
             gateFailureCodes: finalization.gateFailureCodes,
@@ -452,6 +573,17 @@ export class RunOrchestrator {
             type: "run.started",
             totalCases: caseDefs.length,
             targetName: conn.targetName,
+            budgetLimitUsd: budgetCfg.maxUsd,
+            ...(input.testSetName ? { testSetName: input.testSetName } : {}),
+            plannedCases: caseDefs.map((d) => ({
+              caseId: d.caseId,
+              suiteId: d.suiteId,
+              protocol: d.protocol,
+              driver: d.driver,
+              model: d.model,
+              title: d.title,
+              ...(d.totalSteps ? { totalSteps: d.totalSteps } : {}),
+            })),
           });
 
           let cursor = 0;
@@ -482,6 +614,17 @@ export class RunOrchestrator {
                   sandboxesDir: this.sandboxesDir,
                   store: this.store,
                   proxySession: this.proxySession,
+                  connectionResolver: this.connectionResolver,
+                  allowEnvRefs: opts?.allowEnvRefs ?? this.allowEnvRefs,
+                  allowCustomSandbox: this.allowCustomSandbox,
+                  onJudgeUsage: (usd, usage, judgeProtocol) => {
+                    judgeTotals.costUsd += usd;
+                    judgeTotals.inputTokens += effectiveInputTokens(
+                      usage,
+                      judgeProtocol,
+                    );
+                    judgeTotals.outputTokens += effectiveOutputTokens(usage);
+                  },
                   driverRegistry: this.driverRegistry,
                   fingerprintRegistry: this.fingerprintRegistry,
                   budgetGuard,
@@ -536,6 +679,47 @@ export class RunOrchestrator {
             input.qualityGate,
           );
 
+          let evaluation: EvaluationReport | undefined;
+          const gateFailures = [...gateEval.failures];
+          const gateFailureCodes: string[] = [...gateEval.failureCodes];
+          let gatePassed = gateEval.passed;
+
+          if (snapshot) {
+            const baselineName = snapshot.definition.standard?.baselineName;
+            const baselineRec = baselineName
+              ? this.store.getBaseline(baselineName)
+              : null;
+            const baselineDetail = baselineRec
+              ? this.store.getRunDetail(baselineRec.runId)
+              : null;
+            const summaryMetricsPreview = computeRunSummaryMetrics(
+              results,
+              budgetGuard.snapshot(),
+              judgeTotals,
+            );
+            evaluation = evaluateTestSetStandard({
+              snapshot,
+              cases: results,
+              summaryMetrics: summaryMetricsPreview,
+              scorecard,
+              fingerprintReports,
+              baselineDetail,
+              baselineName,
+            });
+            if (evaluation.verdict === "fail") {
+              gatePassed = false;
+              gateFailureCodes.push("TESTSET_STANDARD_FAILED");
+              const failedMsgs = evaluation.ruleResults
+                .filter((r) => r.status === "fail")
+                .map((r) => r.message);
+              if (failedMsgs.length > 0) {
+                gateFailures.push(...failedMsgs);
+              } else {
+                gateFailures.push(evaluation.summary);
+              }
+            }
+          }
+
           let finalStatus: RunStatus = "completed";
           let errorMessage: string | undefined;
           if (budgetGuard.isExceeded()) {
@@ -557,9 +741,10 @@ export class RunOrchestrator {
           return finalizeAndEmit({
             status: finalStatus,
             scorecard,
-            gatePassed: gateEval.passed && finalStatus === "completed",
-            gateFailures: gateEval.failures,
-            gateFailureCodes: gateEval.failureCodes,
+            evaluation,
+            gatePassed: gatePassed && finalStatus === "completed",
+            gateFailures,
+            gateFailureCodes,
             errorMessage,
           });
         } catch (fatalErr) {

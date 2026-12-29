@@ -6,7 +6,10 @@ import {
   type DriverAvailability,
   type OptionalModuleLoader,
 } from "@llmcheck/drivers";
-import { FingerprintProfileRegistry } from "@llmcheck/fingerprint";
+import {
+  FingerprintProfileRegistry,
+  type CalibrationProgressEvent,
+} from "@llmcheck/fingerprint";
 import {
   extractUsageFromWires,
   setDefaultTokenizersDir,
@@ -46,11 +49,20 @@ import {
   type StandardRubric,
   type TargetCreateInput,
   type TargetSummary,
+  type TestSetCreateInput,
+  type TestSetImportInput,
+  type TestSetRecord,
+  type TestSetSummary,
+  type TestSetUpdateInput,
   type WireExchange,
 } from "@llmcheck/spec";
 import { STANDARD_RUBRICS, TEST_SPEC_CATALOG } from "@llmcheck/suites";
 import { WireAuditProxy, buildRedactedCurl } from "@llmcheck/wire-proxy";
 import { diffRunDetails } from "./scoring/scorecard.ts";
+import type {
+  CalibrationJobRecord,
+  CalibrationJobStreamEvent,
+} from "./services/calibration-job-manager.ts";
 import { ConnectionResolver } from "./services/connection-resolver.ts";
 import {
   type DetectorCheckParams,
@@ -63,10 +75,15 @@ import {
   RunOrchestrator,
 } from "./services/run-orchestrator.ts";
 import { TargetService } from "./services/target-service.ts";
+import {
+  TestSetService,
+  type TestSetValidationReport,
+} from "./services/test-set-service.ts";
 import { SqliteStore } from "./storage.ts";
 import type {
   AlertDeliveryRecord,
   CreateMonitorOptions,
+  ListTestSetsFilter,
   SqliteStoreOptions,
 } from "./storage/interfaces.ts";
 
@@ -79,7 +96,9 @@ export interface EngineRuntimeInfo {
   readonly dataDir: string;
   readonly sandboxesDir: string;
   readonly targetCount: number;
+  readonly testSetCount: number;
   readonly fingerprintProfileCount: number;
+  readonly customSandboxEnabled: boolean;
 }
 
 export interface RelayAuditEngineOptions {
@@ -90,6 +109,7 @@ export interface RelayAuditEngineOptions {
   readonly blockPrivateNetwork?: boolean;
   readonly allowEnvRefs?: boolean;
   readonly allowStoredEnvRefs?: boolean;
+  readonly allowCustomSandbox?: boolean;
   readonly envPrefixAllowlist?: readonly string[];
   readonly onMonitorChange?: () => void;
 }
@@ -122,10 +142,12 @@ export class RelayAuditEngine {
   readonly driverRegistry: DriverRegistry;
   readonly fingerprintRegistry: FingerprintProfileRegistry;
   readonly sandboxesDir: string;
+  private readonly customSandboxEnabled: boolean;
 
   private readonly monitorChangeListeners = new Set<() => void>();
   private readonly proxySession: ProxySessionManager;
   private readonly targetService: TargetService;
+  private readonly testSetService: TestSetService;
   private readonly runOrchestrator: RunOrchestrator;
   private readonly detectorService: DetectorService;
   private readonly monitorService: MonitorService;
@@ -177,14 +199,22 @@ export class RelayAuditEngine {
       onTargetDeleted: () => this.notifyMonitorChange(),
     });
 
+    this.testSetService = new TestSetService(this.store);
+
+    this.customSandboxEnabled =
+      options.allowCustomSandbox ??
+      process.env.LLMCHECK_ALLOW_CUSTOM_SANDBOX === "1";
+
     this.runOrchestrator = new RunOrchestrator({
       store: this.store,
       connectionResolver,
       proxySession: this.proxySession,
+      testSetService: this.testSetService,
       driverRegistry: this.driverRegistry,
       fingerprintRegistry: this.fingerprintRegistry,
       sandboxesDir: this.sandboxesDir,
       allowEnvRefs,
+      allowCustomSandbox: this.customSandboxEnabled,
     });
 
     this.detectorService = new DetectorService({
@@ -225,8 +255,66 @@ export class RelayAuditEngine {
       dataDir: this.store.dataDir,
       sandboxesDir: this.sandboxesDir,
       targetCount: this.store.listTargets().length,
+      testSetCount: this.store.listTestSets().length,
       fingerprintProfileCount: this.fingerprintRegistry.list().length,
+      customSandboxEnabled: this.customSandboxEnabled,
     };
+  }
+
+  // -------------------- CUSTOM TEST SETS --------------------
+
+  listTestSets(
+    filter?: ListTestSetsFilter & { includeTemplates?: boolean },
+  ): TestSetRecord[] {
+    return this.testSetService.list(filter);
+  }
+
+  listTestSetSummaries(
+    filter?: ListTestSetsFilter & { includeTemplates?: boolean },
+  ): TestSetSummary[] {
+    return this.testSetService.listSummaries(filter);
+  }
+
+  getTestSet(idOrName: string): TestSetRecord | null {
+    return this.testSetService.get(idOrName);
+  }
+
+  createTestSet(input: TestSetCreateInput): TestSetRecord {
+    return this.testSetService.create(input);
+  }
+
+  updateTestSet(idOrName: string, patch: TestSetUpdateInput): TestSetRecord {
+    return this.testSetService.update(idOrName, patch);
+  }
+
+  deleteTestSet(idOrName: string): boolean {
+    return this.testSetService.delete(idOrName);
+  }
+
+  cloneTestSet(
+    idOrName: string,
+    opts?: { name?: string; title?: string },
+  ): TestSetRecord {
+    return this.testSetService.clone(idOrName, opts);
+  }
+
+  validateTestSet(candidate: unknown): TestSetValidationReport {
+    return this.testSetService.validate(candidate);
+  }
+
+  importTestSet(input: TestSetImportInput): {
+    record: TestSetRecord;
+    importedCasesCount: number;
+    created: boolean;
+  } {
+    return this.testSetService.import(input);
+  }
+
+  exportTestSet(
+    idOrName: string,
+    format: "yaml" | "json" = "yaml",
+  ): { content: string; contentType: string; filename: string } {
+    return this.testSetService.export(idOrName, format);
   }
 
   // -------------------- TARGETS & DRIVERS --------------------
@@ -285,9 +373,47 @@ export class RelayAuditEngine {
 
   calibrateFingerprint(
     input: CalibrateInput,
-    opts?: { allowEnvRefs?: boolean; signal?: AbortSignal },
+    opts?: {
+      allowEnvRefs?: boolean;
+      signal?: AbortSignal;
+      onProgress?: (event: CalibrationProgressEvent) => void;
+    },
   ): Promise<ModelFingerprintProfile> {
     return this.detectorService.calibrateFingerprint(input, opts);
+  }
+
+  startCalibrationJob(
+    input: CalibrateInput,
+    opts?: { allowEnvRefs?: boolean },
+  ): CalibrationJobRecord {
+    return this.detectorService.startCalibrationJob(input, opts);
+  }
+
+  listCalibrationJobs(): CalibrationJobRecord[] {
+    return this.detectorService.listCalibrationJobs();
+  }
+
+  getCalibrationJob(id: string): CalibrationJobRecord | undefined {
+    return this.detectorService.getCalibrationJob(id);
+  }
+
+  subscribeCalibrationJob(
+    id: string,
+    listener: (ev: CalibrationJobStreamEvent) => void,
+  ): (() => void) | null {
+    return this.detectorService.subscribeCalibrationJob(id, listener);
+  }
+
+  cancelCalibrationJob(id: string): CalibrationJobRecord | undefined {
+    return this.detectorService.cancelCalibrationJob(id);
+  }
+
+  deleteCalibrationJob(id: string): boolean {
+    return this.detectorService.deleteCalibrationJob(id);
+  }
+
+  clearCalibrationJobs(): number {
+    return this.detectorService.clearCalibrationJobs();
   }
 
   getDetectorBankStatus(): DetectorBankStatus {
@@ -348,13 +474,16 @@ export class RelayAuditEngine {
 
   // -------------------- PLAN, RUNS, WIRES & ARTIFACTS --------------------
 
-  plan(rawInput: RunPlanInput): Promise<PlannedRun> {
-    return this.runOrchestrator.plan(rawInput);
+  plan(
+    rawInput: RunPlanInput,
+    opts?: { explicitKeys?: ReadonlySet<string> },
+  ): Promise<PlannedRun> {
+    return this.runOrchestrator.plan(rawInput, opts);
   }
 
   startRun(
     rawInput: RunPlanInput,
-    opts?: { allowEnvRefs?: boolean },
+    opts?: { allowEnvRefs?: boolean; explicitKeys?: ReadonlySet<string> },
   ): Promise<RunHandle> {
     return this.runOrchestrator.startRun(rawInput, opts);
   }
@@ -523,6 +652,7 @@ export class RelayAuditEngine {
     if (!this.disposePromise) {
       this.disposePromise = (async () => {
         this.monitorService.beginShutdown();
+        await this.detectorService.dispose();
         await this.runOrchestrator.cancelAllActive("Engine shutting down");
         await this.monitorService.waitForActiveTicks();
         await this.monitorService.drainAlerts();

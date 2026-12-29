@@ -1,4 +1,5 @@
 import type {
+  AiJudgeRef,
   AssertionResult,
   AuthScheme,
   CaseStatus,
@@ -18,6 +19,7 @@ import type {
 } from "@llmcheck/spec";
 import type { AgentStepRecord, DriverRegistry } from "@llmcheck/drivers";
 import type { FingerprintProfileRegistry } from "@llmcheck/fingerprint";
+import type { ResolvedJudgeEndpoint } from "./evaluators/ai-review.ts";
 
 export const PRESET_SUITES: Record<PresetId, readonly SuiteId[]> = {
   smoke: ["protocol"],
@@ -73,8 +75,19 @@ export interface SuiteExecutionContext {
   readonly driverRegistry: DriverRegistry;
   readonly fingerprintRegistry: FingerprintProfileRegistry;
   readonly signal: AbortSignal;
-  readonly onStep?: (step: AgentStepRecord) => void;
+  readonly onStep?: (
+    step: Omit<AgentStepRecord, "usage"> & { readonly usage?: UsageMetrics },
+  ) => void;
   readonly recordUsage?: (model: string, usage: UsageMetrics) => void;
+  readonly recordJudgeUsage?: (
+    model: string,
+    usage: UsageMetrics,
+    protocol?: ProtocolId,
+  ) => void;
+  readonly resolveJudgeEndpoint?: (
+    ref: AiJudgeRef,
+  ) => Promise<ResolvedJudgeEndpoint>;
+  readonly allowCustomSandbox?: boolean;
   readonly saveImage?: (bytes: Uint8Array) => string;
   readonly saveArtifact?: (artifact: CaseTrajectoryArtifact) => void;
   readonly getWireExchanges: () => WireExchange[];
@@ -108,6 +121,17 @@ export interface SuiteCaseDefinition {
   readonly estimatedTokens: number;
   readonly totalSteps?: number;
   readonly estimatedOutputTokens?: number;
+  /**
+   * Optional per-case proxy output token cap override:
+   * - `number`: override run-level `modelParams.maxTokens` cap for this case
+   * - `null`: disable proxy output token clamping for this case (e.g. thinking-enabled variant)
+   * - `undefined`: inherit run-level `modelParams.maxTokens` policy
+   */
+  readonly maxOutputTokens?: number | null;
+  readonly probeId?: string;
+  readonly required?: boolean;
+  readonly weight?: number;
+  readonly tags?: readonly string[];
   readonly run: (ctx: SuiteExecutionContext) => Promise<SuiteCaseOutcome>;
 }
 

@@ -6,7 +6,9 @@ import { runInteractiveWizard } from "./wizard.ts";
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const isJson = args.includes("--json");
-  const engine = new RelayAuditEngine();
+  const engine = new RelayAuditEngine({
+    allowCustomSandbox: process.env.LLMCHECK_ALLOW_CUSTOM_SANDBOX !== "0",
+  });
   const ac = new AbortController();
 
   const onSignal = () => {

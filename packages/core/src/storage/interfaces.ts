@@ -3,6 +3,7 @@ import type {
   CaseResult,
   CaseTrajectoryArtifact,
   EconomicsMetrics,
+  EvaluationReport,
   FingerprintReport,
   LatencyDistribution,
   ModelFingerprintProfile,
@@ -20,6 +21,9 @@ import type {
   StandardRubric,
   TargetCreateInput,
   TargetRecord,
+  TestSetCreateInput,
+  TestSetRecord,
+  TestSetUpdateInput,
   TraceMode,
   WireExchange,
 } from "@llmcheck/spec";
@@ -34,6 +38,9 @@ export interface CreateRunParams {
   readonly targetId: string | null;
   readonly targetName: string;
   readonly config: Omit<RunPlanInput, "apiKey">;
+  readonly testSetId?: string;
+  readonly testSetName?: string;
+  readonly testSetVersion?: number;
   readonly budgetLimitUsd: number;
   readonly caseTotal: number;
   readonly scorecard: Scorecard;
@@ -54,6 +61,7 @@ export interface FinalizeRunParams {
   readonly caseFlaky?: number;
   readonly scorecard: Scorecard;
   readonly fingerprintReports: FingerprintReport[];
+  readonly evaluation?: EvaluationReport;
   readonly gatePassed: boolean;
   readonly gateFailures: string[];
   readonly gateFailureCodes?: string[];
@@ -145,6 +153,21 @@ export interface FingerprintRepository {
   listFingerprintProfiles(): ModelFingerprintProfile[];
 }
 
+export interface ListTestSetsFilter {
+  readonly tag?: string;
+  readonly q?: string;
+}
+
+export interface TestSetRepository {
+  createTestSet(input: TestSetCreateInput): TestSetRecord;
+  updateTestSet(idOrName: string, patch: TestSetUpdateInput): TestSetRecord;
+  getTestSetById(id: string): TestSetRecord | null;
+  getTestSetByName(name: string): TestSetRecord | null;
+  getTestSet(idOrName: string): TestSetRecord | null;
+  listTestSets(filter?: ListTestSetsFilter): TestSetRecord[];
+  deleteTestSet(idOrName: string): boolean;
+}
+
 export interface BaselineRepository {
   setBaseline(record: BaselineRecord): BaselineRecord;
   getBaseline(name: string): BaselineRecord | null;
@@ -182,6 +205,7 @@ export interface RelayStore
     MonitorRepository,
     FingerprintRepository,
     BaselineRepository,
+    TestSetRepository,
     Pick<
       LogArtifactStore,
       | "wiresDir"

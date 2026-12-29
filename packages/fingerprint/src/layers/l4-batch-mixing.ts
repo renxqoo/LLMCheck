@@ -1,3 +1,4 @@
+import { sendWithReasoningRetry } from "../probe-utils.ts";
 import { permutationTestJsd } from "../stats.ts";
 import type { FingerprintLayerContext } from "./context.ts";
 
@@ -33,15 +34,22 @@ export async function runBatchMixingAudit(
   const deterministicPrompt =
     "Respond with exactly one word naming the chemical symbol for Gold. No punctuation.";
 
+  let batchMaxTokens = 256;
   for (let i = 0; i < options.batchConsistencyRuns; i++) {
     if (options.signal?.aborted) break;
-    const resp = await send({
-      protocol: options.protocol,
-      model: options.claimedModel,
-      messages: [{ role: "user", content: deterministicPrompt }],
-      maxTokens: 256,
-      temperature: 0,
-    });
+    const { response: resp, effectiveMaxTokens } = await sendWithReasoningRetry(
+      send,
+      {
+        protocol: options.protocol,
+        model: options.claimedModel,
+        messages: [{ role: "user", content: deterministicPrompt }],
+        maxTokens: batchMaxTokens,
+        temperature: 0,
+      },
+      1024,
+      options.signal,
+    );
+    batchMaxTokens = effectiveMaxTokens;
     if (resp.ok) {
       batchAnswers.push(resp.text.trim());
       if (resp.echoedModel) batchModels.add(resp.echoedModel);

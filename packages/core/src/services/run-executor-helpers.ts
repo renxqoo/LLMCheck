@@ -9,12 +9,13 @@ import type { RunHandle } from "./run-orchestrator.ts";
 export interface RunStarter {
   startRun(
     rawInput: RunPlanInput,
-    opts?: { allowEnvRefs?: boolean },
+    opts?: { allowEnvRefs?: boolean; explicitKeys?: ReadonlySet<string> },
   ): Promise<RunHandle>;
 }
 
 export interface StreamRunOptions {
   readonly allowEnvRefs?: boolean;
+  readonly explicitKeys?: ReadonlySet<string>;
   readonly signal?: AbortSignal;
   readonly onEvent?: (event: RunEvent, handle: RunHandle) => void;
   readonly onComplete?: (summary: RunSummary) => void;
@@ -42,6 +43,7 @@ export async function streamRunToCompletion(
 
   const handle = await engine.startRun(input, {
     allowEnvRefs: opts.allowEnvRefs,
+    explicitKeys: opts.explicitKeys,
   });
 
   const onAbort = () => {

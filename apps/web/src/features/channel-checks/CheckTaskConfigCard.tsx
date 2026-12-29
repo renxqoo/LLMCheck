@@ -7,10 +7,12 @@ import {
   type CursorDriver,
   type CursorTemplate,
   type ProtocolId,
+  type TestSetSummary,
 } from "@llmcheck/spec";
 import type { DriverStatusItem } from "../../api/index.ts";
 import { formatProtocolLabel, useI18n } from "../../shared/i18n/index.tsx";
 import { Icons, PillSwitch } from "../../shared/ui/index.ts";
+import { localizeTemplateMeta } from "../testsets/testSetHelpers.ts";
 import {
   AGENT_LIST,
   AGENT_NAMES,
@@ -22,10 +24,13 @@ import {
   MIN_CHECK_ROUNDS,
   MIN_CHECK_STEPS,
   MIN_CHECK_USD,
+  type ChannelCheckValidationIssue,
 } from "./validation.ts";
 
 interface CheckTaskConfigCardProps {
   drivers: DriverStatusItem[];
+  testSets?: TestSetSummary[];
+  testSetName?: string;
   level: ChannelCheckInput["level"];
   levelLabels: Readonly<Record<ChannelCheckInput["level"], string>>;
   protocols: ProtocolId[];
@@ -37,8 +42,10 @@ interface CheckTaskConfigCardProps {
   includePromptCache: boolean;
   totalRuns: number;
   valid: boolean;
+  issues?: readonly ChannelCheckValidationIssue[];
   estimate: string;
   onSelectLevel: (level: ChannelCheckInput["level"]) => void;
+  onSelectTestSet?: (name: string) => void;
   onToggleProtocol: (protocol: ProtocolId) => void;
   onToggleTask: (task: CursorTemplate) => void;
   onToggleAgent: (agent: CursorDriver) => void;
@@ -52,6 +59,8 @@ interface CheckTaskConfigCardProps {
 
 export function CheckTaskConfigCard({
   drivers,
+  testSets = [],
+  testSetName = "",
   level,
   levelLabels,
   protocols,
@@ -63,8 +72,10 @@ export function CheckTaskConfigCard({
   includePromptCache,
   totalRuns,
   valid,
+  issues = [],
   estimate,
   onSelectLevel,
+  onSelectTestSet,
   onToggleProtocol,
   onToggleTask,
   onToggleAgent,
@@ -77,6 +88,8 @@ export function CheckTaskConfigCard({
 }: CheckTaskConfigCardProps) {
   const { locale, t } = useI18n();
   const agentOnly = level === "agent";
+  const usingCustomTestSet = Boolean(testSetName.trim());
+  const selectedTestSet = testSets.find((ts) => ts.name === testSetName);
 
   const levelDesc: Record<ChannelCheckInput["level"], string> = {
     quick: t(
@@ -111,22 +124,86 @@ export function CheckTaskConfigCard({
         </div>
       </div>
 
-      <div className="chip-group">
-        {LEVEL_KEYS.map((k) => (
-          <button
-            type="button"
-            className={`chip ${level === k ? "selected" : ""}`}
-            key={k}
-            aria-pressed={level === k}
-            onClick={() => onSelectLevel(k)}
+      {testSets.length > 0 && onSelectTestSet && (
+        <label className="field mb-md">
+          <span>
+            {t(
+              "使用自定义测试集作为渠道验收标准（可选）",
+              "Use Custom TestSet as Acceptance Standard (optional)",
+            )}
+          </span>
+          <select
+            value={testSetName}
+            onChange={(e) => onSelectTestSet(e.target.value)}
           >
-            {levelLabels[k]}
-          </button>
-        ))}
-      </div>
-      <p className="muted mt-xxs mb-md">{levelDesc[level]}</p>
+            <option value="">
+              {t(
+                "按内置验收档位运行（默认）",
+                "Use Built-in Acceptance Levels (Default)",
+              )}
+            </option>
+            {testSets.map((ts) => {
+              const displayTitle = ts.isTemplate
+                ? localizeTemplateMeta(
+                    ts.name,
+                    ts.title,
+                    ts.description,
+                    locale,
+                  ).title
+                : ts.title;
+              return (
+                <option key={ts.id} value={ts.name}>
+                  {ts.isTemplate
+                    ? t("[模板] ", "[Template] ")
+                    : `[v${ts.version}] `}
+                  {displayTitle} ({ts.name} · {ts.probeCount}P/{ts.caseCount}C/
+                  {ts.ruleCount}R)
+                </option>
+              );
+            })}
+          </select>
+        </label>
+      )}
 
-      {!agentOnly && (
+      {usingCustomTestSet && selectedTestSet && (
+        <div className="inset-tile stack-xs mb-md">
+          <div className="row-between row-wrap gap-xs">
+            <strong>{selectedTestSet.title}</strong>
+            <span className="pill mono">
+              {selectedTestSet.isTemplate
+                ? t("模板", "TPL")
+                : `v${selectedTestSet.version}`}
+            </span>
+          </div>
+          <div className="text-xs muted">
+            {t(
+              `将按该测试集执行（${selectedTestSet.caseCount} 用例 · ${selectedTestSet.probeCount} 探针 · ${selectedTestSet.ruleCount} 规则），按下方轮数重复横向对比各渠道；下方单轮预算仅作本次批次上限覆写。`,
+              `Runs this TestSet (${selectedTestSet.caseCount} cases · ${selectedTestSet.probeCount} probes · ${selectedTestSet.ruleCount} rules) across rounds. Per-run budget below overrides the cap for this batch.`,
+            )}
+          </div>
+        </div>
+      )}
+
+      {!usingCustomTestSet && (
+        <>
+          <div className="chip-group">
+            {LEVEL_KEYS.map((k) => (
+              <button
+                type="button"
+                className={`chip ${level === k ? "selected" : ""}`}
+                key={k}
+                aria-pressed={level === k}
+                onClick={() => onSelectLevel(k)}
+              >
+                {levelLabels[k]}
+              </button>
+            ))}
+          </div>
+          <p className="muted mt-xxs mb-md">{levelDesc[level]}</p>
+        </>
+      )}
+
+      {!usingCustomTestSet && !agentOnly && (
         <>
           <div className="section-label">
             <span>{t("测试协议", "Protocols")}</span>
@@ -160,61 +237,81 @@ export function CheckTaskConfigCard({
         </>
       )}
 
-      <div className="section-label">
-        <span>{t("多步骤 Agent 任务", "Multi-Step Agent Tasks")}</span>
-        <span className="section-hint">
-          Codex/Pi → Responses · Claude → Messages
-        </span>
-      </div>
-      <div className="chip-group">
-        {CursorTemplateSchema.options.map((taskId) => (
-          <button
-            type="button"
-            className={`chip ${tasks.includes(taskId) ? "selected" : ""}`}
-            key={taskId}
-            aria-pressed={tasks.includes(taskId)}
-            disabled={tasks.length === 1 && tasks[0] === taskId}
-            onClick={() => onToggleTask(taskId)}
-          >
-            {taskId === "inventory-sum"
-              ? t("库存汇总", "Inventory Sum")
-              : t("逐页查询", "Cursor Chain")}
-          </button>
-        ))}
-      </div>
-      <div className="chip-group">
-        {AGENT_LIST.map((id) => {
-          const available = drivers.some((a) => a.id === id && a.available);
-          return (
-            <button
-              key={id}
-              type="button"
-              title={CURSOR_PROTOCOL[id]}
-              disabled={!available}
-              aria-pressed={agents.includes(id)}
-              className={`chip ${agents.includes(id) ? "selected" : ""}`}
-              onClick={() => onToggleAgent(id)}
-            >
-              <span className={`status-dot ${available ? "ok" : "neutral"}`} />
-              {AGENT_NAMES[id]}
-              {available ? "" : t(" · 未安装", " · Not installed")}
-            </button>
-          );
-        })}
-      </div>
+      {!usingCustomTestSet && (
+        <>
+          <div className="section-label">
+            <span>{t("多步骤 Agent 任务", "Multi-Step Agent Tasks")}</span>
+            <span className="section-hint">
+              {agents.length === 0
+                ? t(
+                    "选择下方任一 Agent SDK 后启用",
+                    "Select an Agent SDK below to enable",
+                  )
+                : "Codex/Pi → Responses · Claude → Messages"}
+            </span>
+          </div>
+          <div className="chip-group">
+            {CursorTemplateSchema.options.map((taskId) => {
+              const noAgent = agents.length === 0;
+              return (
+                <button
+                  type="button"
+                  className={`chip ${!noAgent && tasks.includes(taskId) ? "selected" : ""}`}
+                  key={taskId}
+                  aria-pressed={!noAgent && tasks.includes(taskId)}
+                  disabled={
+                    noAgent || (tasks.length === 1 && tasks[0] === taskId)
+                  }
+                  onClick={() => onToggleTask(taskId)}
+                >
+                  {taskId === "inventory-sum"
+                    ? t("库存汇总", "Inventory Sum")
+                    : t("逐页查询", "Cursor Chain")}
+                </button>
+              );
+            })}
+          </div>
+          <div className="chip-group">
+            {AGENT_LIST.map((id) => {
+              const available = drivers.some((a) => a.id === id && a.available);
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  title={CURSOR_PROTOCOL[id]}
+                  disabled={!available}
+                  aria-pressed={agents.includes(id)}
+                  className={`chip ${agents.includes(id) ? "selected" : ""}`}
+                  onClick={() => onToggleAgent(id)}
+                >
+                  <span
+                    className={`status-dot ${available ? "ok" : "neutral"}`}
+                  />
+                  {AGENT_NAMES[id]}
+                  {available ? "" : t(" · 未安装", " · Not installed")}
+                </button>
+              );
+            })}
+          </div>
+        </>
+      )}
 
-      <div className="field-row-3 mt-md">
-        <label className="field">
-          {t("工具步数", "Tool Steps")}
-          <input
-            type="number"
-            min={MIN_CHECK_STEPS}
-            max={MAX_CHECK_STEPS}
-            disabled={!agents.length}
-            value={steps}
-            onChange={(e) => onStepsChange(+e.target.value)}
-          />
-        </label>
+      <div
+        className={usingCustomTestSet ? "field-row mt-md" : "field-row-3 mt-md"}
+      >
+        {!usingCustomTestSet && (
+          <label className="field">
+            {t("工具步数", "Tool Steps")}
+            <input
+              type="number"
+              min={MIN_CHECK_STEPS}
+              max={MAX_CHECK_STEPS}
+              disabled={!agents.length}
+              value={steps}
+              onChange={(e) => onStepsChange(+e.target.value)}
+            />
+          </label>
+        )}
         <label className="field">
           {t("重复轮数", "Rounds")}
           <input
@@ -226,7 +323,9 @@ export function CheckTaskConfigCard({
           />
         </label>
         <label className="field">
-          {t("每次预算 USD", "Budget / Run USD")}
+          {usingCustomTestSet
+            ? t("单轮预算上限 USD（覆写）", "Per-Run Budget Cap USD")
+            : t("每次预算 USD", "Budget / Run USD")}
           <input
             type="number"
             min={MIN_CHECK_USD}
@@ -281,6 +380,38 @@ export function CheckTaskConfigCard({
           <span>{t("开始验收", "Start Check")}</span>
           <Icons.ArrowRight size={14} />
         </button>
+        {!valid && issues.length > 0 && (
+          <span className="form-hint-inline warn">
+            {issues[0] === "no_channel"
+              ? t("请先选择至少 1 个渠道", "Select at least 1 channel")
+              : issues[0] === "incomplete_temporary_channel"
+                ? t(
+                    "请补全临时渠道的 Base URL 与 API Key",
+                    "Enter Base URL & API Key for the temporary channel",
+                  )
+                : issues[0] === "no_model"
+                  ? t(
+                      "请拉取勾选或手动填写至少 1 个模型 ID",
+                      "Discover or enter at least 1 model ID",
+                    )
+                  : issues[0] === "no_protocol"
+                    ? t("请选择至少 1 个测试协议", "Select at least 1 protocol")
+                    : issues[0] === "no_agent"
+                      ? t(
+                          "请选择至少 1 个可用的 Agent SDK",
+                          "Select at least 1 available Agent SDK",
+                        )
+                      : issues[0] === "exceeds_max_runs"
+                        ? t(
+                            `单批最多 ${MAX_CHECK_RUNS} 次运行，请减少渠道/模型/轮数`,
+                            `Max ${MAX_CHECK_RUNS} runs per batch`,
+                          )
+                        : t(
+                            "请检查步数、轮数或预算参数范围",
+                            "Check steps, rounds, or budget bounds",
+                          )}
+          </span>
+        )}
       </div>
     </section>
   );

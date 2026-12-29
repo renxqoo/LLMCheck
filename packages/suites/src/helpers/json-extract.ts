@@ -84,3 +84,25 @@ export function extractLastJsonObject(
   }
   return lastValid;
 }
+
+/**
+ * Extracts a JSON value (object or array) from raw or markdown-fenced model output.
+ */
+export function extractJsonFromText(raw: string): unknown {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    // try stripping markdown fence
+  }
+  const stripped = stripMarkdownFence(trimmed);
+  if (stripped !== trimmed) {
+    try {
+      return JSON.parse(stripped);
+    } catch {
+      // fall through
+    }
+  }
+  return extractLastJsonObject(trimmed) ?? undefined;
+}

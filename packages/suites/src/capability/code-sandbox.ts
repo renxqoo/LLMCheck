@@ -82,13 +82,99 @@ async function readStreamCapped(
   return new TextDecoder().decode(out);
 }
 
+const TS_TRANSPILER = new Bun.Transpiler({ loader: "ts" });
+
 /**
- * Static policy check rejecting module imports, runtime globals, and prototype/constructor
- * escape attempts before executing LLM-generated algorithmic code in the subprocess sandbox.
+ * Strips JS/TS comments and string literals (replacing them with whitespace)
+ * so lexical keyword/identifier checks cannot be bypassed by inline comments
+ * or produce false positives inside prose string literals.
+ */
+function stripCommentsAndStrings(code: string): string {
+  let out = "";
+  let i = 0;
+  while (i < code.length) {
+    const ch = code[i]!;
+    const next = code[i + 1];
+    // Line comment
+    if (ch === "/" && next === "/") {
+      i += 2;
+      while (i < code.length && code[i] !== "\n") i++;
+      out += " ";
+      continue;
+    }
+    // Block comment
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i < code.length && !(code[i] === "*" && code[i + 1] === "/")) i++;
+      i += 2;
+      out += " ";
+      continue;
+    }
+    // Quoted strings (single, double, template)
+    if (ch === '"' || ch === "'" || ch === "`") {
+      const quote = ch;
+      out += quote;
+      i++;
+      while (i < code.length) {
+        if (code[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        if (code[i] === quote) {
+          i++;
+          break;
+        }
+        // Preserve `${ ... }` expressions inside template literals so they remain checked!
+        if (quote === "`" && code[i] === "$" && code[i + 1] === "{") {
+          out += "${";
+          i += 2;
+          let depth = 1;
+          while (i < code.length && depth > 0) {
+            if (code[i] === "{") depth++;
+            else if (code[i] === "}") depth--;
+            out += code[i]!;
+            i++;
+          }
+          continue;
+        }
+        i++;
+      }
+      out += quote;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+/**
+ * Static policy check combining Bun's native TypeScript AST import scanner with
+ * comment-stripped lexical checks rejecting module imports, Unicode identifier
+ * escapes, computed string-concatenation property accesses, and runtime globals.
  */
 export function checkSandboxCodePolicy(code: string): string | null {
+  try {
+    const scanned = TS_TRANSPILER.scan(code);
+    if (scanned.imports.length > 0) {
+      return `Sandbox policy violation: module imports (${scanned.imports.map((i) => i.path).join(", ")}) are forbidden in pure algorithmic sandbox`;
+    }
+  } catch (err) {
+    return `Sandbox policy violation: invalid TypeScript syntax (${err instanceof Error ? err.message : String(err)})`;
+  }
+
+  const stripped = stripCommentsAndStrings(code);
+  if (/\\u(?:\{[0-9a-fA-F]+\}|[0-9a-fA-F]{4})/.test(stripped)) {
+    return "Sandbox policy violation: Unicode escape sequences in code identifiers are forbidden in sandbox";
+  }
+  if (/\b(?:import|require)\b/.test(stripped)) {
+    return "Sandbox policy violation: import/require statements and dynamic imports are forbidden in sandbox";
+  }
+  if (/\[\s*["'`][^"'`]*["'`]\s*\+/.test(code)) {
+    return "Sandbox policy violation: computed property access with concatenated string keys is forbidden in sandbox";
+  }
   for (const rule of FORBIDDEN_SANDBOX_PATTERNS) {
-    if (rule.re.test(code)) {
+    if (rule.re.test(stripped) || rule.re.test(code)) {
       return `Sandbox policy violation: ${rule.reason}`;
     }
   }

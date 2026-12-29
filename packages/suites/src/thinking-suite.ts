@@ -36,6 +36,7 @@ export function buildThinkingSuiteCases(params: {
       driver: "raw",
       model,
       estimatedTokens: 900,
+      totalSteps: 2,
       run: async (ctx) => {
         const opts = ctx.plan.thinking;
         if (opts?.enabled === false) {
@@ -72,6 +73,14 @@ export function buildThinkingSuiteCases(params: {
           },
           { timeoutMs: 60_000 },
         );
+        ctx.onStep?.({
+          stepIndex: 0,
+          action: "thinking_low",
+          toolCallsCount: 0,
+          durationMs: Math.round(lowResp.totalMs),
+          ok: lowResp.ok,
+          summary: `Low effort (${opts?.lowEffort ?? "low"}): HTTP ${lowResp.statusCode}, reasoning=${lowResp.usage.reasoningTokens ?? lowResp.thinkingText?.length ?? 0}`,
+        });
 
         const highBudget = Math.max(2048, opts?.budgetTokens ?? 4096);
         const highResp = await tracker.send(
@@ -87,6 +96,14 @@ export function buildThinkingSuiteCases(params: {
           },
           { timeoutMs: 60_000 },
         );
+        ctx.onStep?.({
+          stepIndex: 1,
+          action: "thinking_high",
+          toolCallsCount: 0,
+          durationMs: Math.round(highResp.totalMs),
+          ok: highResp.ok,
+          summary: `High effort (${opts?.highEffort ?? "high"}, budget=${highBudget}): HTTP ${highResp.statusCode}, reasoning=${highResp.usage.reasoningTokens ?? highResp.thinkingText?.length ?? 0}`,
+        });
 
         // Compare apples-to-apples: tokens-to-tokens when both report reasoningTokens,
         // otherwise trace character length-to-character length.
@@ -184,6 +201,7 @@ export function buildThinkingSuiteCases(params: {
       driver: "raw",
       model,
       estimatedTokens: 700,
+      totalSteps: 3,
       run: async (ctx) => {
         if (ctx.plan.thinking?.enabled === false) {
           return {
@@ -230,6 +248,14 @@ export function buildThinkingSuiteCases(params: {
           turn1.encryptedReasoning?.encryptedContent ??
           firstTool?.thoughtSignature;
         const requiresSig = ctx.protocol !== "openai-chat";
+        ctx.onStep?.({
+          stepIndex: 0,
+          action: "thinking_turn1",
+          toolCallsCount: turn1.toolCalls.length,
+          durationMs: Math.round(turn1.totalMs),
+          ok: turn1.ok,
+          summary: `Turn 1 tool call: HTTP ${turn1.statusCode}, signature=${sig ? `${sig.length} chars` : "none"}`,
+        });
 
         const turn2Messages = [
           {
@@ -269,6 +295,14 @@ export function buildThinkingSuiteCases(params: {
           },
           { timeoutMs: 45_000 },
         );
+        ctx.onStep?.({
+          stepIndex: 1,
+          action: "thinking_control_replay",
+          toolCallsCount: 0,
+          durationMs: Math.round(turn2.totalMs),
+          ok: turn2.ok,
+          summary: `Control signature replay: HTTP ${turn2.statusCode}`,
+        });
 
         let tamperVerdict: "rejected" | "accepted" | "inconclusive" | undefined;
         let tamperStatusCode: number | undefined;
@@ -333,6 +367,14 @@ export function buildThinkingSuiteCases(params: {
           } else {
             tamperVerdict = "inconclusive";
           }
+          ctx.onStep?.({
+            stepIndex: 2,
+            action: "thinking_tamper_replay",
+            toolCallsCount: 0,
+            durationMs: Math.round(tamperResp.totalMs),
+            ok: tamperVerdict === "rejected",
+            summary: `1-byte tampered signature replay: HTTP ${tamperResp.statusCode} (${tamperVerdict})`,
+          });
         }
 
         const claimedProfile = ctx.fingerprintRegistry.find(ctx.model);

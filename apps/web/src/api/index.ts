@@ -6,6 +6,7 @@ import { runsApi } from "./runs.ts";
 import { subscribeRunEvents } from "./sse.ts";
 import { systemApi } from "./system.ts";
 import { targetsApi } from "./targets.ts";
+import { testSetsApi } from "./testSets.ts";
 
 export {
   ApiError,
@@ -29,6 +30,7 @@ export {
   type HealthResponse,
 } from "./system.ts";
 export { targetsApi } from "./targets.ts";
+export { testSetsApi, type TestSetValidationResponse } from "./testSets.ts";
 export { runsApi } from "./runs.ts";
 export {
   detectorApi,
@@ -47,6 +49,7 @@ export const api = {
   ...systemApi,
   ...channelChecksApi,
   ...targetsApi,
+  ...testSetsApi,
   ...runsApi,
   ...detectorApi,
   ...monitorsApi,

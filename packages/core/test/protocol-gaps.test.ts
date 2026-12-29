@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { CalibrationJobManager } from "../src/index.ts";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -355,6 +356,348 @@ describe("@llmcheck/core protocol & API gap coverage", () => {
       expect(JSON.stringify(wires)).not.toContain(secret);
     } finally {
       server.stop(true);
+    }
+  });
+
+  test("WireAuditProxy exempts thinking & fingerprint probes from modelParams.maxTokens clamping and AI judge escalates maxTokens on reasoning truncation", async () => {
+    const observedThinkingMaxTokens: number[] = [];
+    const observedSequenceMaxTokens: number[] = [];
+    const observedJudgeMaxTokens: number[] = [];
+
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        const raw = await req.text();
+        let body: Record<string, unknown> = {};
+        try {
+          body = JSON.parse(raw) as Record<string, unknown>;
+        } catch {
+          // ignore non-JSON body
+        }
+        const maxTok = Number(body.max_tokens ?? 0);
+        const isStream = body.stream === true;
+        const sysText =
+          typeof body.system === "string"
+            ? body.system
+            : JSON.stringify(body.system ?? "");
+        const msgText = JSON.stringify(body.messages ?? "");
+
+        // AI judge call
+        if (sysText.includes("impartial LLM evaluation judge")) {
+          observedJudgeMaxTokens.push(maxTok);
+          if (maxTok < 1024) {
+            return Response.json({
+              id: "msg_judge_trunc",
+              type: "message",
+              role: "assistant",
+              model: body.model,
+              content: [
+                {
+                  type: "thinking",
+                  thinking: "internal reasoning exhausting 512 tokens",
+                },
+              ],
+              stop_reason: "max_tokens",
+              usage: {
+                input_tokens: 400,
+                output_tokens: maxTok,
+                output_tokens_details: { thinking_tokens: maxTok },
+              },
+            });
+          }
+          return Response.json({
+            id: "msg_judge_ok",
+            type: "message",
+            role: "assistant",
+            model: body.model,
+            content: [
+              { type: "thinking", thinking: "concise review" },
+              {
+                type: "text",
+                text: '{"score": 92, "passed": true, "reason": "Complete and structured"}',
+              },
+            ],
+            stop_reason: "end_turn",
+            usage: { input_tokens: 400, output_tokens: 90 },
+          });
+        }
+
+        // Thinking effort_and_budget probe
+        if (msgText.includes("120 km at 60 km/h")) {
+          observedThinkingMaxTokens.push(maxTok);
+          const thinkingLen = maxTok > 3000 ? 600 : 120;
+          return Response.json({
+            id: "msg_think_1",
+            type: "message",
+            role: "assistant",
+            model: body.model,
+            content: [
+              {
+                type: "thinking",
+                thinking: "step ".repeat(Math.floor(thinkingLen / 5)),
+                signature: "sig_valid_1234567890abcdef",
+              },
+              { type: "text", text: "The exact average speed is 48 km/h." },
+            ],
+            stop_reason: "end_turn",
+            usage: {
+              input_tokens: 45,
+              output_tokens: maxTok > 3000 ? 280 : 90,
+              output_tokens_details: {
+                thinking_tokens: maxTok > 3000 ? 240 : 60,
+              },
+            },
+          });
+        }
+
+        // Sequence fingerprint probe (triggers reasoning length truncation when max_tokens < 4096)
+        if (msgText.includes("Choose 128 integers")) {
+          observedSequenceMaxTokens.push(maxTok);
+          if (maxTok < 4096) {
+            const sse =
+              `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { id: "msg_seq_trunc", model: body.model, usage: { input_tokens: 60, output_tokens: 0 } } })}\n\n` +
+              `event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}\n\n` +
+              `event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"reasoning consumed all tokens"}}\n\n` +
+              `event: message_delta\ndata: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "max_tokens" }, usage: { output_tokens: maxTok } })}\n\n` +
+              `event: message_stop\ndata: {"type":"message_stop"}\n\n`;
+            return new Response(sse, {
+              headers: { "content-type": "text/event-stream" },
+            });
+          }
+          const nums = Array.from(
+            { length: 128 },
+            (_, i) => ((i * 23 + 11) % 355) + 1,
+          ).join(", ");
+          const sse =
+            `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { id: "msg_seq_ok", model: body.model, usage: { input_tokens: 60, output_tokens: 0 } } })}\n\n` +
+            `event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n` +
+            `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: nums } })}\n\n` +
+            `event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":360}}\n\n` +
+            `event: message_stop\ndata: {"type":"message_stop"}\n\n`;
+          return new Response(sse, {
+            headers: { "content-type": "text/event-stream" },
+          });
+        }
+
+        if (isStream) {
+          const sse =
+            `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { id: "msg_sc", model: body.model, usage: { input_tokens: 30, output_tokens: 0 } } })}\n\n` +
+            `event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n` +
+            `event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"OK 42"}}\n\n` +
+            `event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":8}}\n\n` +
+            `event: message_stop\ndata: {"type":"message_stop"}\n\n`;
+          return new Response(sse, {
+            headers: { "content-type": "text/event-stream" },
+          });
+        }
+
+        return Response.json({
+          id: "msg_default",
+          type: "message",
+          role: "assistant",
+          model: body.model,
+          content: [{ type: "text", text: "OK 42" }],
+          stop_reason: "end_turn",
+          usage: { input_tokens: 30, output_tokens: 8 },
+        });
+      },
+    });
+
+    try {
+      const summary = await (
+        await engine.startRun(
+          RunPlanInputSchema.parse({
+            baseUrl: server.url.origin,
+            apiKey: "sk-test",
+            models: ["claude-opus-4-6"],
+            protocols: ["anthropic-messages"],
+            drivers: ["raw"],
+            suites: ["thinking", "fingerprint", "scenario"],
+            flakeRetries: 1,
+            modelParams: { maxTokens: 1024 },
+            thinking: { enabled: true, budgetTokens: 3072 },
+            fingerprint: {
+              depth: "standard",
+              samplesPerCell: 2,
+              enableLogprobs: false,
+              enableBehavioral: false,
+              enableShortVsLong: false,
+              enableQuantizationCheck: false,
+              contextDepths: [500],
+              batchConsistencyRuns: 2,
+            },
+            scenarios: {
+              cases: [
+                {
+                  id: "judge-retry-case",
+                  useTools: false,
+                  streams: [false],
+                  prompt: "Give a short diagnosis.",
+                  aiReview: {
+                    enabled: true,
+                    rubric: "Check clarity",
+                    passScore: 80,
+                    judge: { mode: "self", maxTokens: 512 },
+                  },
+                },
+              ],
+            },
+          }),
+        )
+      ).done;
+
+      const detail = engine.getRun(summary.id)!;
+      // 1. Thinking highBudget+1024 (4096) was NOT clamped to modelParams.maxTokens (1024)
+      expect(observedThinkingMaxTokens).toContain(4096);
+      // 2. Fingerprint L3s reasoning-truncation retry (16384) was NOT clamped to 1024,
+      //    standard depth always captures all 3 sequence replies, and deterministic tamper
+      //    verdicts do NOT trigger redundant flakeRetries (1 attempt, not 2!)
+      expect(observedSequenceMaxTokens).toContain(16384);
+      expect(observedSequenceMaxTokens.filter((m) => m === 16384).length).toBe(
+        3,
+      );
+      const fpCase = detail.cases.find(
+        (c) => c.caseId === "fingerprint.anthropic-messages.five_layer",
+      )!;
+      expect(fpCase.attempts).toBe(1);
+      // 3. AI Judge escalated from 512 -> 2048 on reasoning length truncation and passed cleanly
+      expect(observedJudgeMaxTokens[0]).toBe(512);
+      expect(observedJudgeMaxTokens).toContain(2048);
+      const scCase = detail.cases.find((c) =>
+        c.caseId.includes("judge-retry-case"),
+      )!;
+      expect(scCase.status).toBe("passed");
+      expect(
+        scCase.assertions.find((a) => a.id === "ai_review_obs")?.passed,
+      ).toBe(true);
+
+      // 4. Live execution telemetry emits plannedCases, per-layer fingerprint steps, AI review step, and enriched wire metadata
+      const runEvents = engine.getRunEvents(summary.id);
+      const startedEv = runEvents.find((e) => e.type === "run.started");
+      expect(startedEv?.type).toBe("run.started");
+      if (startedEv?.type === "run.started") {
+        expect(startedEv.plannedCases?.length).toBeGreaterThanOrEqual(4);
+      }
+      const fpSteps = runEvents.filter(
+        (e) =>
+          e.type === "step.completed" &&
+          e.caseId === "fingerprint.anthropic-messages.five_layer",
+      );
+      expect(fpSteps.length).toBe(8);
+      expect(
+        fpSteps.some(
+          (e) =>
+            e.type === "step.completed" &&
+            e.summary.includes("[L3s_sequence_fingerprint]"),
+        ),
+      ).toBe(true);
+      const aiReviewStep = runEvents.find(
+        (e) => e.type === "step.completed" && e.summary.includes("AI review ("),
+      );
+      expect(aiReviewStep).toBeDefined();
+      const richWire = runEvents.find(
+        (e) =>
+          e.type === "wire.captured" &&
+          e.endpoint === "/v1/messages" &&
+          typeof e.outputTokens === "number",
+      );
+      expect(richWire).toBeDefined();
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("CalibrationJobManager runs detached across subscriber disconnects, replays snapshots on re-attach, and persists history across restarts", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "llmcheck-cal-jobs-"));
+    try {
+      const mgr = new CalibrationJobManager(dir);
+      let releaseFinish!: () => void;
+      const gate = new Promise<void>((r) => {
+        releaseFinish = r;
+      });
+
+      const job = mgr.startJob(
+        {
+          modelId: "claude-opus-5.6",
+          family: "claude",
+          protocol: "anthropic-messages",
+          baseUrl: "https://official.example.com/v1?api_key=secret-123",
+        },
+        async (_signal, onProgress) => {
+          onProgress({
+            stage: "single_token",
+            stageIndex: 1,
+            totalStages: 6,
+            status: "running",
+            completedProbes: 4,
+            totalProbes: 20,
+            okProbes: 4,
+            failedProbes: 0,
+            message: "Cell 1/2",
+            lastStatusCode: 200,
+            lastDurationMs: 120,
+          });
+          await gate;
+          return {
+            schemaVersion: 2,
+            modelId: "claude-opus-5.6",
+            family: "claude",
+            aliases: [],
+            source: "calibrated-official",
+            version: "2.0.0",
+            tokenizerDeltaVector: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+            supportsCryptoSignature: true,
+            singleTokenCells: { num_1_100_en: { "42": 1 } },
+            updatedAt: new Date().toISOString(),
+          };
+        },
+      );
+
+      expect(job.status).toBe("running");
+      expect(job.endpointLabel).toBe("https://official.example.com/v1");
+      expect(job.endpointLabel).not.toContain("secret-123");
+
+      // Simulate browser tab #1 subscribing, then refreshing (disconnecting) mid-job
+      const seen1: string[] = [];
+      const unsub1 = mgr.subscribe(job.id, (ev) => seen1.push(ev.type))!;
+      expect(seen1[0]).toBe("snapshot");
+      unsub1();
+
+      // Job MUST STILL BE RUNNING after tab disconnect!
+      expect(mgr.getJob(job.id)?.status).toBe("running");
+      expect(mgr.getJob(job.id)?.completedProbes).toBe(4);
+
+      // Simulate refreshed page re-attaching and receiving completion
+      const seen2: Array<{ type: string; probes: number }> = [];
+      let resolveCompleted!: () => void;
+      const done = new Promise<void>((r) => {
+        resolveCompleted = r;
+      });
+      const unsub2 = mgr.subscribe(job.id, (ev) => {
+        seen2.push({ type: ev.type, probes: ev.job.completedProbes });
+        if (ev.type === "completed") resolveCompleted();
+      })!;
+      expect(seen2[0]).toEqual({ type: "snapshot", probes: 4 });
+
+      releaseFinish();
+      await done;
+      unsub2();
+
+      const completed = mgr.getJob(job.id)!;
+      expect(completed.status).toBe("completed");
+      expect(completed.signals).toEqual(["1TOK", "12D", "SIG"]);
+
+      // Restarting manager from same dataDir reloads persisted history cleanly
+      const restarted = new CalibrationJobManager(dir);
+      const persisted = restarted.listJobs();
+      expect(persisted).toHaveLength(1);
+      expect(persisted[0]?.id).toBe(job.id);
+      expect(persisted[0]?.status).toBe("completed");
+      mgr.dispose();
+      restarted.dispose();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

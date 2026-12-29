@@ -10,7 +10,11 @@ import type {
   NormalizedResponse,
 } from "@llmcheck/protocols";
 import { runCompanionAbilityQuickCheck } from "../ability-quick.ts";
-import { summarizeProbeError } from "../probe-utils.ts";
+import {
+  isReasoningLengthTruncation,
+  REASONING_SEQUENCE_RETRY_MAX_TOKENS,
+  summarizeProbeError,
+} from "../probe-utils.ts";
 import type { SequenceDetectorBank } from "./bank.ts";
 import {
   analyzeWithActiveRuntime,
@@ -51,16 +55,7 @@ export interface AdaptiveSequenceProbeResult {
  * ability quick check) and automatically triggers a 3rd follow-up probe when needed
  * or when `forceThirdProbe` is requested.
  */
-const REASONING_RETRY_MAX_TOKENS = 16384;
-
-function isReasoningLengthTruncation(resp: NormalizedResponse): boolean {
-  return (
-    resp.ok &&
-    !resp.text.trim() &&
-    resp.finishReason === "length" &&
-    (resp.thinkingText?.length ?? 0) > 0
-  );
-}
+const REASONING_RETRY_MAX_TOKENS = REASONING_SEQUENCE_RETRY_MAX_TOKENS;
 
 export async function runAdaptiveSequenceProbes(
   options: AdaptiveSequenceProbeOptions,

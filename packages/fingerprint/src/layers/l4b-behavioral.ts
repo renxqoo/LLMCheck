@@ -5,7 +5,10 @@ import {
   extractBehavioralFeatures,
 } from "../behavioral.ts";
 import { QUANTIZATION_JITTER_PROBES } from "../probes.ts";
-import { summarizeQuantizationAnswers } from "../probe-utils.ts";
+import {
+  sendWithReasoningRetry,
+  summarizeQuantizationAnswers,
+} from "../probe-utils.ts";
 import { round4 } from "../stats.ts";
 import type { FingerprintLayerContext } from "./context.ts";
 
@@ -35,15 +38,19 @@ export async function runBehavioralQuantizationLayer(
     options.enableQuantizationCheck !== false && options.depth !== "quick";
 
   if ((!runBehavioral && !runQuant) || options.signal?.aborted) {
+    const abortedEarly = Boolean(
+      (runBehavioral || runQuant) && options.signal?.aborted,
+    );
     return {
       evidence: {
         layer: "L4b_behavioral_quantization",
         status: "skipped",
         weight: 0,
         confidence: 0,
-        summary:
-          "Behavioral & quantization jitter checks skipped in quick depth or disabled",
-        details: {},
+        summary: abortedEarly
+          ? "Behavioral & quantization checks interrupted before probing (run aborted or budget limit reached)"
+          : "Behavioral & quantization jitter checks skipped in quick depth or disabled",
+        details: abortedEarly ? { aborted: true } : {},
         wireIds: [],
       },
       modelScores,
@@ -54,19 +61,27 @@ export async function runBehavioralQuantizationLayer(
   // 1. Behavioral / stylistic / token-trap probes (P5..P8)
   const behavioralResponses: Record<string, string> = {};
   let behavioralOk = 0;
+  let proseMaxTokens = 256;
   if (runBehavioral) {
     const proseProbes = BEHAVIORAL_PROBES.filter(
       (p) => p.category !== "single_token",
     );
     for (const probe of proseProbes) {
       if (options.signal?.aborted) break;
-      const resp = await send({
-        protocol: options.protocol,
-        model: options.claimedModel,
-        messages: [{ role: "user", content: probe.prompt }],
-        maxTokens: 256,
-        temperature: 0,
-      });
+      const { response: resp, effectiveMaxTokens } =
+        await sendWithReasoningRetry(
+          send,
+          {
+            protocol: options.protocol,
+            model: options.claimedModel,
+            messages: [{ role: "user", content: probe.prompt }],
+            maxTokens: proseMaxTokens,
+            temperature: 0,
+          },
+          2048,
+          options.signal,
+        );
+      proseMaxTokens = effectiveMaxTokens;
       if (resp.ok && resp.text.trim().length > 0) {
         behavioralResponses[probe.id] = resp.text;
         behavioralOk += 1;
@@ -108,20 +123,28 @@ export async function runBehavioralQuantizationLayer(
     canaryOk: boolean;
   }> = [];
 
+  let quantMaxTokens = 256;
   if (runQuant) {
     for (const qProbe of quantProbes) {
       if (options.signal?.aborted) break;
       const answers: string[] = [];
       for (let r = 0; r < repeats; r++) {
         if (options.signal?.aborted) break;
-        const resp = await send({
-          protocol: options.protocol,
-          model: options.claimedModel,
-          messages: [{ role: "user", content: qProbe.prompt }],
-          maxTokens: 64,
-          temperature: 0,
-          seed: 42,
-        });
+        const { response: resp, effectiveMaxTokens } =
+          await sendWithReasoningRetry(
+            send,
+            {
+              protocol: options.protocol,
+              model: options.claimedModel,
+              messages: [{ role: "user", content: qProbe.prompt }],
+              maxTokens: quantMaxTokens,
+              temperature: 0,
+              seed: 42,
+            },
+            2048,
+            options.signal,
+          );
+        quantMaxTokens = effectiveMaxTokens;
         if (resp.ok && resp.text.trim().length > 0) {
           answers.push(resp.text.trim());
         }

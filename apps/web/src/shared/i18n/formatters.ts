@@ -113,7 +113,7 @@ const VERDICT_LABELS: Readonly<Record<string, readonly [string, string]>> = {
 
 const LAYER_LABELS: Readonly<Record<string, readonly [string, string]>> = {
   L0_logprob_distribution: [
-    "L0 词元概率分布 (Logprob)",
+    "L0 token 概率分布 (Logprob)",
     "L0 Logprob Distribution",
   ],
   L1_crypto_signature: ["L1 加密思考签名校验", "L1 Crypto Signature"],
@@ -179,6 +179,15 @@ const PROTOCOL_LABELS: Readonly<Record<string, readonly [string, string]>> = {
   "openai-responses": ["OpenAI 响应接口 (Responses)", "openai-responses"],
   "anthropic-messages": ["Anthropic 消息接口 (Messages)", "anthropic-messages"],
   "gemini-generate": ["Gemini 生成接口 (Generate)", "gemini-generate"],
+};
+
+const PROTOCOL_COMPACT_LABELS: Readonly<
+  Record<string, readonly [string, string]>
+> = {
+  "openai-chat": ["OpenAI 对话", "OpenAI Chat"],
+  "openai-responses": ["OpenAI 响应", "OpenAI Responses"],
+  "anthropic-messages": ["Anthropic 消息", "Anthropic Messages"],
+  "gemini-generate": ["Gemini 生成", "Gemini Generate"],
 };
 
 const FLAG_ZH: Readonly<Record<string, string>> = {
@@ -322,6 +331,40 @@ export function formatProtocolLabel(protocol: string, locale: Locale): string {
   return locale === "zh" ? pair[0] : pair[1];
 }
 
+export function formatProtocolCompact(
+  protocol: string,
+  locale: Locale,
+): string {
+  const pair = PROTOCOL_COMPACT_LABELS[protocol];
+  if (!pair) return protocol;
+  return locale === "zh" ? pair[0] : pair[1];
+}
+
+export function formatDurationCompact(ms: number): string {
+  if (!Number.isFinite(ms)) return "—";
+  const safe = Math.max(0, Math.round(ms));
+  if (safe < 1000) return `${safe}ms`;
+  if (safe < 60_000) return `${(safe / 1000).toFixed(2)}s`;
+  const totalSec = Math.round(safe / 1000);
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return `${mins}m ${secs}s`;
+}
+
+export function dedupeAssertionMessage(name: string, message: string): string {
+  const trimmedName = name.trim();
+  const trimmedMsg = message.trim();
+  if (!trimmedName || !trimmedMsg) return trimmedMsg;
+  if (trimmedMsg === trimmedName) return "";
+  for (const sep of [":", "："]) {
+    const prefix = `${trimmedName}${sep}`;
+    if (trimmedMsg.startsWith(prefix)) {
+      return trimmedMsg.slice(prefix.length).trim();
+    }
+  }
+  return trimmedMsg;
+}
+
 export function formatRubricName(
   id: string,
   fallback: string,
@@ -462,7 +505,7 @@ export function localizeRunText(text: string, locale: Locale): string {
   let out = text;
   out = out.replace(
     /Six-engine model authenticity, logprobs, behavioral & anti-downgrade forensics/gi,
-    "7 引擎模型真伪、词元概率分布、行为特征与防降级深度取证",
+    "7 引擎模型真伪、token 概率分布、行为特征与防降级深度取证",
   );
   out = out.replace(
     /Interrupted \(CANCELLED\): Cancelled via API/gi,

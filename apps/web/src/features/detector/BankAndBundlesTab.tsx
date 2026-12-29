@@ -41,6 +41,7 @@ interface BankAndBundlesTabProps {
   onProfilesChanged: () => void;
   onError: (message: string | null) => void;
   onStatus: (message: string | null, variant?: AlertVariant) => void;
+  onNavigateTargets?: () => void;
 }
 
 export function BankAndBundlesTab({
@@ -54,6 +55,7 @@ export function BankAndBundlesTab({
   onProfilesChanged,
   onError,
   onStatus,
+  onNavigateTargets,
 }: BankAndBundlesTabProps) {
   const { locale, t } = useI18n();
   const [syncManifestUrl, setSyncManifestUrl] = useState("");
@@ -218,6 +220,27 @@ export function BankAndBundlesTab({
 
   return (
     <div className="bento-stack">
+      <AlertBanner variant="info">
+        <div className="row-between row-wrap gap-sm">
+          <span>
+            {t(
+              "两套指纹库分工：上方 v3 序列参考库（90+ 模型）用于「API 快速检测 / 免 Key 盲测」；下方 v2 基线包用于「7 引擎深度取证」。",
+              "How the two banks work: v3 Sequence Bank (90+ models) powers Quick API & Keyless checks; v2 Profile Bundles power 7-engine deep forensics.",
+            )}
+          </span>
+          {onNavigateTargets && (
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={onNavigateTargets}
+            >
+              <span>{t("去校准官方 v2 基线", "Calibrate v2 Baselines")}</span>
+              <Icons.ArrowRight size={12} />
+            </button>
+          )}
+        </div>
+      </AlertBanner>
+
       <section className="card">
         <div className="card-head">
           <div>

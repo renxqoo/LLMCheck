@@ -5,6 +5,7 @@ import {
   type ContextProfile,
   type DetectorBankStatus,
   type ProtocolId,
+  type RunSummary,
   type SequenceChallengeProtocol,
   type SequenceDetectorAnalysis,
   type TargetSummary,
@@ -22,6 +23,7 @@ import {
   formatVerdict,
   useI18n,
 } from "../../shared/i18n/index.tsx";
+import { LiveExecutionPanel } from "../../shared/live/LiveExecutionPanel.tsx";
 import {
   Icons,
   ModelDiscoveryPicker,
@@ -42,6 +44,10 @@ import { SequenceResultPanel } from "./SequenceResultPanel.tsx";
 interface ApiDetectTabProps {
   targets: TargetSummary[];
   bankStatus: DetectorBankStatus | null;
+  runs?: RunSummary[];
+  active?: boolean;
+  onRunStarted?: () => void;
+  onRunsChanged?: () => void;
   selectedHistory?: DetectorHistoryItem | null;
   onOpenRun: (runId: string) => void;
   onError: (message: string | null) => void;
@@ -57,6 +63,10 @@ interface ApiDetectTabProps {
 export function ApiDetectTab({
   targets,
   bankStatus,
+  runs = [],
+  active = true,
+  onRunStarted,
+  onRunsChanged,
   selectedHistory,
   onOpenRun,
   onError,
@@ -94,9 +104,64 @@ export function ApiDetectTab({
   const [cancellingForensic, setCancellingForensic] = useState(false);
 
   const quickAbortRef = useRef<AbortController | null>(null);
-  const consoleRef = useRef<HTMLDivElement | null>(null);
 
-  const { activeRunId, logs: apiLogs, startStream, clearLogs } = useRunStream();
+  const {
+    activeRunId,
+    logs: apiLogs,
+    liveState,
+    streamError: forensicStreamError,
+    startStream,
+    clearLogs,
+    clearError: clearForensicStreamError,
+  } = useRunStream();
+
+  const reattachedRunIdRef = useRef<string | null>(null);
+  const onStatusRef = useRef(onStatus);
+  const onErrorRef = useRef(onError);
+  const onRunsChangedRef = useRef(onRunsChanged);
+  const tRef = useRef(t);
+  onStatusRef.current = onStatus;
+  onErrorRef.current = onError;
+  onRunsChangedRef.current = onRunsChanged;
+  tRef.current = t;
+
+  useEffect(() => {
+    if (activeRunId) {
+      reattachedRunIdRef.current = activeRunId;
+      return;
+    }
+    if (!active) return;
+    const runningFp = runs.find(
+      (r) =>
+        r.status === "running" &&
+        r.suites.length === 1 &&
+        r.suites[0] === "fingerprint",
+    );
+    if (!runningFp || reattachedRunIdRef.current === runningFp.id) return;
+    reattachedRunIdRef.current = runningFp.id;
+    startStream(runningFp.id, {
+      locale,
+      maxLogs: 160,
+      formatEvent: (ev) => formatForensicEvent(ev, locale),
+      onCompleted: (completedRunId, ev) => {
+        setFinishedRunId(completedRunId);
+        setCancellingForensic(false);
+        onRunsChangedRef.current?.();
+        onStatusRef.current(
+          tRef.current(
+            `7 引擎取证完成：真伪评分 ${ev.summary.scorecard.modelAuthenticity.score}/100。`,
+            `7-engine forensics completed: Authenticity ${ev.summary.scorecard.modelAuthenticity.score}/100.`,
+          ),
+          ev.summary.scorecard.modelAuthenticity.score >= 80 ? "ok" : "warn",
+        );
+      },
+      onError: (err) => {
+        setCancellingForensic(false);
+        onRunsChangedRef.current?.();
+        onErrorRef.current(toErrorMessage(err));
+      },
+    });
+  }, [runs, active, activeRunId, locale, startStream]);
 
   useEffect(() => {
     if (selectedHistory && selectedHistory.mode === "api") {
@@ -115,12 +180,6 @@ export function ApiDetectTab({
       quickAbortRef.current?.abort();
     };
   }, []);
-
-  useEffect(() => {
-    if (consoleRef.current) {
-      consoleRef.current.scrollTop = consoleRef.current.scrollHeight;
-    }
-  }, [apiLogs]);
 
   const validateEndpoint = (): boolean => {
     if (!apiModel.trim()) {
@@ -264,18 +323,21 @@ export function ApiDetectTab({
           batchConsistencyRuns: 4,
         },
       });
+      onRunStarted?.();
       startStream(runId, {
+        locale,
         initialLogs: [
           t(
             `▶ 已启动 7 引擎融合取证 (${runId})…`,
             `▶ Launched 7-engine forensic audit (${runId})…`,
           ),
         ],
-        maxLogs: 120,
+        maxLogs: 160,
         formatEvent: (ev) => formatForensicEvent(ev, locale),
         onCompleted: (completedRunId, ev) => {
           setFinishedRunId(completedRunId);
           setCancellingForensic(false);
+          onRunsChangedRef.current?.();
           if (ev.summary.status === "cancelled") {
             onStatus(
               t(
@@ -298,6 +360,7 @@ export function ApiDetectTab({
         },
         onError: (err) => {
           setCancellingForensic(false);
+          onRunsChangedRef.current?.();
           onError(toErrorMessage(err));
         },
       });
@@ -547,7 +610,12 @@ export function ApiDetectTab({
           <button
             type="button"
             className="btn btn-primary"
-            disabled={quickDetecting || Boolean(activeRunId)}
+            disabled={
+              quickDetecting ||
+              Boolean(activeRunId) ||
+              (!targetName.trim() && (!baseUrl.trim() || !apiKey.trim())) ||
+              !apiModel.trim()
+            }
             onClick={() => void runQuickSequenceDetect()}
           >
             <span>
@@ -569,7 +637,12 @@ export function ApiDetectTab({
           <button
             type="button"
             className="btn btn-secondary"
-            disabled={quickDetecting || Boolean(activeRunId)}
+            disabled={
+              quickDetecting ||
+              Boolean(activeRunId) ||
+              (!targetName.trim() && (!baseUrl.trim() || !apiKey.trim())) ||
+              !apiModel.trim()
+            }
             onClick={() => void handleStartForensicRun()}
           >
             <span>
@@ -601,10 +674,40 @@ export function ApiDetectTab({
             </button>
           )}
         </div>
+        {((!targetName.trim() && (!baseUrl.trim() || !apiKey.trim())) ||
+          !apiModel.trim()) && (
+          <p className="form-hint-inline warn mt-xs mb-0">
+            {!targetName.trim() && (!baseUrl.trim() || !apiKey.trim())
+              ? t(
+                  "请选择已保存目标，或补全 Base URL 与 API Key 后开始检测。",
+                  "Select a saved target or enter Base URL & API Key to start.",
+                )
+              : t(
+                  "请填写或拉取待测/宣称的模型 ID。",
+                  "Enter or pick a claimed model ID.",
+                )}
+          </p>
+        )}
+        <p className="form-hint-inline mt-xs mb-0">
+          {t(
+            "说明：快速检测基于 v3 序列库，结果保存在下方「最近检测历史」；7 引擎完整取证会持久化保存至「历史报告与取证」。",
+            "Note: Quick v3 checks save to Recent Detections below; 7-engine full forensics persist in History & Reports.",
+          )}
+        </p>
 
-        {apiLogs.length > 0 && (
-          <div ref={consoleRef} className="console-box mt-md">
-            {apiLogs.join("\n")}
+        {(activeRunId || liveState.feed.length > 0 || apiLogs.length > 0) && (
+          <div className="mt-md">
+            <LiveExecutionPanel
+              compact
+              state={liveState}
+              activeRunId={activeRunId}
+              streamError={forensicStreamError}
+              cancelling={cancellingForensic}
+              onCancel={() => void handleCancelForensicRun()}
+              onOpenReport={onOpenRun}
+              onClear={clearLogs}
+              onDismissError={clearForensicStreamError}
+            />
           </div>
         )}
       </section>

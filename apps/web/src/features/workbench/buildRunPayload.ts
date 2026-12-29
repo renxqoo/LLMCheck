@@ -68,6 +68,7 @@ export const DEFAULT_SCENARIO_JSON = JSON.stringify(
 
 export interface WorkbenchFormState {
   targetName: string;
+  testSetName: string;
   baseUrl: string;
   apiKey: string;
   modelsText: string;
@@ -97,6 +98,7 @@ export function createInitialWorkbenchState(
 ): WorkbenchFormState {
   return {
     targetName: defaultTargetName,
+    testSetName: "",
     baseUrl: "",
     apiKey: "",
     modelsText: "claude-opus-4-6",
@@ -169,7 +171,69 @@ export function parseScenarioJson(text: string): ScenarioOptions {
   return parsed.data;
 }
 
+export type EffectiveRunPayload =
+  | RunPlanInput
+  | {
+      readonly targetName?: string;
+      readonly baseUrl?: string;
+      readonly apiKey?: string;
+      readonly models: string[];
+      readonly testSetName: string;
+    };
+
+/**
+ * Builds the HTTP request payload for `/api/runs` & `/api/runs/plan`.
+ * When a valid TestSet is selected, sends only connection + models + testSetName
+ * so the TestSet's own defaults govern execution without accidental overrides.
+ */
+export function buildEffectiveRunPayload(
+  state: WorkbenchFormState,
+  activeTestSet: { readonly name: string } | null,
+): EffectiveRunPayload {
+  if (activeTestSet) {
+    return {
+      ...(state.targetName ? { targetName: state.targetName } : {}),
+      ...(!state.targetName && state.baseUrl.trim()
+        ? { baseUrl: state.baseUrl.trim() }
+        : {}),
+      ...(!state.targetName && state.apiKey ? { apiKey: state.apiKey } : {}),
+      models: state.modelsText
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean),
+      testSetName: activeTestSet.name,
+    };
+  }
+  return buildRunPayload({ ...state, testSetName: "" });
+}
+
 export function buildRunPayload(state: WorkbenchFormState): RunPlanInput {
+  if (state.testSetName.trim()) {
+    return {
+      targetName: state.targetName || undefined,
+      baseUrl:
+        !state.targetName && state.baseUrl.trim()
+          ? state.baseUrl.trim()
+          : undefined,
+      apiKey: !state.targetName && state.apiKey ? state.apiKey : undefined,
+      testSetName: state.testSetName.trim(),
+      models: state.modelsText
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean),
+      protocols: state.protocols,
+      crossProtocolMatrix: state.crossProtocol,
+      drivers: state.selectedDrivers,
+      preset: state.preset,
+      concurrency: 3,
+      budget: {
+        maxUsd: state.maxBudgetUsd,
+        maxTokens: 500_000,
+        timeoutMs: 600_000,
+      },
+    };
+  }
+
   const cursorChain = isCursorChainActive(state);
   const hasCursorTemplates = state.templates.some(isCursorTemplate);
   const hasScenarioSuite = state.customSuites.includes("scenario");

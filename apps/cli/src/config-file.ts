@@ -7,7 +7,10 @@ import {
   type RunPlanInput,
 } from "@llmcheck/spec";
 
-export function loadRunPlanFromFile(filePath: string): RunPlanInput {
+export function loadRunPlanWithMeta(filePath: string): {
+  plan: RunPlanInput;
+  explicitKeys: ReadonlySet<string>;
+} {
   let rawText: string;
   try {
     rawText = readFileSync(filePath, "utf8");
@@ -29,6 +32,11 @@ export function loadRunPlanFromFile(filePath: string): RunPlanInput {
     );
   }
 
+  const explicitKeys =
+    parsedObj && typeof parsedObj === "object" && !Array.isArray(parsedObj)
+      ? new Set(Object.keys(parsedObj as Record<string, unknown>))
+      : new Set<string>();
+
   const res = RunPlanInputSchema.safeParse(parsedObj);
   if (!res.success) {
     throw new LLMCheckError(
@@ -39,5 +47,9 @@ export function loadRunPlanFromFile(filePath: string): RunPlanInput {
       },
     );
   }
-  return res.data;
+  return { plan: res.data, explicitKeys };
+}
+
+export function loadRunPlanFromFile(filePath: string): RunPlanInput {
+  return loadRunPlanWithMeta(filePath).plan;
 }

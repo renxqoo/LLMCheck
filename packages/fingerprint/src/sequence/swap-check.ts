@@ -3,6 +3,10 @@ import type {
   NormalizedRequest,
   NormalizedResponse,
 } from "@llmcheck/protocols";
+import {
+  REASONING_SEQUENCE_RETRY_MAX_TOKENS,
+  sendWithReasoningRetry,
+} from "../probe-utils.ts";
 import { resolveBankModelEntry, type SequenceDetectorBank } from "./bank.ts";
 import {
   analyzeWithActiveRuntime,
@@ -105,18 +109,26 @@ export async function runDeepContextSequenceSwap(
           runtime!,
         );
 
+  let seqMaxTokens = 1200;
   const shortSeqOutputs: Array<{ text: string; expectedCount: number }> = [];
   if (!isRealBankModel) {
     for (let qIdx = 0; qIdx < 2; qIdx++) {
       if (options.signal?.aborted) break;
       const q = challenge.questions[qIdx]!;
-      const sResp = await options.send({
-        protocol: options.protocol,
-        model: options.claimedModel,
-        messages: [{ role: "user", content: q.prompt }],
-        maxTokens: 1200,
-        ...(options.stream !== undefined ? { stream: options.stream } : {}),
-      });
+      const { response: sResp, effectiveMaxTokens } =
+        await sendWithReasoningRetry(
+          options.send,
+          {
+            protocol: options.protocol,
+            model: options.claimedModel,
+            messages: [{ role: "user", content: q.prompt }],
+            maxTokens: seqMaxTokens,
+            ...(options.stream !== undefined ? { stream: options.stream } : {}),
+          },
+          REASONING_SEQUENCE_RETRY_MAX_TOKENS,
+          options.signal,
+        );
+      seqMaxTokens = effectiveMaxTokens;
       if (sResp.ok && sResp.text.trim()) {
         shortSeqOutputs.push({
           text: sResp.text,
@@ -130,16 +142,22 @@ export async function runDeepContextSequenceSwap(
   for (let qIdx = 0; qIdx < 2; qIdx++) {
     if (options.signal?.aborted) break;
     const q = challenge.questions[qIdx]!;
-    const resp = await options.send({
-      protocol: options.protocol,
-      model: options.claimedModel,
-      messages: [
-        ...options.deepPrefixMessages,
-        { role: "user", content: q.prompt },
-      ],
-      maxTokens: 1200,
-      ...(options.stream !== undefined ? { stream: options.stream } : {}),
-    });
+    const { response: resp, effectiveMaxTokens } = await sendWithReasoningRetry(
+      options.send,
+      {
+        protocol: options.protocol,
+        model: options.claimedModel,
+        messages: [
+          ...options.deepPrefixMessages,
+          { role: "user", content: q.prompt },
+        ],
+        maxTokens: seqMaxTokens,
+        ...(options.stream !== undefined ? { stream: options.stream } : {}),
+      },
+      REASONING_SEQUENCE_RETRY_MAX_TOKENS,
+      options.signal,
+    );
+    seqMaxTokens = effectiveMaxTokens;
     if (resp.ok && resp.text.trim()) {
       deepSeqOutputs.push({
         text: resp.text,

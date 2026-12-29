@@ -34,14 +34,17 @@ export function createRunRoutes(deps: RunRoutesDeps): Hono {
 
   // Dry-run Plan
   routes.post("/runs/plan", async (c) => {
-    const body = RunPlanInputSchema.parse(await parseJsonObject(c));
-    const plan = await engine.plan(body);
+    const rawBody = await parseJsonObject(c);
+    const explicitKeys = new Set(Object.keys(rawBody));
+    const body = RunPlanInputSchema.parse(rawBody);
+    const plan = await engine.plan(body, { explicitKeys });
     return c.json({ plan });
   });
 
   // Launch Async Audit Run (202 Accepted) with Idempotency-Key pass-through
   routes.post("/runs", async (c) => {
     const rawBody = await parseJsonObject(c);
+    const explicitKeys = new Set(Object.keys(rawBody));
     const idemHeader = c.req.header("idempotency-key");
     const parsed = RunPlanInputSchema.parse({
       ...rawBody,
@@ -51,6 +54,7 @@ export function createRunRoutes(deps: RunRoutesDeps): Hono {
     });
     const handle = await engine.startRun(parsed, {
       allowEnvRefs: allowRemoteEnvRefs,
+      explicitKeys,
     });
     const detail = engine.getRun(handle.runId);
     const status = detail?.status ?? "running";

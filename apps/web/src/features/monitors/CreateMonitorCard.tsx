@@ -4,6 +4,7 @@ import {
   type MonitorMode,
   type ProtocolId,
   type TargetSummary,
+  type TestSetSummary,
 } from "@llmcheck/spec";
 import { api } from "../../api/index.ts";
 import { formatProtocolLabel, useI18n } from "../../shared/i18n/index.tsx";
@@ -15,6 +16,7 @@ import {
   TargetEndpointFields,
 } from "../../shared/ui/index.ts";
 import { toErrorMessage } from "../../shared/utils/errors.ts";
+import { localizeTemplateMeta } from "../testsets/testSetHelpers.ts";
 
 const TARGET_NAME_PATTERN = /^[a-zA-Z0-9._-]+$/;
 
@@ -69,6 +71,7 @@ export function deriveMonitorTargetName(params: {
 
 export interface CreateMonitorCardProps {
   targets: TargetSummary[];
+  testSets?: TestSetSummary[];
   existingMonitorNames?: readonly string[];
   onCreated: (message?: string) => Promise<void>;
   onTargetsChanged?: () => Promise<void>;
@@ -78,6 +81,7 @@ export interface CreateMonitorCardProps {
 
 export function CreateMonitorCard({
   targets,
+  testSets = [],
   existingMonitorNames = [],
   onCreated,
   onTargetsChanged,
@@ -92,11 +96,16 @@ export function CreateMonitorCard({
   const [model, setModel] = useState("claude-opus-4-6");
   const [protocol, setProtocol] = useState<ProtocolId>("openai-chat");
   const [mode, setMode] = useState<MonitorMode>("availability");
+  const [testSetName, setTestSetName] = useState("");
   const [driftAlertThreshold, setDriftAlertThreshold] = useState(75);
   const [intervalSec, setIntervalSec] = useState(300);
   const [submitting, setSubmitting] = useState(false);
 
   const effectiveTargetName = resolveSelectedTargetName(targetName, targets);
+  const effectiveTestSetName =
+    testSetName && testSets.some((ts) => ts.name === testSetName)
+      ? testSetName
+      : "";
   const hasEndpoint =
     Boolean(effectiveTargetName) ||
     (Boolean(baseUrl.trim()) && Boolean(apiKey.trim()));
@@ -219,6 +228,7 @@ export function CreateMonitorCard({
         mode,
         intervalSec,
         preset: "smoke",
+        ...(effectiveTestSetName ? { testSetName: effectiveTestSetName } : {}),
         enabled: true,
         webhooks: [],
         consecutiveFailureThreshold: 2,
@@ -349,7 +359,46 @@ export function CreateMonitorCard({
         </label>
       </div>
 
-      <div className="field-row">
+      <div
+        className={
+          mode === "full-blood-drift" && testSets.length > 0
+            ? "field-row-3"
+            : mode === "full-blood-drift" || testSets.length > 0
+              ? "field-row"
+              : "field-row-single"
+        }
+      >
+        {testSets.length > 0 && (
+          <label className="field">
+            {t("绑定自定义测试集（可选）", "Custom TestSet (optional)")}
+            <select
+              value={effectiveTestSetName}
+              onChange={(e) => setTestSetName(e.target.value)}
+            >
+              <option value="">
+                {t("默认内置探针 (smoke / 满血)", "Default built-in probe")}
+              </option>
+              {testSets.map((ts) => {
+                const displayTitle = ts.isTemplate
+                  ? localizeTemplateMeta(
+                      ts.name,
+                      ts.title,
+                      ts.description,
+                      locale,
+                    ).title
+                  : ts.title;
+                return (
+                  <option key={ts.id} value={ts.name}>
+                    {ts.isTemplate
+                      ? t("[模板] ", "[Template] ")
+                      : `[v${ts.version}] `}
+                    {displayTitle} ({ts.name})
+                  </option>
+                );
+              })}
+            </select>
+          </label>
+        )}
         <label className="field">
           {t("间隔（秒）", "Interval (sec)")}
           <input
@@ -360,16 +409,18 @@ export function CreateMonitorCard({
             onChange={(e) => setIntervalSec(Number(e.target.value))}
           />
         </label>
-        <label className="field">
-          {t("漂移告警阈值", "Drift Alert")}
-          <input
-            type="number"
-            min="0"
-            max="100"
-            value={driftAlertThreshold}
-            onChange={(e) => setDriftAlertThreshold(Number(e.target.value))}
-          />
-        </label>
+        {mode === "full-blood-drift" && (
+          <label className="field">
+            {t("漂移告警阈值（0–100 分）", "Drift Alert Score (0–100)")}
+            <input
+              type="number"
+              min="0"
+              max="100"
+              value={driftAlertThreshold}
+              onChange={(e) => setDriftAlertThreshold(Number(e.target.value))}
+            />
+          </label>
+        )}
       </div>
 
       <ModelDiscoveryPicker
@@ -397,6 +448,18 @@ export function CreateMonitorCard({
           </span>
           {!submitting && <Icons.ArrowRight size={14} />}
         </button>
+        {!canSubmit && (
+          <span className="form-hint-inline warn">
+            {!name.trim()
+              ? t("请先填写巡检名称", "Enter a monitor name")
+              : !hasEndpoint
+                ? t(
+                    "请选择已保存目标，或补全 Base URL 与 API Key",
+                    "Select a target or enter Base URL & API Key",
+                  )
+                : t("请填写待监控的模型 ID", "Enter a model ID")}
+          </span>
+        )}
       </div>
     </section>
   );

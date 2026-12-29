@@ -11,6 +11,7 @@ import type {
   CursorDriver,
   ProtocolId,
   TargetSummary,
+  TestSetSummary,
 } from "@llmcheck/spec";
 import { api, type DriverStatusItem } from "../../api/index.ts";
 import {
@@ -38,6 +39,7 @@ import {
 
 export interface ChannelChecksViewProps {
   targets: TargetSummary[];
+  testSets?: TestSetSummary[];
   drivers: DriverStatusItem[];
   onOpen: (id: string) => void;
   onMonitor: () => void;
@@ -45,6 +47,7 @@ export interface ChannelChecksViewProps {
 
 export function ChannelChecksView({
   targets,
+  testSets = [],
   drivers,
   onOpen,
   onMonitor,
@@ -62,6 +65,21 @@ export function ChannelChecksView({
   const [manual, setManual] = useState("");
   const [models, setModels] = useState<string[]>([]);
   const [level, setLevel] = useState<ChannelCheckInput["level"]>("quick");
+  const [testSetName, setTestSetName] = useState("");
+  const effectiveTestSetName =
+    testSetName && testSets.some((ts) => ts.name === testSetName)
+      ? testSetName
+      : "";
+
+  useEffect(() => {
+    if (
+      testSetName &&
+      testSets.length > 0 &&
+      !testSets.some((ts) => ts.name === testSetName)
+    ) {
+      setTestSetName("");
+    }
+  }, [testSets, testSetName]);
   const [protocols, setProtocols] = useState<ProtocolId[]>(["openai-chat"]);
   const [agents, setAgents] = useState<CursorDriver[]>([]);
   const [tasks, setTasks] = useState<ChannelCheckInput["tasks"]>([
@@ -123,6 +141,7 @@ export function ChannelChecksView({
         rounds,
         maxUsd,
         includePromptCache,
+        testSetName: effectiveTestSetName,
       }),
     [
       saved,
@@ -139,6 +158,7 @@ export function ChannelChecksView({
       rounds,
       maxUsd,
       includePromptCache,
+      effectiveTestSetName,
     ],
   );
 
@@ -305,7 +325,7 @@ export function ChannelChecksView({
         : `# LLMCheck Channel Check — ${report.id}`,
       "",
       `- **${zh ? "创建时间" : "Created"}**: ${formatDateTime(report.createdAt, locale)}`,
-      `- **${zh ? "验收级别" : "Level"}**: ${levelLabels[report.level]}`,
+      `- **${zh ? "验收级别" : "Level"}**: ${report.testSetName ? `${report.testSetName} (${zh ? "自定义测试集" : "Custom TestSet"})` : levelLabels[report.level]}`,
       `- **${zh ? "状态" : "Status"}**: ${formatStatus(report.status, locale)}`,
       "",
       zh
@@ -338,7 +358,7 @@ export function ChannelChecksView({
         </div>
         <div className="header-actions">
           <button className="btn" type="button" onClick={onMonitor}>
-            <span>{t("巡检与趋势", "Monitors & Trends")}</span>
+            <span>{t("巡检与 SLA", "Monitors & SLA")}</span>
             <Icons.ArrowRight size={14} />
           </button>
         </div>
@@ -399,6 +419,8 @@ export function ChannelChecksView({
 
           <CheckTaskConfigCard
             drivers={drivers}
+            testSets={testSets}
+            testSetName={effectiveTestSetName}
             level={level}
             levelLabels={levelLabels}
             protocols={protocols}
@@ -410,7 +432,9 @@ export function ChannelChecksView({
             includePromptCache={includePromptCache}
             totalRuns={validation.totalRuns}
             valid={validation.valid}
+            issues={validation.issues}
             estimate={activeEstimate}
+            onSelectTestSet={setTestSetName}
             onSelectLevel={(nextLevel) => {
               setLevel(nextLevel);
               if (nextLevel === "agent" && agents.length === 0) {
@@ -474,7 +498,7 @@ export function ChannelChecksView({
                 {recent.map((c) => (
                   <option key={c.id} value={c.id}>
                     {formatDateTime(c.createdAt, locale)} ·{" "}
-                    {levelLabels[c.level]}
+                    {c.testSetName ?? levelLabels[c.level]}
                   </option>
                 ))}
               </select>

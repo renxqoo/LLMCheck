@@ -3,7 +3,8 @@ import type {
   ProtocolId,
   UsageAuditResult,
 } from "@llmcheck/spec";
-import { streamFailure } from "@llmcheck/protocols";
+import { reportedEffectiveInputTokens } from "@llmcheck/fingerprint";
+import { mergeUsage, streamFailure } from "@llmcheck/protocols";
 import { sendRaw } from "../helpers/raw-client.ts";
 import {
   deriveStatusFromAssertions,
@@ -69,10 +70,13 @@ export function buildReconciliationCase(
       const streamRecon = reconcileOutputTokensLocal(streamResp, ctx.model);
       const estOut = nonStreamRecon.estOut;
       const estStreamOut = streamRecon.estOut;
-      const repIn = nonStream.usage.inputTokens;
+      const repIn = reportedEffectiveInputTokens(nonStream.usage, ctx.protocol);
       const repOut = nonStream.usage.outputTokens;
       const auditedRepOut = nonStreamRecon.auditedReportedOut;
-      const streamIn = streamResp.usage.inputTokens;
+      const streamIn = reportedEffectiveInputTokens(
+        streamResp.usage,
+        ctx.protocol,
+      );
       const streamOut = streamResp.usage.outputTokens;
       const auditedStreamOut = streamRecon.auditedReportedOut;
 
@@ -196,7 +200,9 @@ export function buildReconciliationCase(
         tokenizerConfidence: effectiveTokenizerConfidence,
         inputDeltaRatio,
         outputDeltaRatio,
-        cacheReadObserved: false,
+        cacheReadObserved:
+          (nonStream.usage.cacheReadInputTokens ?? 0) > 0 ||
+          (streamResp.usage.cacheReadInputTokens ?? 0) > 0,
         anomalies,
       };
 
@@ -273,12 +279,7 @@ export function buildReconciliationCase(
         diagnostics: [nonStream.diagnostic, streamResp.diagnostic].filter(
           (d): d is NonNullable<typeof d> => Boolean(d),
         ),
-        usage: {
-          inputTokens: (repIn ?? 0) + (streamIn ?? 0),
-          outputTokens: (repOut ?? 0) + (streamOut ?? 0),
-          totalTokens:
-            (repIn ?? 0) + (streamIn ?? 0) + (repOut ?? 0) + (streamOut ?? 0),
-        },
+        usage: mergeUsage(nonStream.usage, streamResp.usage),
         usageAudit,
       };
     },

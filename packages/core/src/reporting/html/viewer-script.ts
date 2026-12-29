@@ -60,7 +60,7 @@ const DICT = {
     footerRight: "适用于内部审计归档与供应商验收沟通",
     status: { passed: "通过", failed: "失败", warning: "警告", flaky: "波动", skipped: "跳过", error: "错误", completed: "已完成", cancelled: "已取消", running: "运行中", budget_exceeded: "超出预算", aborted_on_restart: "重启中断" },
     verdict: { verified_genuine: "官方验证正品", likely_genuine: "高度可信正品", inconclusive: "结果待确认", suspicious: "存在异常疑点", confirmed_tampered_or_substituted: "确认篡改或套壳" },
-    layers: { L0_logprob_distribution: "L0 词元概率分布", L1_crypto_signature: "L1 加密思考签名", L2_tokenizer_metadata: "L2 分词器与元数据", L3_single_token_jsd: "L3 单词元分布散度", L3s_sequence_fingerprint: "L3s 整数序列指纹", L4_dynamic_anti_fraud: "L4 动态反作弊", L4b_behavioral_quantization: "L4b 行为与量化检测", L5_dynamic_capability: "L5 动态能力验证" },
+    layers: { L0_logprob_distribution: "L0 token 概率分布", L1_crypto_signature: "L1 加密思考签名", L2_tokenizer_metadata: "L2 分词器与元数据", L3_single_token_jsd: "L3 单 token 分布散度", L3s_sequence_fingerprint: "L3s 整数序列指纹", L4_dynamic_anti_fraud: "L4 动态反作弊", L4b_behavioral_quantization: "L4b 行为与量化检测", L5_dynamic_capability: "L5 动态能力验证" },
     rubrics: { "strict-official": ["官方直连严苛标准", "面向官方直连接口的高标准基准：低延迟、严格计费与缓存校验、零假流式、零签名篡改。"], "relay-production": ["中转站生产可用标准", "面向第三方中转站与自建 AI 网关的均衡生产标准，合理容忍跨协议转换轻微开销。"], "dev-relaxed": ["开发调试宽松标准", "面向早期网关联调的宽松延迟与计费阈值，但仍阻断致命协议错误与篡改缺陷。"] },
   },
   en: {
@@ -140,7 +140,7 @@ const locText = (s) => {
   if (s === "Cross-Protocol Compatibility Matrix") return "跨协议兼容性矩阵";
   if (s === "Cross-Driver SDK Compatibility Matrix") return "跨 SDK 驱动兼容性矩阵";
   return String(s || "")
-    .replace(/Six-engine model authenticity, logprobs, behavioral & anti-downgrade forensics/gi, "7 引擎模型真伪、词元概率分布、行为特征与防降级深度取证")
+    .replace(/Six-engine model authenticity, logprobs, behavioral & anti-downgrade forensics/gi, "7 引擎模型真伪、token 概率分布、行为特征与防降级深度取证")
     .replace(/Interrupted \(CANCELLED\): Cancelled via API/gi, "任务已中断（手动取消）")
     .replace(/Interrupted \(CANCELLED\): Cancelled by user/gi, "任务已中断（用户取消）")
     .replace(/Interrupted \(CANCELLED\): Run timed out after (\d+)ms/gi, "任务超时中断（超过 $1ms）")
@@ -194,7 +194,7 @@ function renderAll() {
       '<div>' +
         '<div class="cover-eyebrow">' + esc(t.eyebrow) + '</div>' +
         '<h1>' + esc(d.targetName) + ' — ' + esc(t.titleSuffix) + '</h1>' +
-        '<div class="cover-sub">' + esc(fmtSt(d.status)) + ' · ' + esc(d.gatePassed ? t.gatePass : t.gateFail) + ' · ' + esc(d.rubricId) + '@' + esc(d.rubricVersion) + '</div>' +
+        '<div class="cover-sub">' + esc(fmtSt(d.status)) + ' · ' + esc(d.gatePassed ? t.gatePass : t.gateFail) + ' · ' + esc(d.rubricId) + '@' + esc(d.rubricVersion) + (d.testSetName ? ' · TestSet ' + esc(d.testSetName) + (d.testSetVersion ? ' v' + esc(d.testSetVersion) : '') : '') + '</div>' +
       '</div>' +
       '<div class="grade-seal">' +
         '<div class="grade-seal-label">' + esc(t.gradeLabel) + '</div>' +
@@ -232,7 +232,7 @@ function renderAll() {
           ? (LOCALE === "zh" ? "验收不通过：" + failingDimNames.join("、") + "未达标" : "Audit Failed: " + failingDimNames.join(", ") + " below quality bar")
           : (LOCALE === "zh" ? "验收不通过：存在未通过的关键用例或门禁项" : "Audit Failed: Quality gate or critical case failed");
   const execDesc = LOCALE === "zh"
-    ? "共执行 " + d.caseTotal + " 项用例（通过 " + d.casePassed + " 项、警告 " + d.caseWarned + " 项、失败 " + d.caseFailed + " 项、波动 " + d.caseFlaky + " 项），累计消耗 " + (d.totalInputTokens + d.totalOutputTokens).toLocaleString() + " 词元，估算费用 $" + d.estimatedCostUsd.toFixed(4) + "。"
+    ? "共执行 " + d.caseTotal + " 项用例（通过 " + d.casePassed + " 项、警告 " + d.caseWarned + " 项、失败 " + d.caseFailed + " 项、波动 " + d.caseFlaky + " 项），累计消耗 " + (d.totalInputTokens + d.totalOutputTokens).toLocaleString() + " token，估算费用 $" + d.estimatedCostUsd.toFixed(4) + "。"
     : "Executed " + d.caseTotal + " case(s) (" + d.casePassed + " passed, " + d.caseWarned + " warned, " + d.caseFailed + " failed, " + d.caseFlaky + " flaky) across " + (d.totalInputTokens + d.totalOutputTokens).toLocaleString() + " tokens ($" + d.estimatedCostUsd.toFixed(4) + " est.).";
 
   const ttftVal = d.ttftDistribution && d.ttftDistribution.count > 0
@@ -240,8 +240,8 @@ function renderAll() {
     : "—";
   const primaryTps = d.economics ? (d.economics.avgDecodeTps ?? d.economics.avgE2eTps) : undefined;
   const tpsSub = primaryTps
-    ? primaryTps + (LOCALE === "zh" ? " 词元/秒 · 缓存省 " : " tok/s · cache ") + (d.economics.cacheSavingsPct ?? 0) + "%"
-    : (d.totalInputTokens + d.totalOutputTokens).toLocaleString() + (LOCALE === "zh" ? " 词元" : " tokens");
+    ? primaryTps + (LOCALE === "zh" ? " token/秒 · 缓存省 " : " tok/s · cache ") + (d.economics.cacheSavingsPct ?? 0) + "%"
+    : (d.totalInputTokens + d.totalOutputTokens).toLocaleString() + (LOCALE === "zh" ? " token" : " tokens");
   const kvVal = d.economics && d.economics.cacheHitRatePct != null ? d.economics.cacheHitRatePct + "%" : "0%";
   const kvSub = d.economics && d.economics.totalCacheReadTokens
     ? (LOCALE === "zh" ? "命中读 " : "Read ") + d.economics.totalCacheReadTokens.toLocaleString() + (LOCALE === "zh" ? " · 省 " : " · save ") + (d.economics.cacheSavingsPct ?? 0) + "%"
@@ -279,10 +279,29 @@ function renderAll() {
       '</div></div>';
   }
 
+  let evalHtml = "";
+  if (d.evaluation) {
+    const ev = d.evaluation;
+    const evTone = ev.verdict === "pass" ? "pass" : ev.verdict === "warn" ? "warn" : "fail";
+    const evRows = (ev.ruleResults || []).map((r) => {
+      const stCls = r.status === "pass" ? "pass" : r.status === "warn" ? "warn" : r.status === "skipped" || r.status === "info" ? "" : "fail";
+      const obs = r.observedValue === undefined || r.observedValue === null ? "—" : String(r.observedValue);
+      const tgt = r.target === undefined ? "—" : typeof r.target === "string" ? r.target : JSON.stringify(r.target);
+      return '<tr><td><b>' + esc(r.label || r.field) + '</b><div class="muted mono">' + esc(r.field) + ' ' + esc(r.op) + '</div></td><td class="mono">' + esc(obs) + '</td><td class="mono">' + esc(tgt) + '</td><td><span class="pill ' + stCls + '">' + esc(String(r.status || "").toUpperCase()) + '</span></td><td>' + esc(r.message || "") + '</td></tr>';
+    }).join("");
+    evalHtml =
+      '<div class="sub-panel" style="margin-top:14px">' +
+        '<div class="dim-row" style="margin-bottom:8px"><div><b>' + (LOCALE === "zh" ? "自定义测试集评估结论" : "Custom TestSet Evaluation") + '</b> <span class="pill mono">' + esc(ev.testSetName || d.testSetName || "") + (ev.testSetVersion ? ' v' + esc(ev.testSetVersion) : '') + '</span></div><div><span class="pill ' + evTone + '">' + esc(ev.verdictLabel || ev.verdict) + '</span> <b class="mono" style="margin-left:8px">' + esc(ev.customScore) + '/100</b></div></div>' +
+        '<p class="muted" style="margin:0 0 10px">' + esc(ev.summary || "") + '</p>' +
+        (evRows ? '<div class="table-wrap"><table><thead><tr><th>' + (LOCALE === "zh" ? "规则" : "Rule") + '</th><th>' + (LOCALE === "zh" ? "实测值" : "Observed") + '</th><th>' + (LOCALE === "zh" ? "目标" : "Target") + '</th><th>' + (LOCALE === "zh" ? "状态" : "Status") + '</th><th>' + (LOCALE === "zh" ? "说明" : "Message") + '</th></tr></thead><tbody>' + evRows + '</tbody></table></div>' : '') +
+      '</div>';
+  }
+
   document.getElementById("sec-score").innerHTML =
     '<div class="sec-head"><h2 class="sec-title"><span class="sec-num">02</span>' + esc(t.secScore) + '</h2></div>' +
     (testedDims.length > 0 ? '<div class="dim-grid">' + dimCards + '</div>' : '<div class="sub-panel muted">' + (LOCALE === "zh" ? "暂无已评估维度。" : "No evaluated dimensions.") + '</div>') +
     (untestedDims.length > 0 ? '<div class="muted" style="margin-top:10px">' + esc(t.untestedDims) + '：' + untestedDims.map((x) => esc(x.name)).join(" · ") + '</div>' : '') +
+    evalHtml +
     rubricHtml;
 
   // Section 3: Model Authenticity Forensics
@@ -293,14 +312,17 @@ function renderAll() {
     const fpBlocks = d.fingerprintReports.map((fp) => {
       const fpCls = fp.verdict.includes("genuine") ? "pass" : fp.verdict === "confirmed_tampered_or_substituted" ? "fail" : "warn";
       const candRows = (fp.topCandidates || []).slice(0, 5).map((c, idx) =>
-        '<tr><td class="mono">' + (idx + 1) + '</td><td class="mono"><b>' + esc(c.modelId) + '</b></td><td>' + esc(c.family || "—") + '</td><td class="mono">' + ((c.posteriorProbability ?? c.similarity) * 100).toFixed(1) + '%</td><td class="mono">' + (c.jsdDistance != null ? c.jsdDistance.toFixed(3) : '—') + '</td></tr>'
+        '<tr><td class="mono">' + (idx + 1) + '</td><td class="mono"><b>' + esc(c.modelId) + '</b></td><td>' + esc(c.family || "—") + '</td><td class="mono">' + ((c.posteriorProbability ?? c.similarity) * 100).toFixed(1) + '%</td><td class="mono">' + (c.engineScores && c.engineScores.sequence != null ? (c.engineScores.sequence * 100).toFixed(0) + '%' : '—') + '</td><td class="mono">' + (c.jsdDistance != null ? c.jsdDistance.toFixed(3) : '—') + '</td></tr>'
       ).join("");
+      const bankBadge = fp.statisticalSummary && fp.statisticalSummary.sequenceBankSource
+        ? ' <span class="pill mono">' + esc(fp.statisticalSummary.sequenceBankSource) + '</span>'
+        : '';
       const layerRows = (fp.layers || []).map((ly) =>
         '<tr><td class="mono">' + esc(fmtLayer(ly.layer)) + '</td><td>' + badge(ly.status) + '</td><td>' + esc(ly.summary) + '</td></tr>'
       ).join("");
       return '<div class="sub-panel">' +
-        '<div class="dim-row" style="margin-bottom:10px"><div><b class="mono" style="font-size:14px">' + esc(fp.claimedModel) + '</b> <span class="pill mono">' + esc(fp.protocol) + '</span></div><div><span class="pill ' + fpCls + '">' + esc(fmtVerdict(fp.verdict)) + '</span> <b class="mono" style="margin-left:8px">' + esc(fp.authenticityScore) + '/100</b></div></div>' +
-        (candRows ? '<div class="table-wrap" style="margin-bottom:10px"><table><thead><tr><th>#</th><th>' + (LOCALE === "zh" ? "候选模型" : "Candidate") + '</th><th>' + (LOCALE === "zh" ? "家族" : "Family") + '</th><th>' + (LOCALE === "zh" ? "匹配概率" : "Match") + '</th><th>JSD</th></tr></thead><tbody>' + candRows + '</tbody></table></div>' : '') +
+        '<div class="dim-row" style="margin-bottom:10px"><div><b class="mono" style="font-size:14px">' + esc(fp.claimedModel) + '</b> <span class="pill mono">' + esc(fp.protocol) + '</span>' + bankBadge + '</div><div><span class="pill ' + fpCls + '">' + esc(fmtVerdict(fp.verdict)) + '</span> <b class="mono" style="margin-left:8px">' + esc(fp.authenticityScore) + '/100</b></div></div>' +
+        (candRows ? '<div class="table-wrap" style="margin-bottom:10px"><table><thead><tr><th>#</th><th>' + (LOCALE === "zh" ? "候选模型" : "Candidate") + '</th><th>' + (LOCALE === "zh" ? "家族" : "Family") + '</th><th>' + (LOCALE === "zh" ? "匹配概率" : "Match") + '</th><th>' + (LOCALE === "zh" ? "序列指纹" : "Sequence") + '</th><th>JSD</th></tr></thead><tbody>' + candRows + '</tbody></table></div>' : '') +
         '<div class="table-wrap"><table><thead><tr><th>' + (LOCALE === "zh" ? "检测层" : "Layer") + '</th><th>' + (LOCALE === "zh" ? "状态" : "Status") + '</th><th>' + (LOCALE === "zh" ? "取证摘要" : "Summary") + '</th></tr></thead><tbody>' + layerRows + '</tbody></table></div>' +
       '</div>';
     }).join("");
@@ -352,7 +374,7 @@ function renderAll() {
       const cells = c.metrics.heatmapCells;
       const depths = Array.from(new Set(cells.map((x) => x.depthTokens)));
       const positions = Array.from(new Set(cells.map((x) => x.positionRatio))).sort((a, b) => a - b);
-      const head = '<tr><th>' + (LOCALE === "zh" ? "深度 (词元)" : "Depth (tok)") + '</th>' + positions.map((p) => '<th>' + esc(Math.round(p * 100)) + '%</th>').join("") + '</tr>';
+      const head = '<tr><th>' + (LOCALE === "zh" ? "深度 (token)" : "Depth (tok)") + '</th>' + positions.map((p) => '<th>' + esc(Math.round(p * 100)) + '%</th>').join("") + '</tr>';
       const body = depths.map((dep) => '<tr><td class="mono">' + esc(dep) + '</td>' + positions.map((pos) => {
         const hit = cells.find((x) => x.depthTokens === dep && x.positionRatio === pos);
         const ok = hit && hit.passed;
@@ -396,20 +418,28 @@ function renderCases() {
   const modelSel = '<select id="case-model" class="btn btn-sm" aria-label="Model"><option value="">' + esc(t.allModels) + '</option>' + (d.models || []).map((m) => '<option value="' + esc(m) + '">' + esc(m) + '</option>').join("") + '</select>';
 
   const rows = list.map((c, idx) => {
-    const assertHtml = (c.assertions || []).map((a) =>
-      '<div style="font-size:12px;margin-top:3px">' + (a.passed ? "✓" : "✕") + ' <b>' + esc(locText(a.name)) + '</b>：' + esc(locText(a.message)) + '</div>'
-    ).join("");
+    const assertHtml = (c.assertions || []).map((a) => {
+      const nameText = String(locText(a.name) || "").trim();
+      let msgText = String(locText(a.message) || "").trim();
+      if (msgText === nameText) msgText = "";
+      else if (nameText && (msgText.startsWith(nameText + ":") || msgText.startsWith(nameText + "："))) {
+        msgText = msgText.slice(nameText.length + 1).trim();
+      }
+      return '<div style="font-size:12px;margin-top:3px">' + (a.passed ? "✓" : "✕") + ' <b>' + esc(nameText) + '</b>' + (msgText ? '：' + esc(msgText) : '') + '</div>';
+    }).join("");
     const diagHtml = (c.diagnostics || []).map((dg) =>
       '<div class="diag"><b>[' + esc(dg.stage) + ' / ' + esc(dg.category) + ']</b> ' + (LOCALE === "zh" ? "责任方：" : "Owner: ") + '<code>' + esc(dg.owner) + '</code><br/>' + esc(dg.why) + '<br/><span class="muted">' + (LOCALE === "zh" ? "修复建议：" : "Fix: ") + esc(dg.remediation) + '</span></div>'
     ).join("");
     const curlBtn = c.reproCurl ? '<div style="margin-top:6px" class="no-print"><button class="btn btn-sm" onclick="window.__copyCaseCurl(' + idx + ', this)">' + esc(t.copyCurl) + '</button></div>' : '';
-    return '<tr><td><div class="mono"><b>' + esc(c.ruleId ? '[' + c.ruleId + '] ' : '') + esc(c.caseId) + '</b></div><div class="muted">' + esc(locText(c.title)) + '</div>' + curlBtn + '</td><td class="mono">' + esc(c.protocol) + '<div class="muted">' + esc(c.driver) + '</div></td><td>' + badge(c.status) + '<div class="muted">' + (LOCALE === "zh" ? "尝试 " : "att ") + esc(c.attempts || 1) + '</div></td><td class="mono">' + esc(Math.round(c.durationMs)) + 'ms</td><td>' + assertHtml + diagHtml + '</td></tr>';
+    const durMs = Math.max(0, Math.round(Number(c.durationMs) || 0));
+    const durStr = durMs < 1000 ? durMs + 'ms' : durMs < 60000 ? (durMs / 1000).toFixed(2) + 's' : Math.floor(Math.round(durMs / 1000) / 60) + 'm ' + (Math.round(durMs / 1000) % 60) + 's';
+    return '<tr><td><div class="mono break-anywhere"><b>' + esc(c.ruleId ? '[' + c.ruleId + '] ' : '') + esc(c.caseId) + '</b></div><div class="muted">' + esc(locText(c.title)) + '</div>' + curlBtn + '</td><td class="mono nowrap">' + esc(c.protocol) + '<div class="muted">' + esc(c.driver) + '</div></td><td class="nowrap">' + badge(c.status) + '<div class="muted">' + (LOCALE === "zh" ? "第 " + esc(c.attempts || 1) + " 次" : "att " + esc(c.attempts || 1)) + '</div></td><td class="mono nowrap text-right" title="' + esc(Math.round(c.durationMs)) + ' ms">' + esc(durStr) + '</td><td>' + assertHtml + diagHtml + '</td></tr>';
   }).join("");
 
   document.getElementById("sec-cases").innerHTML =
     '<div class="sec-head"><h2 class="sec-title"><span class="sec-num">05</span>' + esc(t.secCases) + '</h2><span class="sec-hint">' + list.length + '/' + (d.cases || []).length + '</span></div>' +
     '<div class="filters no-print">' + modelSel + filterBtns + '</div>' +
-    (rows ? '<div class="table-wrap"><table><thead><tr><th>' + (LOCALE === "zh" ? "规则 / 用例" : "Rule / Case") + '</th><th>' + (LOCALE === "zh" ? "协议 / 驱动" : "Protocol") + '</th><th>' + (LOCALE === "zh" ? "状态" : "Status") + '</th><th>' + (LOCALE === "zh" ? "耗时" : "Duration") + '</th><th>' + (LOCALE === "zh" ? "断言与根因诊断" : "Assertions & Diagnostics") + '</th></tr></thead><tbody>' + rows + '</tbody></table></div>' : '<div class="sub-panel muted">' + esc(t.noCases) + '</div>');
+    (rows ? '<div class="table-wrap"><table><thead><tr><th>' + (LOCALE === "zh" ? "规则 / 用例" : "Rule / Case") + '</th><th class="nowrap">' + (LOCALE === "zh" ? "协议 / 驱动" : "Protocol") + '</th><th class="nowrap">' + (LOCALE === "zh" ? "状态" : "Status") + '</th><th class="nowrap text-right">' + (LOCALE === "zh" ? "耗时" : "Duration") + '</th><th>' + (LOCALE === "zh" ? "断言与根因诊断" : "Assertions & Diagnostics") + '</th></tr></thead><tbody>' + rows + '</tbody></table></div>' : '<div class="sub-panel muted">' + esc(t.noCases) + '</div>');
 
   const sel = document.getElementById("case-model");
   if (sel) {

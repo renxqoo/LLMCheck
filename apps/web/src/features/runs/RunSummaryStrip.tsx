@@ -1,6 +1,7 @@
 import React, { useMemo } from "react";
 import type { RunDetail, WireExchange } from "@llmcheck/spec";
 import {
+  formatDurationCompact,
   formatRubricName,
   formatStatus,
   useI18n,
@@ -40,7 +41,7 @@ export function RunSummaryStrip({
         )
       : m.totalCacheCreationTokens > 0
         ? t(
-            `缓存写入 ${m.totalCacheCreationTokens.toLocaleString()} 词元（未触发热读）`,
+            `缓存写入 ${m.totalCacheCreationTokens.toLocaleString()} token（未触发热读）`,
             `Wrote ${m.totalCacheCreationTokens.toLocaleString()} tok (no warm read)`,
           )
         : t("未检测到 KV 缓存命中", "No KV cache hits observed");
@@ -53,7 +54,7 @@ export function RunSummaryStrip({
   const tpsSubParts: string[] = [];
   if (m.avgDecodeTps !== undefined && m.avgE2eTps !== undefined) {
     tpsSubParts.push(
-      t(`端到端 ${m.avgE2eTps} 词元/秒`, `E2E ${m.avgE2eTps} tok/s`),
+      t(`端到端 ${m.avgE2eTps} token/秒`, `E2E ${m.avgE2eTps} tok/s`),
     );
   }
   if (m.avgTpotMs !== undefined) {
@@ -61,7 +62,7 @@ export function RunSummaryStrip({
   }
   const tpsSub =
     tpsSubParts.join(" · ") ||
-    t("按有效输出词元统计", "Measured over valid output tokens");
+    t("按有效输出 token 统计", "Measured over valid output tokens");
 
   const ttftSubParts: string[] = [];
   if (m.ttftDistribution && m.ttftDistribution.count > 0) {
@@ -95,7 +96,7 @@ export function RunSummaryStrip({
           label={t("首字延迟 P50 / P95", "TTFT P50 / P95")}
           value={
             m.ttftDistribution && m.ttftDistribution.count > 0
-              ? `${m.ttftDistribution.p50Ms ?? "—"} / ${m.ttftDistribution.p95Ms ?? "—"}ms`
+              ? `${m.ttftDistribution.p50Ms !== undefined ? formatDurationCompact(m.ttftDistribution.p50Ms) : "—"} / ${m.ttftDistribution.p95Ms !== undefined ? formatDurationCompact(m.ttftDistribution.p95Ms) : "—"}`
               : "—"
           }
           sub={
@@ -113,7 +114,7 @@ export function RunSummaryStrip({
                   `$${m.effectiveUsdPer1MOutput}/百万输出${m.tpsPerUsd ? ` · ${m.tpsPerUsd} TPS/$` : ""}`,
                   `$${m.effectiveUsdPer1MOutput}/1M out${m.tpsPerUsd ? ` · ${m.tpsPerUsd} TPS/$` : ""}`,
                 )
-              : `${(m.totalInputTokens + m.totalOutputTokens).toLocaleString()} ${t("词元", "tok")}`
+              : `${(m.totalInputTokens + m.totalOutputTokens).toLocaleString()} ${t("token", "tok")}`
           }
         />
       </div>
@@ -128,7 +129,7 @@ export function RunSummaryStrip({
           label={tpsLabel}
           value={
             tpsPrimary !== undefined
-              ? `${tpsPrimary} ${t("词元/秒", "tok/s")}`
+              ? `${tpsPrimary} ${t("token/秒", "tok/s")}`
               : "—"
           }
           sub={tpsSub}
@@ -137,7 +138,7 @@ export function RunSummaryStrip({
           label={t("预填充速度与流式抖动", "Prefill TPS & ITL P95")}
           value={
             m.avgPrefillTps !== undefined
-              ? `${m.avgPrefillTps} ${t("词元/秒", "tok/s")}`
+              ? `${m.avgPrefillTps} ${t("token/秒", "tok/s")}`
               : m.itlP95Ms !== undefined
                 ? `ITL P95 ${m.itlP95Ms}ms`
                 : "—"
@@ -157,10 +158,10 @@ export function RunSummaryStrip({
           sub={
             m.totalReasoningTokens > 0
               ? t(
-                  `思考 ${m.totalReasoningTokens.toLocaleString()} 词元（占输出 ${m.reasoningSharePct ?? 0}%）`,
+                  `思考 ${m.totalReasoningTokens.toLocaleString()} token（占输出 ${m.reasoningSharePct ?? 0}%）`,
                   `Reasoning ${m.totalReasoningTokens.toLocaleString()} tok (${m.reasoningSharePct ?? 0}% of out)`,
                 )
-              : t("总输入 / 总输出词元", "Total input / output tokens")
+              : t("总输入 / 总输出 token", "Total input / output tokens")
           }
         />
       </div>

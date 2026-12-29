@@ -28,9 +28,16 @@ function meanRounded(
   );
 }
 
+export interface JudgeCostBreakdown {
+  readonly costUsd: number;
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+}
+
 export function computeRunSummaryMetrics(
   caseResults: readonly CaseResult[],
   budgetSnap: BudgetSnapshot,
+  judge?: JudgeCostBreakdown,
 ): RunSummaryMetrics {
   const ttfts: number[] = [];
   const ttfcs: number[] = [];
@@ -102,12 +109,20 @@ export function computeRunSummaryMetrics(
   const avgPrefillTps = meanRounded(prefillTpsList, 2);
   const avgTpotMs = meanRounded(tpotList, 2);
 
-  const validOutputTokens = budgetSnap.totalOutputTokens;
+  const judgeCostUsd = judge?.costUsd ?? 0;
+  const judgeInputTokens = judge?.inputTokens ?? 0;
+  const judgeOutputTokens = judge?.outputTokens ?? 0;
+  const validOutputTokens = Math.max(
+    0,
+    budgetSnap.totalOutputTokens - judgeOutputTokens,
+  );
+  const auditedCostUsd = Math.max(
+    0,
+    budgetSnap.estimatedCostUsd - judgeCostUsd,
+  );
   const effectiveUsdPer1MOutput =
     validOutputTokens > 0
-      ? Math.round(
-          (budgetSnap.estimatedCostUsd / validOutputTokens) * 1_000_000 * 100,
-        ) / 100
+      ? Math.round((auditedCostUsd / validOutputTokens) * 1_000_000 * 100) / 100
       : undefined;
   const primaryTps = avgDecodeTps ?? avgE2eTps;
   const tpsPerUsd =
@@ -117,7 +132,11 @@ export function computeRunSummaryMetrics(
       ? Math.round((primaryTps / effectiveUsdPer1MOutput) * 100) / 100
       : undefined;
 
-  const totalInput = Math.max(totalEffectiveInput, budgetSnap.totalInputTokens);
+  const candidateBudgetInput = Math.max(
+    0,
+    budgetSnap.totalInputTokens - judgeInputTokens,
+  );
+  const totalInput = Math.max(totalEffectiveInput, candidateBudgetInput);
   const cacheHitRatePct =
     totalCacheReadTokens > 0 && totalInput > 0
       ? Math.min(
@@ -135,6 +154,9 @@ export function computeRunSummaryMetrics(
 
   const economics: EconomicsMetrics = {
     totalEstimatedCostUsd: budgetSnap.estimatedCostUsd,
+    ...(judgeCostUsd > 0
+      ? { judgeCostUsd: Math.round(judgeCostUsd * 1_000_000) / 1_000_000 }
+      : {}),
     validOutputTokens,
     totalInputTokens: totalInput > 0 ? totalInput : undefined,
     totalCacheReadTokens:

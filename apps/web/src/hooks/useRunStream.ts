@@ -1,11 +1,19 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { RunEvent } from "@llmcheck/spec";
 import { subscribeRunEvents } from "../api/sse.ts";
+import {
+  applyRunEventToLiveState,
+  createInitialLiveRunState,
+  formatLiveRunEvent,
+  type LiveRunState,
+} from "../shared/live/liveRunState.ts";
+import type { Locale } from "../shared/i18n/index.tsx";
 import { toErrorMessage } from "../shared/utils/errors.ts";
 
 export interface StartRunStreamOptions {
   initialLogs?: string[];
   maxLogs?: number;
+  locale?: Locale;
   formatEvent?: (ev: RunEvent) => string | null;
   onEvent?: (ev: RunEvent) => void;
   onCompleted?: (
@@ -19,6 +27,7 @@ export interface StartRunStreamOptions {
 export interface UseRunStreamResult {
   activeRunId: string | null;
   logs: string[];
+  liveState: LiveRunState;
   streamError: string | null;
   startStream: (runId: string, opts?: StartRunStreamOptions) => void;
   stopStream: () => void;
@@ -27,23 +36,15 @@ export interface UseRunStreamResult {
 }
 
 export function defaultFormatRunEvent(ev: RunEvent): string {
-  switch (ev.type) {
-    case "case.finished":
-      return `[${ev.result.status.toUpperCase()}] ${ev.result.caseId} (${Math.round(ev.result.durationMs)}ms${ev.result.ttftMs ? ` ttft=${Math.round(ev.result.ttftMs)}ms` : ""})`;
-    case "step.completed":
-      return `  ↳ step ${ev.stepIndex + 1}/${ev.totalSteps}: ${ev.summary}`;
-    case "budget.updated":
-      return `  $ budget: $${ev.estimatedCostUsd.toFixed(4)} / $${ev.budgetLimitUsd.toFixed(2)} (${ev.totalTokens} tok)`;
-    case "run.completed":
-      return `■ Completed: ${ev.summary.status.toUpperCase()} — Grade ${ev.summary.scorecard.grade} (${ev.summary.scorecard.overall}/100)`;
-    default:
-      return ev.type;
-  }
+  return formatLiveRunEvent(ev, "en");
 }
 
 export function useRunStream(): UseRunStreamResult {
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
   const [logs, setLogs] = useState<string[]>([]);
+  const [liveState, setLiveState] = useState<LiveRunState>(() =>
+    createInitialLiveRunState(),
+  );
   const [streamError, setStreamError] = useState<string | null>(null);
   const unsubRef = useRef<(() => void) | null>(null);
 
@@ -65,13 +66,18 @@ export function useRunStream(): UseRunStreamResult {
       unsubRef.current?.();
       unsubRef.current = null;
 
-      const maxLogs = opts?.maxLogs ?? 200;
-      const format = opts?.formatEvent ?? defaultFormatRunEvent;
+      const maxLogs = opts?.maxLogs ?? 300;
+      const locale = opts?.locale ?? "zh";
+      const format =
+        opts?.formatEvent ?? ((ev: RunEvent) => formatLiveRunEvent(ev, locale));
 
       setStreamError(null);
       setActiveRunId(runId);
+      setLiveState(createInitialLiveRunState(runId));
       if (opts?.initialLogs) {
         setLogs(opts.initialLogs);
+      } else {
+        setLogs([]);
       }
 
       unsubRef.current = subscribeRunEvents(
@@ -81,6 +87,7 @@ export function useRunStream(): UseRunStreamResult {
           if (line !== null) {
             setLogs((prev) => [...prev.slice(-maxLogs), line]);
           }
+          setLiveState((prev) => applyRunEventToLiveState(prev, ev, locale));
           opts?.onEvent?.(ev);
           if (ev.type === "run.completed") {
             setActiveRunId(null);
@@ -104,12 +111,16 @@ export function useRunStream(): UseRunStreamResult {
     [],
   );
 
-  const clearLogs = useCallback(() => setLogs([]), []);
+  const clearLogs = useCallback(() => {
+    setLogs([]);
+    setLiveState(createInitialLiveRunState());
+  }, []);
   const clearError = useCallback(() => setStreamError(null), []);
 
   return {
     activeRunId,
     logs,
+    liveState,
     streamError,
     startStream,
     stopStream,

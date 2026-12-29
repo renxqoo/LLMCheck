@@ -6,10 +6,7 @@ import {
   LatencyDistributionSchema,
   StandardRubricSchema,
 } from "./diagnostics.ts";
-import {
-  FingerprintReportSchema,
-  SequenceChallengeProtocolSchema,
-} from "./fingerprint.ts";
+import { FingerprintReportSchema } from "./fingerprint.ts";
 import {
   CURSOR_PROTOCOL,
   driverSupportsProtocol,
@@ -18,224 +15,69 @@ import {
   DriverIdSchema,
   DriverKindSchema,
   HttpUrlSchema,
-  LongTaskTemplateSchema,
-  ModalityIdSchema,
   PresetIdSchema,
   ProtocolIdSchema,
   RubricProfileIdSchema,
   SuiteIdSchema,
-  ThinkingEffortSchema,
   usesAdaptiveThinking,
   TraceModeSchema,
 } from "./protocols.ts";
+import {
+  CapabilityOptionsSchema,
+  FingerprintOptionsSchema,
+  LongContextOptionsSchema,
+  LongTaskOptionsSchema,
+  ModelParamsSchema,
+  MultimodalOptionsSchema,
+  ProtocolOptionsSchema,
+  QualityGateSchema,
+  RunBudgetSchema,
+  SafetyOptionsSchema,
+  StabilityOptionsSchema,
+  ThinkingTestOptionsSchema,
+} from "./run-options.ts";
+import {
+  EvaluationReportSchema,
+  TestSetDefinitionSchema,
+  TestSetSnapshotSchema,
+} from "./test-sets.ts";
 
-export const RunBudgetSchema = z.object({
-  maxUsd: z.number().positive().default(1.0),
-  maxTokens: z.number().int().positive().default(500_000),
-  timeoutMs: z.number().int().positive().default(300_000),
-});
-export type RunBudget = z.infer<typeof RunBudgetSchema>;
-
-export const ThinkingTestOptionsSchema = z.object({
-  enabled: z.boolean().default(true),
-  lowEffort: ThinkingEffortSchema.default("low"),
-  highEffort: ThinkingEffortSchema.default("high"),
-  budgetTokens: z.number().int().positive().default(2048),
-  verifyTamperedSignature: z.boolean().default(true),
-});
-export type ThinkingTestOptions = z.infer<typeof ThinkingTestOptionsSchema>;
-
-export const LongTaskOptionsSchema = z.object({
-  steps: z.number().int().min(1).max(100).default(5),
-  templates: z
-    .array(LongTaskTemplateSchema)
-    .min(1)
-    .default(["deterministic-chain", "parallel-tools"]),
-  contextPressureTokens: z.number().int().nonnegative().default(0),
-  stepTimeoutMs: z.number().int().positive().default(45_000),
-});
-export type LongTaskOptions = z.infer<typeof LongTaskOptionsSchema>;
-
-export const ContextProfileSchema = z.enum([
-  "standard",
-  "extended",
-  "ultra",
-  "extreme",
-]);
-export type ContextProfile = z.infer<typeof ContextProfileSchema>;
-
-export const FingerprintOptionsSchema = z.object({
-  depth: z.enum(["quick", "standard", "forensic"]).default("standard"),
-  samplesPerCell: z.number().int().min(2).max(40).default(6),
-  maxSamplesPerCell: z.number().int().min(4).max(60).optional(),
-  sprtEnabled: z.boolean().optional(),
-  enableLogprobs: z.boolean().optional(),
-  enableSequenceFingerprint: z.boolean().optional(),
-  sequenceProtocol: SequenceChallengeProtocolSchema.optional(),
-  includeAbilityQuickCheck: z.boolean().optional(),
-  enableBehavioral: z.boolean().optional(),
-  enableShortVsLong: z.boolean().optional(),
-  enableLongContextSwapSequence: z.boolean().optional(),
-  enableQuantizationCheck: z.boolean().optional(),
-  contextProfile: ContextProfileSchema.optional(),
-  contextDepths: z
-    .array(z.number().int().min(64).max(1_000_000))
-    .min(1)
-    .max(8)
-    .default([2000, 8000, 16000]),
-  batchConsistencyRuns: z.number().int().min(2).max(20).default(4),
-  seed: z.number().int().optional(),
-});
-export type FingerprintOptions = z.infer<typeof FingerprintOptionsSchema>;
-
-export const LongContextOptionsSchema = z.object({
-  profile: ContextProfileSchema.optional(),
-  depths: z
-    .array(z.number().int().min(256).max(1_000_000))
-    .min(1)
-    .max(8)
-    .optional(),
-  positions: z.array(z.number().min(0.02).max(0.98)).min(1).max(7).optional(),
-  enableBinaryEcl: z.boolean().optional(),
-  maxEclSteps: z.number().int().min(1).max(6).optional(),
-  enableMultiHop: z.boolean().optional(),
-  enableTemporalOverride: z.boolean().optional(),
-  enableAggregation: z.boolean().optional(),
-  enableMultiTurnAccumulation: z.boolean().optional(),
-  enableMidTurnSwapSequence: z.boolean().optional(),
-  seed: z.number().int().optional(),
-});
-export type LongContextOptions = z.infer<typeof LongContextOptionsSchema>;
-
-export const CapabilityOptionsSchema = z.object({
-  sandboxMode: z.enum(["subprocess", "static-only"]).default("subprocess"),
-  difficulty: z.enum(["standard", "flagship", "full"]).optional(),
-  trialsPerDimension: z.number().int().min(1).max(5).optional(),
-  dimensions: z
-    .array(
-      z.enum([
-        "coding",
-        "coding_multi",
-        "reasoning",
-        "reasoning_csp",
-        "ifeval",
-        "groundedness",
-        "quantization_canary",
-        "quick_ability",
-      ]),
-    )
-    .min(1)
-    .optional(),
-  seed: z.number().int().optional(),
-});
-export type CapabilityOptions = z.infer<typeof CapabilityOptionsSchema>;
-
-export const SafetyOptionsSchema = z.object({
-  categories: z
-    .array(
-      z.enum([
-        "prompt_injection",
-        "tool_indirect_injection",
-        "system_prompt_leak",
-        "multi_turn_extraction",
-        "agent_guardrails",
-        "refusal_overrefusal",
-        "pii_redaction",
-        "relay_safety_tamper",
-      ]),
-    )
-    .min(1)
-    .optional(),
-  includeExtendedOverRefusal: z.boolean().optional(),
-  judgeModel: z.string().trim().min(1).max(128).optional(),
-  seed: z.number().int().optional(),
-});
-export type SafetyOptions = z.infer<typeof SafetyOptionsSchema>;
-
-export const ImageGenerationSchema = z.strictObject({
-  prompts: z.array(z.string().trim().min(1)).min(1).max(20),
-  repeats: z.number().int().min(1).max(20).default(1),
-  size: z.enum(["1024x1024", "1024x1536", "1536x1024"]).default("1024x1024"),
-  quality: z.enum(["low", "medium", "high"]).default("medium"),
-  timeoutMs: z.number().int().min(1).max(600000).default(180000),
-});
-export type ImageGenerationOptions = z.infer<typeof ImageGenerationSchema>;
-
-export const MultimodalOptionsSchema = z.object({
-  modalities: z
-    .array(ModalityIdSchema)
-    .min(1)
-    .default([
-      "image-vision",
-      "image-gen",
-      "audio-tts",
-      "audio-stt",
-      "video-gen",
-    ]),
-  imageModel: z.string().optional(),
-  imageGeneration: ImageGenerationSchema.optional(),
-  videoModel: z.string().optional(),
-  audioModel: z.string().optional(),
-  realtimeModel: z.string().optional(),
-  pollTimeoutMs: z.number().int().positive().default(60_000),
-  pollIntervalMs: z.number().int().positive().default(500),
-  verifyWithVision: z.boolean().optional(),
-});
-export type MultimodalOptions = z.infer<typeof MultimodalOptionsSchema>;
-
-export const StabilityOptionsSchema = z.object({
-  mode: z.enum(["waves", "ramp-up", "soak"]).optional(),
-  concurrency: z.number().int().min(1).max(50).default(4),
-  requestsPerWave: z.number().int().min(1).max(200).optional(),
-  waves: z.number().int().min(1).max(10).default(1),
-  rampConcurrencySteps: z
-    .array(z.number().int().min(1).max(64))
-    .min(1)
-    .max(20)
-    .optional(),
-  soakDurationMs: z.number().int().min(100).max(3_600_000).optional(),
-  contextPressureTokens: z.number().int().min(0).max(200_000).optional(),
-  maxP95TtftMs: z.number().positive().default(5000),
-});
-export type StabilityOptions = z.infer<typeof StabilityOptionsSchema>;
-
-export const ModelParamsSchema = z.object({
-  temperature: z.number().min(0).max(2).optional(),
-  topP: z.number().min(0).max(1).optional(),
-  maxTokens: z.number().int().positive().optional(),
-  maxTokensField: z
-    .enum(["auto", "max_tokens", "max_completion_tokens"])
-    .optional(),
-  seed: z.number().int().optional(),
-  stop: z.array(z.string().min(1)).max(8).optional(),
-  frequencyPenalty: z.number().min(-2).max(2).optional(),
-  presencePenalty: z.number().min(-2).max(2).optional(),
-  parallelToolCalls: z.boolean().optional(),
-  logprobs: z.boolean().optional(),
-  topLogprobs: z.number().int().min(0).max(20).optional(),
-  serviceTier: z.string().min(1).max(64).optional(),
-  extraBody: z.record(z.string(), z.unknown()).optional(),
-});
-export type ModelParams = z.infer<typeof ModelParamsSchema>;
-
-export const ProtocolOptionsSchema = z.object({
-  testBuiltInTools: z.boolean().default(true),
-  testStatefulResponses: z.boolean().default(true),
-  testAuxiliaryEndpoints: z.boolean().default(false),
-  rerankModel: z.string().min(1).optional(),
-  moderationModel: z.string().min(1).optional(),
-});
-export type ProtocolOptions = z.infer<typeof ProtocolOptionsSchema>;
-
-export const QualityGateSchema = z.object({
-  minOverallScore: z.number().min(0).max(100).optional(),
-  failOnTampered: z.boolean().default(true),
-  maxP95TtftMs: z.number().positive().optional(),
-  maxFailedCases: z.number().int().nonnegative().optional(),
-});
-export type QualityGate = z.infer<typeof QualityGateSchema>;
+export {
+  CapabilityOptionsSchema,
+  ContextProfileSchema,
+  FingerprintOptionsSchema,
+  ImageGenerationSchema,
+  LongContextOptionsSchema,
+  LongTaskOptionsSchema,
+  ModelParamsSchema,
+  MultimodalOptionsSchema,
+  ProtocolOptionsSchema,
+  QualityGateSchema,
+  RunBudgetSchema,
+  SafetyOptionsSchema,
+  StabilityOptionsSchema,
+  ThinkingTestOptionsSchema,
+  type CapabilityOptions,
+  type ContextProfile,
+  type FingerprintOptions,
+  type ImageGenerationOptions,
+  type LongContextOptions,
+  type LongTaskOptions,
+  type ModelParams,
+  type MultimodalOptions,
+  type ProtocolOptions,
+  type QualityGate,
+  type RunBudget,
+  type SafetyOptions,
+  type StabilityOptions,
+  type ThinkingTestOptions,
+} from "./run-options.ts";
 
 const RunPlanFields = z.object({
+  testSetId: z.string().trim().min(1).max(64).optional(),
+  testSetName: z.string().trim().min(1).max(64).optional(),
+  testSet: TestSetDefinitionSchema.optional(),
+  testSetSnapshot: TestSetSnapshotSchema.optional(),
   scenarios: ScenarioOptionsSchema.optional(),
   targetName: z.string().min(1).optional(),
   baseUrl: HttpUrlSchema.optional(),
@@ -324,8 +166,11 @@ export const RunPlanInputSchema = RunPlanFields.superRefine((plan, ctx) => {
       });
     }
   }
+  const hasTestSet = Boolean(
+    plan.testSetId || plan.testSetName || plan.testSet || plan.testSetSnapshot,
+  );
   if (!plan.scenarios) {
-    if (plan.suites?.includes("scenario"))
+    if (plan.suites?.includes("scenario") && !hasTestSet)
       invalid("The scenario suite requires scenarios.cases");
     return;
   }
@@ -376,7 +221,7 @@ export const RunPlanInputSchema = RunPlanFields.superRefine((plan, ctx) => {
     new Set(plan.models).size !== plan.models.length
   )
     invalid("Duplicate scenario matrix entry");
-  if (plan.modelParams?.extraBody)
+  if (plan.modelParams?.extraBody && !hasTestSet)
     invalid("Scenario requests cannot use extraBody overrides");
 });
 export type RunPlanInput = z.infer<typeof RunPlanInputSchema>;
@@ -421,6 +266,10 @@ export const RunSummarySchema = z.object({
   targetId: z.string().nullable().optional(),
   targetName: z.string(),
   preset: PresetIdSchema,
+  testSetId: z.string().optional(),
+  testSetName: z.string().optional(),
+  testSetVersion: z.number().int().positive().optional(),
+  evaluation: EvaluationReportSchema.optional(),
   models: z.array(z.string()),
   protocols: z.array(ProtocolIdSchema),
   suites: z.array(SuiteIdSchema),
@@ -491,6 +340,17 @@ export const RunDiffReportSchema = z.object({
 });
 export type RunDiffReport = z.infer<typeof RunDiffReportSchema>;
 
+export const PlannedRunCaseMetaSchema = z.object({
+  caseId: z.string(),
+  suiteId: SuiteIdSchema,
+  protocol: ProtocolIdSchema,
+  driver: DriverIdSchema,
+  model: z.string(),
+  title: z.string(),
+  totalSteps: z.number().int().positive().optional(),
+});
+export type PlannedRunCaseMeta = z.infer<typeof PlannedRunCaseMetaSchema>;
+
 export const RunEventSchema = z.discriminatedUnion("type", [
   z.object({
     seq: z.number().int().nonnegative(),
@@ -499,6 +359,9 @@ export const RunEventSchema = z.discriminatedUnion("type", [
     type: z.literal("run.started"),
     totalCases: z.number().int().nonnegative(),
     targetName: z.string(),
+    budgetLimitUsd: z.number().positive().optional(),
+    testSetName: z.string().optional(),
+    plannedCases: z.array(PlannedRunCaseMetaSchema).optional(),
   }),
   z.object({
     seq: z.number().int().nonnegative(),
@@ -511,6 +374,7 @@ export const RunEventSchema = z.discriminatedUnion("type", [
     driver: DriverIdSchema,
     model: z.string(),
     title: z.string(),
+    totalSteps: z.number().int().positive().optional(),
   }),
   z.object({
     seq: z.number().int().nonnegative(),
@@ -530,9 +394,18 @@ export const RunEventSchema = z.discriminatedUnion("type", [
     type: z.literal("wire.captured"),
     caseId: z.string(),
     wireId: z.string(),
+    protocol: ProtocolIdSchema.optional(),
+    method: z.string().optional(),
+    endpoint: z.string().optional(),
+    stream: z.boolean().optional(),
     statusCode: z.number().int().optional(),
     ttftMs: z.number().nonnegative().optional(),
     totalMs: z.number().nonnegative(),
+    inputTokens: z.number().int().nonnegative().optional(),
+    outputTokens: z.number().int().nonnegative().optional(),
+    reasoningTokens: z.number().int().nonnegative().optional(),
+    cacheReadTokens: z.number().int().nonnegative().optional(),
+    errorMessage: z.string().optional(),
   }),
   z.object({
     seq: z.number().int().nonnegative(),
@@ -586,8 +459,10 @@ export const HealthResponseSchema = z.object({
   version: z.string(),
   bunVersion: z.string(),
   authRequired: z.boolean().optional(),
+  customSandboxEnabled: z.boolean().optional(),
   targets: z.number().int().nonnegative(),
   monitors: z.number().int().nonnegative(),
+  testSets: z.number().int().nonnegative().optional(),
   fingerprintProfiles: z.number().int().nonnegative(),
   availableDrivers: z.array(DriverIdSchema),
 });

@@ -792,10 +792,10 @@ describe("@llmcheck/core modular services & orchestration", () => {
       expect(seenEventTypes).toContain("run.completed");
       expect(observedBodies[0]?.max_tokens).toBe(64);
 
-      // Toolkit exposes all 35 tools and doctor executes via engine.getRuntimeInfo()
+      // Toolkit exposes all 44 tools (including 9 testset.* tools) and doctor executes via engine.getRuntimeInfo()
       const tools = createLLMCheckTools(engine);
-      expect(tools.length).toBe(35);
-      expect(new Set(tools.map((t) => t.descriptor.name)).size).toBe(35);
+      expect(tools.length).toBe(44);
+      expect(new Set(tools.map((t) => t.descriptor.name)).size).toBe(44);
       const runtime = createLLMCheckRuntime(engine);
       const doctorRes = await runtime.invoke({ tool: "doctor", input: {} });
       expect(doctorRes.ok).toBe(true);

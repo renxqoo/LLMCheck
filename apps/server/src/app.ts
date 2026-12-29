@@ -13,6 +13,7 @@ import { createMonitorRoutes } from "./routes/monitors.ts";
 import { createRunRoutes } from "./routes/runs.ts";
 import { createSystemRoutes } from "./routes/system.ts";
 import { createTargetRoutes } from "./routes/targets.ts";
+import { createTestSetRoutes } from "./routes/test-sets.ts";
 import { MonitorScheduler } from "./scheduler.ts";
 import { mountStaticSpa } from "./static-spa.ts";
 import { version as SERVER_VERSION } from "../package.json";
@@ -79,6 +80,7 @@ export function createLLMCheckServer(
     }),
   );
   app.route("/api/targets", createTargetRoutes({ engine, allowRemoteEnvRefs }));
+  app.route("/api/test-sets", createTestSetRoutes({ engine }));
   app.route("/api", createRunRoutes({ engine, allowRemoteEnvRefs }));
   app.route("/api/baselines", createBaselineRoutes({ engine }));
   app.route(

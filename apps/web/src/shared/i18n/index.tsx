@@ -9,13 +9,16 @@ import React, {
 import type { Locale } from "./formatters.ts";
 
 export {
+  dedupeAssertionMessage,
   formatAbilityTitle,
   formatDateTime,
+  formatDurationCompact,
   formatFlag,
   formatLanguageCode,
   formatLayer,
   formatModality,
   formatPreset,
+  formatProtocolCompact,
   formatProtocolLabel,
   formatRubricDescription,
   formatRubricName,
