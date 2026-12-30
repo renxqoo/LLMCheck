@@ -11,6 +11,7 @@ import {
   buildRunDiagnosticHighlights,
   buildRunRecommendation,
 } from "./runDiagnosisHelper.ts";
+import { ScoreRingGauge } from "./RunVisualOverview.tsx";
 
 function scoreTone(score: number, tested: boolean): StatusTone {
   if (!tested) return "neutral";
@@ -85,20 +86,22 @@ export function ScorecardBar({
     <div className="stack-sm">
       <div className="verdict-hero-grid">
         <section className="card scorecard-hero">
-          <div>
-            <div className="row-between gap-sm">
-              <span className="muted fw-medium">
-                {t("综合评分", "Composite Score")}
-              </span>
-              <span className="pill pill-solid">
-                {t(`评级 ${scorecard.grade}`, `Grade ${scorecard.grade}`)}
-              </span>
-            </div>
-            <div className="hero-metric mt-sm">
-              {testedOverall ? scorecard.overall : "—"}
-              <span className="scorecard-hero-unit">/ 100</span>
-            </div>
-            <div className="mt-sm">
+          <div className="row-between gap-sm">
+            <span className="muted fw-medium">
+              {t("综合评分", "Composite Score")}
+            </span>
+            <span className="pill pill-solid">
+              {t(`评级 ${scorecard.grade}`, `Grade ${scorecard.grade}`)}
+            </span>
+          </div>
+          <div className="scorecard-gauge-row">
+            <ScoreRingGauge
+              score={scorecard.overall}
+              tested={testedOverall}
+              grade={scorecard.grade}
+              size={104}
+            />
+            <div className="stack-xs min-w-0">
               {recommendation ? (
                 <span
                   className={
@@ -124,37 +127,20 @@ export function ScorecardBar({
                   label={
                     testedOverall
                       ? t(
-                          `已评估 ${testedDims.length}/${dims.length} 个维度`,
-                          `${testedDims.length} of ${dims.length} dimensions`,
+                          `已评估 ${testedDims.length}/${dims.length} 维度`,
+                          `${testedDims.length}/${dims.length} dims`,
                         )
-                      : t("尚未产生有效评分", "Not yet scored")
+                      : t("尚未产生评分", "Not yet scored")
                   }
                   tone={scoreTone(scorecard.overall, testedOverall)}
                 />
               )}
-            </div>
-          </div>
-
-          <div>
-            <div className="progress-track">
-              <div
-                className="progress-fill"
-                style={{
-                  width: testedOverall
-                    ? `${Math.min(100, scorecard.overall)}%`
-                    : "0%",
-                }}
-              />
-            </div>
-            <div className="scorecard-scale">
-              <span>0</span>
-              <span>
+              <span className="muted text-xs">
                 {t(
-                  `已评 ${testedDims.length}/${dims.length} 维度`,
-                  `${testedDims.length}/${dims.length} dims`,
+                  `已评 ${testedDims.length}/${dims.length} 个维度`,
+                  `${testedDims.length} of ${dims.length} dimensions`,
                 )}
               </span>
-              <span>100</span>
             </div>
           </div>
         </section>

@@ -52,6 +52,7 @@ import { LatencyWaterfallTab } from "./LatencyWaterfallTab.tsx";
 import {
   buildRunHtmlReport,
   buildRunMarkdownReport,
+  type ReportTemplateId,
 } from "./runReportRenderer.ts";
 import {
   buildRunDiagnosticHighlights,
@@ -60,6 +61,7 @@ import {
 } from "./runDiagnosisHelper.ts";
 import { computeEnrichedRunMetrics } from "./runMetricsHelper.ts";
 import { RunSummaryStrip } from "./RunSummaryStrip.tsx";
+import { buildScorecardAxes, RunVisualOverview } from "./RunVisualOverview.tsx";
 import { ScorecardBar } from "./ScorecardBar.tsx";
 import { TrajectoriesTimelineTab } from "./TrajectoriesTimelineTab.tsx";
 import { WireInspectorTab } from "./WireInspectorTab.tsx";
@@ -134,6 +136,8 @@ export function RunDetailView({
   const [railCollapsed, setRailCollapsed] = useState(false);
   const [rerunningFailed, setRerunningFailed] = useState(false);
   const [previewLocale, setPreviewLocale] = useState<Locale>(locale);
+  const [reportTemplate, setReportTemplate] =
+    useState<ReportTemplateId>("executive");
   const [reloadSeq, setReloadSeq] = useState(0);
   const [cancellingRun, setCancellingRun] = useState(false);
 
@@ -381,6 +385,7 @@ export function RunDetailView({
                   events: targetEvents,
                   artifacts: targetArtifacts,
                   locale: targetLocale,
+                  template: reportTemplate,
                 })
               : format === "md"
                 ? buildRunMarkdownReport(
@@ -445,6 +450,7 @@ export function RunDetailView({
       events: timeline,
       artifacts,
       locale: targetLocale,
+      template: reportTemplate,
     });
     const pdfTitle =
       targetLocale === "zh"
@@ -471,24 +477,41 @@ export function RunDetailView({
     );
     const tpsVal = m.avgDecodeTps ?? m.avgE2eTps;
     const ttftP50 = m.ttftDistribution?.p50Ms;
+    const dims = buildScorecardAxes(detail, locale).map((a) => ({
+      label: a.label,
+      score: a.score,
+      tested: a.tested,
+    }));
+    const numericScore = detail.evaluation
+      ? detail.evaluation.customScore
+      : detail.scorecard.grade !== "N/A"
+        ? detail.scorecard.overall
+        : undefined;
     setShareCard({
       kind: "audit",
-      badge: t("中转站综合体检卡", "Relay Audit Report Card"),
+      badge: t("渠道综合体检卡", "Channel Audit Report Card"),
       title: `${detail.targetName} · ${detail.models.join(", ")}`,
       subtitle: `${detail.id} · ${detail.protocols.map((p) => formatProtocolLabel(p, locale)).join(" / ")}`,
+      anonymousTitle: `${t("匿名渠道", "Anonymous Channel")} · ${detail.models.join(", ")}`,
+      anonymousSubtitle: `${detail.protocols.map((p) => formatProtocolLabel(p, locale)).join(" / ")} · ${t("来源已隐私打码", "Endpoint masked")}`,
       verdictLabel: rec.label,
       verdictTone: rec.tone,
-      scoreText: detail.evaluation
-        ? `${detail.evaluation.customScore}`
-        : detail.scorecard.grade !== "N/A"
-          ? `${detail.scorecard.overall}`
-          : "—",
+      scoreText: numericScore !== undefined ? `${numericScore}` : "—",
       scoreSub: detail.evaluation
         ? t("自定义标准分 / 100", "Custom Score / 100")
         : t(
             `综合评级 ${detail.scorecard.grade}`,
             `Grade ${detail.scorecard.grade}`,
           ),
+      numericScore,
+      dimensions: dims,
+      caseBreakdown: {
+        passed: detail.casePassed,
+        warned: detail.caseWarned,
+        flaky: detail.caseFlaky,
+        failed: detail.caseFailed,
+        total: detail.caseTotal,
+      },
       metrics: [
         {
           label: t("用例通过", "Pass Rate"),
@@ -1171,6 +1194,7 @@ export function RunDetailView({
                     wires={wires}
                   />
                 )}
+                <RunVisualOverview detail={detail} wires={wires} />
                 <RunSummaryStrip detail={detail} wires={wires} />
                 <FingerprintForensicsSection
                   reports={detail.fingerprintReports}
@@ -1307,9 +1331,23 @@ export function RunDetailView({
                       artifacts,
                       locale: previewLocale,
                       embedded: true,
+                      template: reportTemplate,
                     })}
                     reportLocale={previewLocale}
                     onReportLocaleChange={setPreviewLocale}
+                    template={reportTemplate}
+                    templates={[
+                      { id: "executive", label: t("商务简报", "Executive") },
+                      { id: "clean-print", label: t("极简公文", "Clean A4") },
+                      { id: "forensic", label: t("深度取证", "Forensic") },
+                    ]}
+                    onTemplateChange={(next) =>
+                      setReportTemplate(next as ReportTemplateId)
+                    }
+                    onOpenShareCard={() => {
+                      setPreviewOpen(false);
+                      handleOpenShareCard();
+                    }}
                     onDownloadHtml={() =>
                       void handleExportRun(detail.id, "html", previewLocale)
                     }

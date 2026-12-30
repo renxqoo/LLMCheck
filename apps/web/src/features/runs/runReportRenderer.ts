@@ -29,6 +29,12 @@ import {
   computeEnrichedRunMetrics,
   resolveCaseWaterfall,
 } from "./runMetricsHelper.ts";
+import {
+  buildRunDiagnosticHighlights,
+  buildRunRecommendation,
+} from "./runDiagnosisHelper.ts";
+
+export type ReportTemplateId = "executive" | "clean-print" | "forensic";
 
 export interface RunReportExtras {
   wires?: WireExchange[];
@@ -36,6 +42,90 @@ export interface RunReportExtras {
   artifacts?: CaseTrajectoryArtifact[];
   locale?: Locale;
   embedded?: boolean;
+  template?: ReportTemplateId;
+}
+
+function buildInlineGaugeSvg(
+  score: number,
+  tested: boolean,
+  tone: string,
+  darkBg: boolean,
+): string {
+  const size = 76;
+  const r = 30;
+  const circ = 2 * Math.PI * r;
+  const pct = tested ? Math.max(0, Math.min(100, score)) : 0;
+  const offset = circ * (1 - pct / 100);
+  const stroke = !tested
+    ? "#94a3b8"
+    : tone === "ok"
+      ? "#10b981"
+      : tone === "warn"
+        ? "#f59e0b"
+        : "#ef4444";
+  const track = darkBg ? "rgba(255,255,255,0.14)" : "#e2e8f0";
+  const textFill = darkBg ? "#ffffff" : "#0f172a";
+  return `<svg width="${size}" height="${size}" viewBox="0 0 ${size} ${size}" aria-hidden="true">
+    <circle cx="38" cy="38" r="${r}" fill="none" stroke="${track}" stroke-width="7"/>
+    <circle cx="38" cy="38" r="${r}" fill="none" stroke="${stroke}" stroke-width="7" stroke-linecap="round" stroke-dasharray="${circ.toFixed(1)}" stroke-dashoffset="${offset.toFixed(1)}" transform="rotate(-90 38 38)"/>
+    <text x="38" y="42" text-anchor="middle" font-size="20" font-weight="800" fill="${textFill}" font-family="Inter,system-ui,sans-serif">${tested ? score : "—"}</text>
+  </svg>`;
+}
+
+function buildInlineRadarSvg(
+  dims: ReadonlyArray<{ name: string; score: number; tested: boolean }>,
+): string {
+  const size = 220;
+  const cx = 110;
+  const cy = 110;
+  const maxR = 72;
+  const pt = (idx: number, val: number) => {
+    const a = -Math.PI / 2 + (idx * 2 * Math.PI) / dims.length;
+    const rad = (Math.max(0, Math.min(100, val)) / 100) * maxR;
+    return [cx + rad * Math.cos(a), cy + rad * Math.sin(a)] as const;
+  };
+  const rings = [25, 50, 75, 100]
+    .map((lv) => {
+      const pts = dims
+        .map((_, i) =>
+          pt(i, lv)
+            .map((v) => v.toFixed(1))
+            .join(","),
+        )
+        .join(" ");
+      return `<polygon points="${pts}" fill="${lv === 100 ? "#ffffff" : "none"}" stroke="#cbd5e1" stroke-width="${lv === 100 ? "1.1" : "0.7"}"/>`;
+    })
+    .join("");
+  const spokes = dims
+    .map((d, i) => {
+      const [x, y] = pt(i, 100);
+      return `<line x1="${cx}" y1="${cy}" x2="${x.toFixed(1)}" y2="${y.toFixed(1)}" stroke="#cbd5e1" stroke-width="0.7" ${d.tested ? "" : 'stroke-dasharray="3 3"'}/>`;
+    })
+    .join("");
+  const testedCount = dims.filter((d) => d.tested).length;
+  const dataPts = dims
+    .map((d, i) => pt(i, d.tested ? Math.max(8, d.score) : 0))
+    .map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`)
+    .join(" ");
+  const poly =
+    testedCount > 0
+      ? `<polygon points="${dataPts}" fill="rgba(37,99,235,0.14)" stroke="#0f172a" stroke-width="1.8" stroke-linejoin="round"/>`
+      : "";
+  const dotsAndLabels = dims
+    .map((d, i) => {
+      const [dx, dy] = pt(i, d.tested ? Math.max(8, d.score) : 0);
+      const [lx, ly] = pt(i, 126);
+      const fill = !d.tested
+        ? "#94a3b8"
+        : d.score >= 85
+          ? "#10b981"
+          : d.score >= 65
+            ? "#f59e0b"
+            : "#ef4444";
+      return `${d.tested ? `<circle cx="${dx.toFixed(1)}" cy="${dy.toFixed(1)}" r="3.6" fill="${fill}" stroke="#fff" stroke-width="1.2"/>` : ""}<text x="${lx.toFixed(1)}" y="${ly.toFixed(1)}" text-anchor="middle" dominant-baseline="middle" font-size="10.5" font-weight="${d.tested ? "600" : "400"}" fill="${d.tested ? "#0f172a" : "#94a3b8"}">${escapeReportHtml(d.name)}</text>`;
+    })
+    .join("");
+  return `<svg width="${size}" height="${size}" viewBox="0 0 ${size} ${size}" style="display:block;margin:0 auto">${rings}${spokes}${poly}${dotsAndLabels}</svg>`;
 }
 
 interface CompatibilityTable {
@@ -287,6 +377,15 @@ export function buildRunHtmlReport(
   const wires = extras.wires ?? [];
   const events = extras.events ?? [];
   const embedded = Boolean(extras.embedded);
+  const template: ReportTemplateId = extras.template ?? "executive";
+  const isCleanPrint = template === "clean-print";
+  const isForensic = template === "forensic";
+  const diagnosticFindings = buildRunDiagnosticHighlights(
+    detail,
+    wires,
+    locale,
+  );
+  const recommendation = buildRunRecommendation(detail, locale);
 
   const s = detail.scorecard;
   const ev = detail.evaluation;
@@ -377,13 +476,13 @@ export function buildRunHtmlReport(
   const ttfc = m.ttfcDistribution;
   const ttftVal =
     ttft && ttft.count > 0
-      ? `${ttft.p50Ms ?? "—"} / ${ttft.p95Ms ?? "—"}ms`
+      ? `${ttft.p50Ms !== undefined ? formatDurationCompact(ttft.p50Ms) : "—"} / ${ttft.p95Ms !== undefined ? formatDurationCompact(ttft.p95Ms) : "—"}`
       : "—";
   const ttftSub =
     ttft && ttft.count > 0
       ? zh
-        ? `样本 ${ttft.count} · P99 ${ttft.p99Ms ?? "—"}ms${ttfc?.p50Ms ? ` · TTFC ${ttfc.p50Ms}ms` : ""}`
-        : `n=${ttft.count} · P99 ${ttft.p99Ms ?? "—"}ms${ttfc?.p50Ms ? ` · TTFC ${ttfc.p50Ms}ms` : ""}`
+        ? `样本 ${ttft.count} · P99 ${ttft.p99Ms !== undefined ? formatDurationCompact(ttft.p99Ms) : "—"}${ttfc?.p50Ms !== undefined ? ` · TTFC ${formatDurationCompact(ttfc.p50Ms)}` : ""}`
+        : `n=${ttft.count} · P99 ${ttft.p99Ms !== undefined ? formatDurationCompact(ttft.p99Ms) : "—"}${ttfc?.p50Ms !== undefined ? ` · TTFC ${formatDurationCompact(ttfc.p50Ms)}` : ""}`
       : "—";
 
   const kvCardVal =
@@ -405,12 +504,59 @@ export function buildRunHtmlReport(
         : `${primaryTps} tok/s${m.avgTpotMs !== undefined ? ` · TPOT ${m.avgTpotMs}ms` : ""}`
       : `${totalTokens.toLocaleString()} ${zh ? "token" : "tokens"}`;
 
-  // Section 2: Scorecard
+  // Section 2: Scorecard + Embedded SVG Radar & Case Breakdown
   const testedDims = dimDefs.filter((x) => x.dim && x.dim.testedCount > 0);
   const untestedDims = dimDefs.filter((x) => !x.dim || x.dim.testedCount === 0);
+  const radarSvg = buildInlineRadarSvg(
+    dimDefs.map((d) => ({
+      name: d.name
+        .replace("合规", "")
+        .replace("完整性", "")
+        .replace("校验", "")
+        .replace("评测", ""),
+      score: d.dim && d.dim.testedCount > 0 ? d.dim.score : 0,
+      tested: Boolean(d.dim && d.dim.testedCount > 0),
+    })),
+  );
+  const caseDenom = Math.max(1, detail.caseTotal);
+  const caseSkip = Math.max(
+    0,
+    detail.caseTotal -
+      detail.casePassed -
+      detail.caseWarned -
+      detail.caseFlaky -
+      detail.caseFailed,
+  );
+  const radarVisualBlock = `<div class="viz-report-grid">
+    <div>${radarSvg}</div>
+    <div>
+      <div class="dim-row" style="margin-bottom:6px"><b>${zh ? "用例结果分布" : "Case Outcomes"}</b><span class="mono">${passPct}% (${detail.casePassed}/${detail.caseTotal})</span></div>
+      <div class="stacked-bar">
+        ${detail.casePassed > 0 ? `<div class="sb-ok" style="width:${(detail.casePassed / caseDenom) * 100}%"></div>` : ""}
+        ${detail.caseWarned > 0 ? `<div class="sb-warn" style="width:${(detail.caseWarned / caseDenom) * 100}%"></div>` : ""}
+        ${detail.caseFlaky > 0 ? `<div class="sb-flaky" style="width:${(detail.caseFlaky / caseDenom) * 100}%"></div>` : ""}
+        ${detail.caseFailed > 0 ? `<div class="sb-err" style="width:${(detail.caseFailed / caseDenom) * 100}%"></div>` : ""}
+        ${caseSkip > 0 ? `<div class="sb-skip" style="width:${(caseSkip / caseDenom) * 100}%"></div>` : ""}
+      </div>
+      <div class="muted" style="margin-bottom:14px">${zh ? `通过 ${detail.casePassed} · 警告 ${detail.caseWarned} · 波动 ${detail.caseFlaky} · 失败 ${detail.caseFailed}` : `Pass ${detail.casePassed} · Warn ${detail.caseWarned} · Flaky ${detail.caseFlaky} · Fail ${detail.caseFailed}`}</div>
+      <div class="dim-row" style="margin-bottom:6px"><b>${zh ? "Token 构成与缓存" : "Token & Cache Mix"}</b><span class="mono">${totalTokens.toLocaleString()} tok</span></div>
+      ${
+        totalTokens > 0
+          ? `<div class="stacked-bar">
+              ${Math.max(0, m.totalInputTokens - m.totalCacheReadTokens) > 0 ? `<div class="sb-in" style="width:${(Math.max(0, m.totalInputTokens - m.totalCacheReadTokens) / totalTokens) * 100}%"></div>` : ""}
+              ${m.totalCacheReadTokens > 0 ? `<div class="sb-ok" style="width:${(m.totalCacheReadTokens / totalTokens) * 100}%"></div>` : ""}
+              ${m.totalReasoningTokens > 0 ? `<div class="sb-flaky" style="width:${(m.totalReasoningTokens / totalTokens) * 100}%"></div>` : ""}
+              ${Math.max(0, m.totalOutputTokens - m.totalReasoningTokens) > 0 ? `<div class="sb-out" style="width:${(Math.max(0, m.totalOutputTokens - m.totalReasoningTokens) / totalTokens) * 100}%"></div>` : ""}
+            </div>
+            <div class="muted">${zh ? `输入 ${m.totalInputTokens.toLocaleString()}（缓存读 ${m.totalCacheReadTokens.toLocaleString()}） · 输出 ${m.totalOutputTokens.toLocaleString()}${m.totalReasoningTokens > 0 ? `（思考 ${m.totalReasoningTokens.toLocaleString()}）` : ""}` : `In ${m.totalInputTokens.toLocaleString()} (KV ${m.totalCacheReadTokens.toLocaleString()}) · Out ${m.totalOutputTokens.toLocaleString()}`}</div>`
+          : `<div class="muted">—</div>`
+      }
+    </div>
+  </div>`;
 
   const scorecardHtml = `
-    <div class="sec-head"><h2 class="sec-title"><span class="sec-num">02</span>${zh ? "维度评分卡" : "Dimension Scorecard"}</h2></div>
+    <div class="sec-head"><h2 class="sec-title"><span class="sec-num">02</span>${zh ? "维度评分卡与健康雷达" : "Dimension Scorecard & Health Radar"}</h2></div>
+    ${radarVisualBlock}
     ${
       testedDims.length > 0
         ? `<div class="dim-grid">${testedDims
@@ -745,6 +891,25 @@ export function buildRunHtmlReport(
     ? `LLMCheck 综合审计报告 — ${detail.targetName} (${detail.id})`
     : `LLMCheck Forensic Audit — ${detail.targetName} (${detail.id})`;
 
+  const gaugeSvg = buildInlineGaugeSvg(
+    ev ? ev.customScore : s.overall,
+    testedOverall,
+    overallTone,
+    !isCleanPrint,
+  );
+  const diagCardsHtml =
+    diagnosticFindings.length > 0
+      ? `<div class="diag-list">${diagnosticFindings
+          .map(
+            (f) =>
+              `<div class="diag-card ${f.tone}"><b>${escapeReportHtml(f.title)}：</b>${escapeReportHtml(f.detail)}</div>`,
+          )
+          .join("")}</div>`
+      : "";
+  const bodyClasses = [embedded ? "embedded" : "", `tpl-${template}`]
+    .filter(Boolean)
+    .join(" ");
+
   return `<!doctype html>
 <html lang="${zh ? "zh-CN" : "en"}">
 <head>
@@ -755,17 +920,17 @@ export function buildRunHtmlReport(
 ${FORMAL_REPORT_CSS}
 </style>
 </head>
-<body${embedded ? ' class="embedded"' : ""}>
+<body class="${bodyClasses}">
 <header class="report-toolbar no-print">
   <div class="toolbar-left">
     <span class="toolbar-brand"><span class="toolbar-dot"></span><span>${zh ? "LLMCheck 正式审计报告" : "LLMCheck Audit Report"}</span></span>
     <nav class="toolbar-nav">
       <a href="#sec-exec">${zh ? "执行摘要" : "Summary"}</a>
-      <a href="#sec-score">${zh ? "评分卡" : "Scorecard"}</a>
+      <a href="#sec-score">${zh ? "评分雷达" : "Scorecard"}</a>
       ${hasAuth ? `<a href="#sec-auth">${zh ? "真伪取证" : "Authenticity"}</a>` : ""}
       <a href="#sec-perf">${zh ? "性能与兼容" : "Performance"}</a>
       <a href="#sec-cases">${zh ? "用例明细" : "Cases"}</a>
-      <a href="#sec-appendix">${zh ? "抓包附录" : "Appendix"}</a>
+      ${isForensic ? `<a href="#sec-appendix">${zh ? "抓包附录" : "Appendix"}</a>` : ""}
     </nav>
   </div>
   <div class="toolbar-actions toolbar-standalone-actions">
@@ -777,14 +942,17 @@ ${FORMAL_REPORT_CSS}
   <div class="cover">
     <div class="cover-top">
       <div>
-        <div class="cover-eyebrow">${zh ? "LLMCHECK 大模型中转站审计与真伪取证报告" : "LLMCHECK FORENSIC AUDIT & AUTHENTICITY REPORT"}</div>
-        <h1>${escapeReportHtml(detail.targetName)} — ${zh ? "综合审计报告" : "Forensic Audit"}</h1>
-        <div class="cover-sub">${escapeReportHtml(formatStatus(detail.status, locale))} · ${detail.gatePassed ? (zh ? "门禁通过" : "Gate PASS") : zh ? "门禁未通过" : "Gate FAIL"} · ${escapeReportHtml(rubricName)}</div>
+        <div class="cover-eyebrow">${zh ? "LLMCHECK 大模型渠道体检与真伪取证报告" : "LLMCHECK FORENSIC AUDIT & AUTHENTICITY REPORT"}</div>
+        <h1>${escapeReportHtml(detail.targetName)} — ${zh ? "综合体检报告" : "Forensic Audit"}</h1>
+        <div class="cover-sub">${escapeReportHtml(recommendation.label)} · ${escapeReportHtml(formatStatus(detail.status, locale))} · ${escapeReportHtml(rubricName)}</div>
       </div>
-      <div class="grade-seal">
-        <div class="grade-seal-label">${ev ? (zh ? "测试集结论" : "TestSet Verdict") : zh ? "综合评级" : "Overall Grade"}</div>
-        <div class="grade-seal-val ${overallTone}">${ev ? `${escapeReportHtml(ev.verdictLabel)} · ${ev.customScore}` : `${escapeReportHtml(s.grade)}${testedOverall ? ` · ${s.overall}` : ""}`}</div>
-        <div class="grade-seal-sub">${ev ? escapeReportHtml(ev.testSetName ?? `${detail.casePassed}/${detail.caseTotal}`) : `${detail.casePassed}/${detail.caseTotal} ${zh ? "项通过" : "passed"}`}</div>
+      <div class="cover-seal-wrap">
+        ${gaugeSvg}
+        <div>
+          <div class="grade-seal-label">${ev ? (zh ? "自定义结论" : "Verdict") : zh ? "综合评级" : "Grade"}</div>
+          <div class="grade-seal-val ${overallTone}" style="font-size:20px">${ev ? escapeReportHtml(ev.verdictLabel) : `${zh ? "评级 " : "Grade "}${escapeReportHtml(s.grade)}`}</div>
+          <div class="grade-seal-sub">${detail.casePassed}/${detail.caseTotal} ${zh ? "项通过" : "passed"}</div>
+        </div>
       </div>
     </div>
     <div class="cover-meta">
@@ -797,11 +965,12 @@ ${FORMAL_REPORT_CSS}
 
   <div class="doc-body">
     <section id="sec-exec" class="doc-section">
-      <div class="sec-head"><h2 class="sec-title"><span class="sec-num">01</span>${zh ? "执行摘要" : "Executive Summary"}</h2></div>
+      <div class="sec-head"><h2 class="sec-title"><span class="sec-num">01</span>${zh ? "执行摘要与诊断结论" : "Executive Summary & Findings"}</h2></div>
       <div class="exec-callout ${overallTone}">
         <div class="exec-callout-title">${escapeReportHtml(execTitle)}</div>
         <p>${escapeReportHtml(execDesc)}</p>
       </div>
+      ${diagCardsHtml}
       <div class="kpi-grid">
         <div class="kpi-card"><div class="kpi-k">${zh ? "综合得分 / 通过率" : "Score & Pass Rate"}</div><div class="kpi-v">${testedOverall ? `${s.overall}/100` : `${passPct}%`}</div><div class="kpi-sub">${detail.casePassed}/${detail.caseTotal} ${zh ? "项通过" : "passed"} · ${zh ? "评级" : "Grade"} ${escapeReportHtml(s.grade)}</div></div>
         <div class="kpi-card"><div class="kpi-k">${zh ? "首字延迟 P50 / P95" : "TTFT P50 / P95"}</div><div class="kpi-v">${escapeReportHtml(ttftVal)}</div><div class="kpi-sub">${escapeReportHtml(ttftSub)}</div></div>
@@ -856,15 +1025,15 @@ ${FORMAL_REPORT_CSS}
         <h2 class="sec-title"><span class="sec-num">${appendixNum}</span>${zh ? "附录：脱敏抓包与执行轨迹" : "Appendix: Redacted Wires & Timeline"}</h2>
         <span class="sec-hint">${wires.length} ${zh ? "条抓包" : "wires"} · ${events.length} ${zh ? "条事件" : "events"}</span>
       </div>
-      <details class="appendix print-hide">
+      <details class="appendix${isForensic ? "" : " print-hide"}"${isForensic ? " open" : ""}>
         <summary>${zh ? "脱敏报文抓包明细（点击展开）" : "Redacted Wire Exchanges (click to expand)"} (${wires.length})</summary>
         <div style="margin-top:10px">${wireHtml || `<div class="muted">${zh ? "未嵌入抓包报文。" : "No wire exchanges embedded."}</div>`}</div>
       </details>
-      <details class="appendix print-hide" style="margin-top:10px">
+      <details class="appendix${isForensic ? "" : " print-hide"}" style="margin-top:10px"${isForensic ? " open" : ""}>
         <summary>${zh ? "运行事件时间线（点击展开）" : "Execution Timeline (click to expand)"} (${events.length})</summary>
         <div class="table-wrap" style="margin-top:10px"><table><thead><tr><th>${zh ? "序号" : "Seq"}</th><th>${zh ? "时间" : "Time"}</th><th>${zh ? "事件类型" : "Type"}</th><th>${zh ? "摘要" : "Payload"}</th></tr></thead><tbody>${eventRowsHtml || `<tr><td colspan="4" class="muted">${zh ? "无时间线记录。" : "No timeline events recorded."}</td></tr>`}</tbody></table></div>
       </details>
-      <p class="muted" style="margin:10px 0 0">${zh ? "注：导出 PDF 时默认折叠原始抓包报文以保持正文整洁；完整原始数据请同时归档 JSON 报告。" : "Note: Raw wire dumps are collapsed in print/PDF output for readability; archive the JSON export for raw payload inspection."}</p>
+      <p class="muted" style="margin:10px 0 0">${zh ? "注：商务简报与极简公文模板在打印 PDF 时默认折叠原始抓包报文以保持排版精简；如需打印完整取证明细请切换至「深度取证」模板。" : "Note: Executive and Clean Print templates fold raw wire dumps for concise A4 PDFs; switch to Forensic template to print full evidence."}</p>
     </section>
   </div>
 

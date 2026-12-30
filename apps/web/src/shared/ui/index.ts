@@ -50,12 +50,15 @@ export {
 export {
   ReportPreviewModal,
   type ReportPreviewModalProps,
+  type ReportTemplateOption,
 } from "./ReportPreviewModal.tsx";
 export {
   ShareCardModal,
   type ShareCardData,
+  type ShareCardDimension,
   type ShareCardMetric,
   type ShareCardModalProps,
+  type ShareCardStyle,
 } from "./ShareCardModal.tsx";
 export { StatusPill, toneForStatus, type StatusTone } from "./StatusPill.tsx";
 export {

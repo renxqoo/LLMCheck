@@ -233,11 +233,16 @@ export function DetectorView({
           : []),
       ];
 
+      const numericPct = top1
+        ? (top1.probability ?? top1.similarity) * 100
+        : a.confidence * 100;
       setShareCard({
         kind: "authenticity",
         badge: t("模型真伪验货卡", "Model Authenticity Card"),
         title: `${item.claimedModel || a.claimedModel || "Unknown"}`,
         subtitle: `${item.endpointLabel}${item.protocol ? ` · ${item.protocol}` : ""}`,
+        anonymousTitle: `${item.claimedModel || a.claimedModel || "Unknown"}`,
+        anonymousSubtitle: `${t("匿名检测来源", "Anonymous Source")}${item.protocol ? ` · ${item.protocol}` : ""}`,
         verdictLabel:
           a.decision === "out_of_bank"
             ? t("参考库外模型", "Out of Bank")
@@ -247,6 +252,12 @@ export function DetectorView({
         scoreSub: top1
           ? t(`匹配 ${top1.modelId}`, `Matches ${top1.modelId}`)
           : t("匹配置信度", "Confidence"),
+        numericScore: Math.round(numericPct),
+        dimensions: a.primaryCandidates.slice(0, 4).map((c) => ({
+          label: c.modelId,
+          score: Math.round((c.probability ?? c.similarity) * 100),
+          tested: true,
+        })),
         metrics: [
           {
             label: t("宣称模型", "Claimed"),

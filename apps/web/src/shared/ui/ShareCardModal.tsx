@@ -2,10 +2,18 @@ import React, { useEffect, useRef, useState } from "react";
 import { useI18n } from "../i18n/index.tsx";
 import { Icons } from "./Icons.tsx";
 
+export type ShareCardStyle = "light" | "dark" | "poster";
+
 export interface ShareCardMetric {
   label: string;
   value: string;
   tone?: "ok" | "warn" | "err" | "neutral";
+}
+
+export interface ShareCardDimension {
+  label: string;
+  score: number;
+  tested: boolean;
 }
 
 export interface ShareCardData {
@@ -13,10 +21,21 @@ export interface ShareCardData {
   badge: string;
   title: string;
   subtitle: string;
+  anonymousTitle?: string;
+  anonymousSubtitle?: string;
   verdictLabel: string;
   verdictTone: "ok" | "warn" | "err" | "neutral";
   scoreText: string;
   scoreSub: string;
+  numericScore?: number;
+  dimensions?: readonly ShareCardDimension[];
+  caseBreakdown?: {
+    passed: number;
+    warned: number;
+    flaky: number;
+    failed: number;
+    total: number;
+  };
   metrics: readonly ShareCardMetric[];
   highlights: readonly {
     text: string;
@@ -26,14 +45,87 @@ export interface ShareCardData {
   filename: string;
 }
 
-const TONE_COLORS: Record<
-  "ok" | "warn" | "err" | "neutral",
-  { bg: string; border: string; fg: string; dot: string }
-> = {
-  ok: { bg: "#ecfdf5", border: "#a7f3d0", fg: "#047857", dot: "#10b981" },
-  warn: { bg: "#fffbeb", border: "#fde68a", fg: "#b45309", dot: "#f59e0b" },
-  err: { bg: "#fef2f2", border: "#fecaca", fg: "#b91c1c", dot: "#ef4444" },
-  neutral: { bg: "#f3f4f6", border: "#d1d5db", fg: "#374151", dot: "#6b7280" },
+interface ThemePalette {
+  outerBg: string;
+  cardBg: string;
+  cardBorder: string;
+  tileBg: string;
+  divider: string;
+  ink: string;
+  inkSub: string;
+  muted: string;
+  brandBg: string;
+  brandFg: string;
+  trackBg: string;
+  tones: Record<
+    "ok" | "warn" | "err" | "neutral",
+    { bg: string; border: string; fg: string; dot: string }
+  >;
+}
+
+const LIGHT_THEME: ThemePalette = {
+  outerBg: "#f1f3f6",
+  cardBg: "#ffffff",
+  cardBorder: "#e2e6ec",
+  tileBg: "#f4f6f9",
+  divider: "#edf0f4",
+  ink: "#111318",
+  inkSub: "#4b5563",
+  muted: "#6b7280",
+  brandBg: "#111318",
+  brandFg: "#ffffff",
+  trackBg: "#e5e7eb",
+  tones: {
+    ok: { bg: "#ecfdf5", border: "#a7f3d0", fg: "#047857", dot: "#10b981" },
+    warn: { bg: "#fffbeb", border: "#fde68a", fg: "#b45309", dot: "#f59e0b" },
+    err: { bg: "#fef2f2", border: "#fecaca", fg: "#b91c1c", dot: "#ef4444" },
+    neutral: {
+      bg: "#f3f4f6",
+      border: "#d1d5db",
+      fg: "#374151",
+      dot: "#6b7280",
+    },
+  },
+};
+
+const DARK_THEME: ThemePalette = {
+  outerBg: "#090d14",
+  cardBg: "#111827",
+  cardBorder: "#1f2937",
+  tileBg: "#1a2233",
+  divider: "#1f2937",
+  ink: "#f8fafc",
+  inkSub: "#cbd5e1",
+  muted: "#94a3b8",
+  brandBg: "#f8fafc",
+  brandFg: "#0f172a",
+  trackBg: "#283548",
+  tones: {
+    ok: {
+      bg: "rgba(16,185,129,0.14)",
+      border: "rgba(52,211,153,0.35)",
+      fg: "#34d399",
+      dot: "#10b981",
+    },
+    warn: {
+      bg: "rgba(245,158,11,0.14)",
+      border: "rgba(251,191,36,0.35)",
+      fg: "#fbbf24",
+      dot: "#f59e0b",
+    },
+    err: {
+      bg: "rgba(239,68,68,0.15)",
+      border: "rgba(248,113,113,0.35)",
+      fg: "#f87171",
+      dot: "#ef4444",
+    },
+    neutral: {
+      bg: "rgba(148,163,184,0.14)",
+      border: "rgba(148,163,184,0.3)",
+      fg: "#cbd5e1",
+      dot: "#94a3b8",
+    },
+  },
 };
 
 function drawRoundedRect(
@@ -44,12 +136,13 @@ function drawRoundedRect(
   h: number,
   r: number,
 ) {
+  const radius = Math.min(r, w / 2, h / 2);
   ctx.beginPath();
-  ctx.moveTo(x + r, y);
-  ctx.arcTo(x + w, y, x + w, y + h, r);
-  ctx.arcTo(x + w, y + h, x, y + h, r);
-  ctx.arcTo(x, y + h, x, y, r);
-  ctx.arcTo(x, y, x + w, y, r);
+  ctx.moveTo(x + radius, y);
+  ctx.arcTo(x + w, y, x + w, y + h, radius);
+  ctx.arcTo(x + w, y + h, x, y + h, radius);
+  ctx.arcTo(x, y + h, x, y, radius);
+  ctx.arcTo(x, y, x + w, y, radius);
   ctx.closePath();
 }
 
@@ -85,16 +178,76 @@ function wrapTextLines(
   return lines;
 }
 
+function drawScoreArc(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  r: number,
+  score: number | undefined,
+  tone: { dot: string; fg: string },
+  palette: ThemePalette,
+  scoreText: string,
+  sans: string,
+) {
+  ctx.beginPath();
+  ctx.arc(cx, cy, r, 0, Math.PI * 2);
+  ctx.strokeStyle = palette.trackBg;
+  ctx.lineWidth = 8;
+  ctx.stroke();
+
+  if (score !== undefined && Number.isFinite(score)) {
+    const pct = Math.max(0, Math.min(100, score)) / 100;
+    const start = -Math.PI / 2;
+    const end = start + pct * Math.PI * 2;
+    ctx.beginPath();
+    ctx.arc(cx, cy, r, start, end);
+    ctx.strokeStyle = tone.dot;
+    ctx.lineWidth = 8;
+    ctx.lineCap = "round";
+    ctx.stroke();
+  }
+
+  ctx.textAlign = "center";
+  ctx.fillStyle = palette.ink;
+  ctx.font = `800 ${scoreText.length > 4 ? 19 : 24}px ${sans}`;
+  ctx.fillText(scoreText, cx, cy + 8);
+  ctx.textAlign = "left";
+}
+
 function renderShareCardCanvas(
   canvas: HTMLCanvasElement,
   data: ShareCardData,
-  footerHint: string,
+  options: {
+    style: ShareCardStyle;
+    anonymize: boolean;
+    footerHint: string;
+    dimHeading: string;
+    findingsHeading: string;
+    caseBarLabel: string;
+  },
 ): void {
-  const width = 760;
-  const highlights = data.highlights.slice(0, 4);
-  const highlightHeight =
-    highlights.length > 0 ? 44 + highlights.length * 42 : 0;
-  const height = 430 + highlightHeight;
+  const palette = options.style === "dark" ? DARK_THEME : LIGHT_THEME;
+  const isPoster = options.style === "poster";
+  const width = 780;
+
+  const displayTitle = options.anonymize
+    ? (data.anonymousTitle ?? data.title)
+    : data.title;
+  const displaySub = options.anonymize
+    ? (data.anonymousSubtitle ?? data.subtitle)
+    : data.subtitle;
+
+  const dims = isPoster && data.dimensions ? data.dimensions : [];
+  const hasCaseBar =
+    isPoster && Boolean(data.caseBreakdown && data.caseBreakdown.total > 0);
+  const highlights = data.highlights.slice(0, isPoster ? 4 : 3);
+
+  const dimRows = Math.ceil(dims.length / 2);
+  const dimSectionH = dimRows > 0 ? 36 + dimRows * 46 + 12 : 0;
+  const caseBarH = hasCaseBar ? 54 : 0;
+  const highlightH =
+    highlights.length > 0 ? 34 + highlights.length * 42 + 8 : 0;
+  const height = 392 + dimSectionH + caseBarH + highlightH;
   const dpr = 2;
 
   canvas.width = width * dpr;
@@ -111,41 +264,51 @@ function renderShareCardCanvas(
   const mono =
     "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
 
-  // Canvas outer frame
-  ctx.fillStyle = "#f4f5f7";
+  // Outer canvas background
+  ctx.fillStyle = palette.outerBg;
   ctx.fillRect(0, 0, width, height);
 
   // Main card surface
   drawRoundedRect(ctx, 24, 24, width - 48, height - 48, 22);
-  ctx.fillStyle = "#ffffff";
+  ctx.fillStyle = palette.cardBg;
   ctx.fill();
-  ctx.strokeStyle = "#e4e6eb";
+  ctx.strokeStyle = palette.cardBorder;
   ctx.lineWidth = 1.5;
   ctx.stroke();
 
-  // Header brand + badge
-  drawRoundedRect(ctx, 52, 52, 34, 34, 10);
-  ctx.fillStyle = "#111318";
+  // Top accent bar inside poster mode
+  const tone = palette.tones[data.verdictTone];
+  if (isPoster) {
+    ctx.save();
+    drawRoundedRect(ctx, 24, 24, width - 48, height - 48, 22);
+    ctx.clip();
+    ctx.fillStyle = tone.dot;
+    ctx.fillRect(24, 24, width - 48, 6);
+    ctx.restore();
+  }
+
+  // Brand mark + subtitle
+  drawRoundedRect(ctx, 52, 50, 34, 34, 10);
+  ctx.fillStyle = palette.brandBg;
   ctx.fill();
-  ctx.fillStyle = "#ffffff";
+  ctx.fillStyle = palette.brandFg;
   ctx.font = `700 16px ${sans}`;
   ctx.textAlign = "center";
-  ctx.fillText("L", 69, 75);
+  ctx.fillText("L", 69, 73);
 
   ctx.textAlign = "left";
-  ctx.fillStyle = "#111318";
+  ctx.fillStyle = palette.ink;
   ctx.font = `700 18px ${sans}`;
-  ctx.fillText("LLMCheck", 98, 69);
-  ctx.fillStyle = "#6b7280";
+  ctx.fillText("LLMCheck", 98, 67);
+  ctx.fillStyle = palette.muted;
   ctx.font = `500 12px ${sans}`;
-  ctx.fillText(data.badge, 98, 86);
+  ctx.fillText(data.badge, 98, 84);
 
-  // Verdict pill (top-right)
-  const tone = TONE_COLORS[data.verdictTone];
+  // Verdict pill (top right)
   ctx.font = `600 13px ${sans}`;
-  const pillW = Math.max(106, ctx.measureText(data.verdictLabel).width + 36);
+  const pillW = Math.max(108, ctx.measureText(data.verdictLabel).width + 36);
   const pillX = width - 52 - pillW;
-  drawRoundedRect(ctx, pillX, 52, pillW, 32, 16);
+  drawRoundedRect(ctx, pillX, 50, pillW, 32, 16);
   ctx.fillStyle = tone.bg;
   ctx.fill();
   ctx.strokeStyle = tone.border;
@@ -153,83 +316,185 @@ function renderShareCardCanvas(
   ctx.stroke();
 
   ctx.beginPath();
-  ctx.arc(pillX + 16, 68, 4, 0, Math.PI * 2);
+  ctx.arc(pillX + 16, 66, 4, 0, Math.PI * 2);
   ctx.fillStyle = tone.dot;
   ctx.fill();
 
   ctx.fillStyle = tone.fg;
-  ctx.fillText(data.verdictLabel, pillX + 26, 73);
+  ctx.fillText(data.verdictLabel, pillX + 26, 71);
 
   // Divider
-  ctx.strokeStyle = "#edf0f4";
+  ctx.strokeStyle = palette.divider;
+  ctx.lineWidth = 1;
   ctx.beginPath();
-  ctx.moveTo(52, 106);
-  ctx.lineTo(width - 52, 106);
+  ctx.moveTo(52, 104);
+  ctx.lineTo(width - 52, 104);
   ctx.stroke();
 
-  // Title + Score hero block
-  ctx.fillStyle = "#111318";
-  ctx.font = `700 24px ${sans}`;
-  const titleLines = wrapTextLines(ctx, data.title, 440, 2);
+  // Title + Subtitle on left; Radial Score Gauge on right
+  ctx.fillStyle = palette.ink;
+  ctx.font = `700 23px ${sans}`;
+  const titleLines = wrapTextLines(ctx, displayTitle, 440, 2);
   titleLines.forEach((line, i) => {
-    ctx.fillText(line, 52, 146 + i * 30);
+    ctx.fillText(line, 52, 144 + i * 30);
   });
 
-  ctx.fillStyle = "#6b7280";
-  ctx.font = `500 13px ${mono}`;
-  const subLines = wrapTextLines(ctx, data.subtitle, 440, 1);
-  ctx.fillText(subLines[0] ?? "", 52, 146 + titleLines.length * 30 + 6);
+  ctx.fillStyle = palette.muted;
+  ctx.font = `500 12.5px ${mono}`;
+  const subLine = wrapTextLines(ctx, displaySub, 440, 1)[0] ?? "";
+  ctx.fillText(subLine, 52, 144 + titleLines.length * 30 + 6);
 
-  // Score Box on top-right
-  const scoreBoxW = 190;
+  // Radial Gauge Box (top-right)
+  const scoreBoxW = 204;
   const scoreBoxX = width - 52 - scoreBoxW;
-  drawRoundedRect(ctx, scoreBoxX, 122, scoreBoxW, 90, 16);
-  ctx.fillStyle = "#f8f9fb";
+  drawRoundedRect(ctx, scoreBoxX, 118, scoreBoxW, 96, 16);
+  ctx.fillStyle = palette.tileBg;
   ctx.fill();
-  ctx.strokeStyle = "#e4e6eb";
+  ctx.strokeStyle = palette.cardBorder;
   ctx.stroke();
 
-  ctx.textAlign = "center";
-  ctx.fillStyle = "#111318";
-  ctx.font = `800 34px ${sans}`;
-  ctx.fillText(data.scoreText, scoreBoxX + scoreBoxW / 2, 168);
-  ctx.fillStyle = "#6b7280";
-  ctx.font = `500 12px ${sans}`;
-  ctx.fillText(data.scoreSub, scoreBoxX + scoreBoxW / 2, 194);
-  ctx.textAlign = "left";
+  drawScoreArc(
+    ctx,
+    scoreBoxX + 52,
+    166,
+    33,
+    data.numericScore,
+    tone,
+    palette,
+    data.scoreText,
+    sans,
+  );
+
+  ctx.fillStyle = palette.muted;
+  ctx.font = `600 11px ${sans}`;
+  ctx.fillText("SCORE", scoreBoxX + 98, 154);
+  ctx.fillStyle = palette.ink;
+  ctx.font = `600 13px ${sans}`;
+  const subScoreLine = wrapTextLines(ctx, data.scoreSub, 94, 2);
+  subScoreLine.forEach((ln, i) => {
+    ctx.fillText(ln, scoreBoxX + 98, 174 + i * 16);
+  });
 
   // 4-Metric Grid
+  let cursorY = 234;
   const metrics = data.metrics.slice(0, 4);
   const gap = 12;
   const cardW =
     (width - 104 - gap * (metrics.length - 1)) / Math.max(1, metrics.length);
-  const gridY = 236;
   metrics.forEach((m, i) => {
     const x = 52 + i * (cardW + gap);
-    drawRoundedRect(ctx, x, gridY, cardW, 82, 14);
-    ctx.fillStyle = "#f4f6f9";
+    drawRoundedRect(ctx, x, cursorY, cardW, 78, 14);
+    ctx.fillStyle = palette.tileBg;
     ctx.fill();
 
-    ctx.fillStyle = "#6b7280";
+    ctx.fillStyle = palette.muted;
     ctx.font = `600 11px ${sans}`;
-    ctx.fillText(m.label, x + 14, gridY + 26);
+    ctx.fillText(m.label, x + 14, cursorY + 25);
 
-    const mTone = m.tone ? TONE_COLORS[m.tone] : null;
-    ctx.fillStyle = mTone && m.tone !== "neutral" ? mTone.fg : "#111318";
+    const mTone = m.tone ? palette.tones[m.tone] : null;
+    ctx.fillStyle = mTone && m.tone !== "neutral" ? mTone.fg : palette.ink;
     ctx.font = `700 18px ${mono}`;
     const valText = wrapTextLines(ctx, m.value, cardW - 28, 1)[0] ?? m.value;
-    ctx.fillText(valText, x + 14, gridY + 58);
+    ctx.fillText(valText, x + 14, cursorY + 55);
   });
+  cursorY += 96;
+
+  // Optional Poster Section: Case Breakdown Stacked Bar
+  if (hasCaseBar && data.caseBreakdown) {
+    const cb = data.caseBreakdown;
+    const denom = Math.max(1, cb.total);
+    ctx.fillStyle = palette.muted;
+    ctx.font = `600 11.5px ${sans}`;
+    ctx.fillText(options.caseBarLabel, 52, cursorY + 8);
+    ctx.textAlign = "right";
+    ctx.fillStyle = palette.ink;
+    ctx.font = `700 12px ${mono}`;
+    ctx.fillText(
+      `${Math.round((cb.passed / denom) * 100)}% (${cb.passed}/${cb.total})`,
+      width - 52,
+      cursorY + 8,
+    );
+    ctx.textAlign = "left";
+
+    const barX = 52;
+    const barY = cursorY + 18;
+    const barW = width - 104;
+    const barH = 12;
+    drawRoundedRect(ctx, barX, barY, barW, barH, 6);
+    ctx.fillStyle = palette.trackBg;
+    ctx.fill();
+
+    ctx.save();
+    drawRoundedRect(ctx, barX, barY, barW, barH, 6);
+    ctx.clip();
+    let segX = barX;
+    const segs: Array<[number, string]> = [
+      [cb.passed, "#10b981"],
+      [cb.warned, "#f59e0b"],
+      [cb.flaky, "#8b5cf6"],
+      [cb.failed, "#ef4444"],
+    ];
+    for (const [cnt, color] of segs) {
+      if (cnt <= 0) continue;
+      const w = (cnt / denom) * barW;
+      ctx.fillStyle = color;
+      ctx.fillRect(segX, barY, w, barH);
+      segX += w;
+    }
+    ctx.restore();
+    cursorY += caseBarH;
+  }
+
+  // Optional Poster Section: 6-Dimension Visual Score Bars
+  if (dims.length > 0) {
+    ctx.fillStyle = palette.muted;
+    ctx.font = `600 11.5px ${sans}`;
+    ctx.fillText(options.dimHeading, 52, cursorY + 10);
+    cursorY += 24;
+
+    const colW = (width - 104 - 16) / 2;
+    dims.forEach((d, idx) => {
+      const col = idx % 2;
+      const row = Math.floor(idx / 2);
+      const x = 52 + col * (colW + 16);
+      const y = cursorY + row * 46;
+
+      drawRoundedRect(ctx, x, y, colW, 38, 10);
+      ctx.fillStyle = palette.tileBg;
+      ctx.fill();
+
+      ctx.fillStyle = d.tested ? palette.ink : palette.muted;
+      ctx.font = `600 12px ${sans}`;
+      ctx.fillText(d.label, x + 12, y + 17);
+
+      ctx.textAlign = "right";
+      ctx.font = `700 12px ${mono}`;
+      ctx.fillText(d.tested ? `${d.score}/100` : "—", x + colW - 12, y + 17);
+      ctx.textAlign = "left";
+
+      drawRoundedRect(ctx, x + 12, y + 25, colW - 24, 6, 3);
+      ctx.fillStyle = palette.trackBg;
+      ctx.fill();
+      if (d.tested) {
+        const fw = Math.max(8, ((colW - 24) * Math.min(100, d.score)) / 100);
+        const fc =
+          d.score >= 85 ? "#10b981" : d.score >= 65 ? "#f59e0b" : "#ef4444";
+        drawRoundedRect(ctx, x + 12, y + 25, fw, 6, 3);
+        ctx.fillStyle = fc;
+        ctx.fill();
+      }
+    });
+    cursorY += dimRows * 46 + 16;
+  }
 
   // Highlights list
-  let cursorY = 344;
   if (highlights.length > 0) {
-    ctx.fillStyle = "#6b7280";
-    ctx.font = `600 12px ${sans}`;
-    ctx.fillText("KEY FINDINGS", 52, cursorY);
-    cursorY += 14;
+    ctx.fillStyle = palette.muted;
+    ctx.font = `600 11.5px ${sans}`;
+    ctx.fillText(options.findingsHeading, 52, cursorY + 8);
+    cursorY += 20;
     for (const h of highlights) {
-      const hTone = TONE_COLORS[h.tone];
+      const hTone = palette.tones[h.tone];
       drawRoundedRect(ctx, 52, cursorY, width - 104, 34, 10);
       ctx.fillStyle = hTone.bg;
       ctx.fill();
@@ -243,19 +508,19 @@ function renderShareCardCanvas(
       ctx.fill();
 
       ctx.fillStyle = hTone.fg;
-      ctx.font = `500 13px ${sans}`;
-      const line = wrapTextLines(ctx, h.text, width - 148, 1)[0] ?? h.text;
+      ctx.font = `500 12.5px ${sans}`;
+      const line = wrapTextLines(ctx, h.text, width - 152, 1)[0] ?? h.text;
       ctx.fillText(line, 82, cursorY + 22);
       cursorY += 42;
     }
   }
 
   // Footer
-  ctx.fillStyle = "#9ca3af";
+  ctx.fillStyle = palette.muted;
   ctx.font = `500 11.5px ${mono}`;
-  ctx.fillText(data.timestamp, 52, height - 48);
+  ctx.fillText(data.timestamp, 52, height - 46);
   ctx.textAlign = "right";
-  ctx.fillText(footerHint, width - 52, height - 48);
+  ctx.fillText(options.footerHint, width - 52, height - 46);
   ctx.textAlign = "left";
 }
 
@@ -267,16 +532,29 @@ export interface ShareCardModalProps {
 export function ShareCardModal({ data, onClose }: ShareCardModalProps) {
   const { t } = useI18n();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const [copied, setCopied] = useState(false);
+  const [style, setStyle] = useState<ShareCardStyle>("light");
+  const [anonymize, setAnonymize] = useState(false);
+  const [copiedKind, setCopiedKind] = useState<"text" | "image" | null>(null);
 
   useEffect(() => {
     if (!data || !canvasRef.current) return;
-    renderShareCardCanvas(
-      canvasRef.current,
-      data,
-      t("已脱敏密钥 · LLMCheck 本地验货卡", "Redacted · LLMCheck Report Card"),
-    );
-  }, [data, t]);
+    renderShareCardCanvas(canvasRef.current, data, {
+      style,
+      anonymize,
+      footerHint: anonymize
+        ? t(
+            "已匿名渠道与密钥 · LLMCheck 验货卡",
+            "Anonymized · LLMCheck Audit Card",
+          )
+        : t(
+            "已脱敏密钥 · LLMCheck 本地验货卡",
+            "Redacted · LLMCheck Report Card",
+          ),
+      dimHeading: t("6 维健康评分", "6-DIMENSION HEALTH"),
+      findingsHeading: t("核心诊断结论", "KEY FINDINGS"),
+      caseBarLabel: t("用例通过率分布", "CASE OUTCOME BREAKDOWN"),
+    });
+  }, [data, style, anonymize, t]);
 
   useEffect(() => {
     if (!data) return;
@@ -295,25 +573,46 @@ export function ShareCardModal({ data, onClose }: ShareCardModalProps) {
     const url = canvas.toDataURL("image/png");
     const a = document.createElement("a");
     a.href = url;
-    a.download = data.filename.endsWith(".png")
-      ? data.filename
-      : `${data.filename}.png`;
+    const base = data.filename.replace(/\.png$/i, "");
+    a.download = `${base}-${style}${anonymize ? "-anon" : ""}.png`;
     document.body.appendChild(a);
     a.click();
     a.remove();
   };
 
+  const handleCopyImage = async () => {
+    const canvas = canvasRef.current;
+    if (!canvas || typeof ClipboardItem === "undefined") {
+      handleDownloadPng();
+      return;
+    }
+    try {
+      const blob = await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob(resolve, "image/png"),
+      );
+      if (!blob) return;
+      await navigator.clipboard.write([
+        new ClipboardItem({ "image/png": blob }),
+      ]);
+      setCopiedKind("image");
+      window.setTimeout(() => setCopiedKind(null), 1800);
+    } catch {
+      handleDownloadPng();
+    }
+  };
+
   const handleCopySummary = async () => {
+    const title = anonymize ? (data.anonymousTitle ?? data.title) : data.title;
     const lines = [
-      `【LLMCheck ${data.badge}】${data.title}`,
+      `【LLMCheck ${data.badge}】${title}`,
       `${t("结论", "Verdict")}: ${data.verdictLabel} (${data.scoreText})`,
       ...data.metrics.map((m) => `- ${m.label}: ${m.value}`),
       ...data.highlights.map((h) => `• ${h.text}`),
     ];
     try {
       await navigator.clipboard.writeText(lines.join("\n"));
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1800);
+      setCopiedKind("text");
+      window.setTimeout(() => setCopiedKind(null), 1800);
     } catch {
       // ignore clipboard restriction
     }
@@ -337,27 +636,77 @@ export function ShareCardModal({ data, onClose }: ShareCardModalProps) {
             </span>
             <div className="min-w-0">
               <h2 className="report-modal-title">
-                {t("一键生成验货长图", "Shareable Audit Card")}
+                {t("验货长图生成器", "Audit Poster & Share Card")}
               </h2>
               <p className="report-modal-sub">
                 {t(
-                  "自动隐藏 API Key，适合发群晒单、渠道对比或售后举证。",
-                  "Credentials automatically redacted — ready to share.",
+                  "支持切换明暗/完整长报风格、隐私打码隐藏站名，一键复制 PNG 贴进群聊。",
+                  "Switch themes, mask vendor name for privacy, and copy PNG directly to clipboard.",
                 )}
               </p>
             </div>
           </div>
           <div className="report-modal-actions">
+            <div
+              className="segmented segmented-compact"
+              role="group"
+              aria-label={t("长图模板", "Poster style")}
+            >
+              <button
+                type="button"
+                className={`segmented-btn ${style === "light" ? "active" : ""}`}
+                onClick={() => setStyle("light")}
+              >
+                {t("极简白昼", "Light")}
+              </button>
+              <button
+                type="button"
+                className={`segmented-btn ${style === "dark" ? "active" : ""}`}
+                onClick={() => setStyle("dark")}
+              >
+                {t("曜石暗黑", "Dark")}
+              </button>
+              <button
+                type="button"
+                className={`segmented-btn ${style === "poster" ? "active" : ""}`}
+                onClick={() => setStyle("poster")}
+              >
+                {t("完整长报", "Full Poster")}
+              </button>
+            </div>
+
+            {data.anonymousTitle && (
+              <button
+                type="button"
+                className={`chip ${anonymize ? "selected" : ""}`}
+                aria-pressed={anonymize}
+                onClick={() => setAnonymize((v) => !v)}
+              >
+                <span>{t("隐私打码", "Mask Vendor")}</span>
+              </button>
+            )}
+
             <button
               type="button"
               className="btn btn-secondary btn-sm"
-              onClick={() => void handleCopySummary()}
+              onClick={() => void handleCopyImage()}
             >
               <Icons.Copy size={13} />
               <span>
-                {copied
-                  ? t("已复制文字", "Copied")
-                  : t("复制摘要文字", "Copy Summary")}
+                {copiedKind === "image"
+                  ? t("已复制图片 ✓", "Copied PNG ✓")
+                  : t("复制图片", "Copy PNG")}
+              </span>
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => void handleCopySummary()}
+            >
+              <span>
+                {copiedKind === "text"
+                  ? t("已复制文字", "Copied Text")
+                  : t("复制文字", "Text")}
               </span>
             </button>
             <button
@@ -366,7 +715,7 @@ export function ShareCardModal({ data, onClose }: ShareCardModalProps) {
               onClick={handleDownloadPng}
             >
               <Icons.Download size={13} />
-              <span>{t("下载 PNG 图片", "Download PNG")}</span>
+              <span>{t("下载 PNG", "Download")}</span>
             </button>
             <button
               type="button"
