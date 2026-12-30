@@ -3,6 +3,11 @@ import { useI18n, type Locale } from "../i18n/index.tsx";
 import { printHtmlAsPdf, printIframeAsPdf } from "../utils/pdf.ts";
 import { Icons } from "./Icons.tsx";
 
+export interface ReportTemplateOption {
+  id: string;
+  label: string;
+}
+
 export interface ReportPreviewModalProps {
   open: boolean;
   title: string;
@@ -11,6 +16,10 @@ export interface ReportPreviewModalProps {
   html: string;
   reportLocale: Locale;
   onReportLocaleChange: (next: Locale) => void;
+  template?: string;
+  templates?: readonly ReportTemplateOption[];
+  onTemplateChange?: (next: string) => void;
+  onOpenShareCard?: () => void;
   onDownloadHtml: () => void;
   onDownloadMd: () => void;
   onDownloadJson: () => void;
@@ -26,6 +35,10 @@ export function ReportPreviewModal({
   html,
   reportLocale,
   onReportLocaleChange,
+  template,
+  templates,
+  onTemplateChange,
+  onOpenShareCard,
   onDownloadHtml,
   onDownloadMd,
   onDownloadJson,
@@ -89,6 +102,25 @@ export function ReportPreviewModal({
           </div>
 
           <div className="report-modal-actions">
+            {templates && templates.length > 0 && onTemplateChange && (
+              <div
+                className="segmented segmented-compact"
+                role="group"
+                aria-label={t("报告模板", "Report template")}
+              >
+                {templates.map((tpl) => (
+                  <button
+                    key={tpl.id}
+                    type="button"
+                    className={`segmented-btn ${template === tpl.id ? "active" : ""}`}
+                    onClick={() => onTemplateChange(tpl.id)}
+                  >
+                    {tpl.label}
+                  </button>
+                ))}
+              </div>
+            )}
+
             <div
               className="segmented segmented-compact"
               role="group"
@@ -109,6 +141,17 @@ export function ReportPreviewModal({
                 EN
               </button>
             </div>
+
+            {onOpenShareCard && (
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={onOpenShareCard}
+              >
+                <Icons.Share size={12} />
+                <span>{t("生成长图", "PNG Card")}</span>
+              </button>
+            )}
 
             <button
               type="button"

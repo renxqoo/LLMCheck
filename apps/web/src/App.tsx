@@ -1,6 +1,8 @@
 import React, { Suspense, lazy, useCallback, useEffect, useState } from "react";
+import type { PresetId } from "@llmcheck/spec";
 import { version as WEB_VERSION } from "../package.json";
 import { api } from "./api/index.ts";
+import type { HomeQuickLaunchOptions } from "./features/home/HomeView.tsx";
 import { useWorkspaceData } from "./hooks/index.ts";
 import { useI18n } from "./shared/i18n/index.tsx";
 import {
@@ -16,6 +18,11 @@ import {
   type TabId,
 } from "./shared/utils/router.ts";
 
+const HomeView = lazy(() =>
+  import("./features/home/HomeView.tsx").then((m) => ({
+    default: m.HomeView,
+  })),
+);
 const ChannelChecksView = lazy(() =>
   import("./features/channel-checks/ChannelChecksView.tsx").then((m) => ({
     default: m.ChannelChecksView,
@@ -123,7 +130,7 @@ function LazyTabPanel({
 
 function readInitialRoute() {
   if (typeof window === "undefined") {
-    return { tab: "workbench" as TabId, runId: null };
+    return { tab: "home" as TabId, runId: null };
   }
   return parseHashRoute(window.location.hash);
 }
@@ -158,6 +165,15 @@ export function App() {
   );
   const [workbenchTestSet, setWorkbenchTestSet] = useState<{
     name: string;
+    seq: number;
+  } | null>(null);
+  const [workbenchPrefill, setWorkbenchPrefill] = useState<{
+    targetName?: string;
+    preset?: PresetId;
+    seq: number;
+  } | null>(null);
+  const [detectorModeReq, setDetectorModeReq] = useState<{
+    mode: "api" | "sequence" | "bundles";
     seq: number;
   } | null>(null);
   const [visitedTabs, setVisitedTabs] = useState<Set<TabId>>(
@@ -213,9 +229,29 @@ export function App() {
     [selectedRunId, syncHash],
   );
 
+  const handleHomeNavigate = useCallback(
+    (nextTab: TabId, options?: HomeQuickLaunchOptions) => {
+      if (nextTab === "workbench" && (options?.targetName || options?.preset)) {
+        setWorkbenchPrefill((prev) => ({
+          targetName: options.targetName,
+          preset: options.preset,
+          seq: (prev?.seq ?? 0) + 1,
+        }));
+      }
+      if (nextTab === "detector" && options?.detectorMode) {
+        setDetectorModeReq((prev) => ({
+          mode: options.detectorMode!,
+          seq: (prev?.seq ?? 0) + 1,
+        }));
+      }
+      navigateTab(nextTab);
+    },
+    [navigateTab],
+  );
+
   const selectTab = useCallback(
     (next: TabId) => {
-      if (next === "runs") {
+      if (next === "runs" || next === "home") {
         void refreshRuns();
       }
       navigateTab(next);
@@ -245,68 +281,74 @@ export function App() {
   };
 
   const runningRuns = runs.filter((r) => r.status === "running");
+  const availableDriverCount = drivers.filter((d) => d.available).length;
 
   const navGroups: NavGroup[] = [
     {
-      label: t("审计评测", "Audit"),
+      label: t("开始检测", "Detect & Audit"),
       items: [
         {
-          id: "workbench",
-          label: t("审计工作台", "Workbench"),
-          icon: <Icons.Sliders size={16} />,
-        },
-        {
-          id: "testsets",
-          label: t("自定义测试集", "TestSets"),
-          icon: <Icons.Layers size={16} />,
-          badge: testSets.filter((ts) => !ts.isTemplate).length,
-        },
-        {
-          id: "checks",
-          label: t("渠道验收", "Channel Checks"),
-          icon: <Icons.CheckCircle size={16} />,
+          id: "home",
+          label: t("首页 · 快速体检", "Home & Quick Check"),
+          icon: <Icons.Home size={16} />,
         },
         {
           id: "detector",
-          label: t("模型真伪检测", "Model Detector"),
+          label: t("模型验真", "Model Authenticity"),
           icon: <Icons.Fingerprint size={16} />,
+        },
+        {
+          id: "workbench",
+          label: t("综合体检", "Audit Workbench"),
+          icon: <Icons.Sliders size={16} />,
+        },
+        {
+          id: "checks",
+          label: t("渠道 PK 验收", "Channel PK"),
+          icon: <Icons.Scale size={16} />,
         },
       ],
     },
     {
-      label: t("取证与报告", "Reports & Monitoring"),
+      label: t("报告与守护", "Reports & Channels"),
       items: [
         {
           id: "runs",
-          label: t("历史报告与取证", "History & Reports"),
+          label: t("体检报告", "Reports & Forensics"),
           icon: <Icons.FileSearch size={16} />,
           badge: runs.length,
         },
         {
+          id: "targets",
+          label: t("渠道配置", "Channels"),
+          icon: <Icons.Server size={16} />,
+          badge: targets.length,
+        },
+        {
           id: "monitors",
-          label: t("巡检与 SLA", "Monitors & SLA"),
+          label: t("定时巡检", "Monitors & SLA"),
           icon: <Icons.Activity size={16} />,
           badge: health?.monitors,
         },
       ],
     },
     {
-      label: t("配置与标准", "Configuration"),
+      label: t("方案库", "Playbooks"),
       items: [
         {
-          id: "targets",
-          label: t("目标与指纹基线", "Targets & Profiles"),
-          icon: <Icons.Server size={16} />,
-          badge: targets.length,
-        },
-        {
-          id: "standards",
-          label: t("规范与指标目录", "Standards & Catalog"),
-          icon: <Icons.BookOpen size={16} />,
+          id: "testsets",
+          label: t("测试方案库", "Test Playbooks"),
+          icon: <Icons.Layers size={16} />,
+          badge: testSets.filter((ts) => !ts.isTemplate).length,
         },
       ],
     },
   ];
+
+  const showFloatingRunCapsule =
+    runningRuns.length > 0 &&
+    tab !== "workbench" &&
+    !(tab === "runs" && selectedRunId === runningRuns[0]!.id);
 
   return (
     <div>
@@ -341,7 +383,18 @@ export function App() {
         >
           <div className="sidebar-rail">
             <div className="brand-card">
-              <div className="brand-identity">
+              <button
+                type="button"
+                className="brand-identity"
+                style={{
+                  border: "none",
+                  background: "transparent",
+                  padding: 0,
+                  cursor: "pointer",
+                  textAlign: "left",
+                }}
+                onClick={() => selectTab("home")}
+              >
                 <span className="brand-mark">
                   <Icons.Logo size={17} />
                 </span>
@@ -351,7 +404,7 @@ export function App() {
                     v{health?.version ?? WEB_VERSION}
                   </div>
                 </div>
-              </div>
+              </button>
               <button
                 type="button"
                 className="icon-btn"
@@ -407,7 +460,7 @@ export function App() {
                     <span className="live-pulse-dot" aria-hidden="true" />
                     <span>
                       {t(
-                        `${runningRuns.length} 项审计运行中`,
+                        `${runningRuns.length} 项体检运行中`,
                         `${runningRuns.length} run active`,
                       )}
                     </span>
@@ -415,37 +468,45 @@ export function App() {
                   <Icons.ArrowRight size={13} />
                 </button>
               )}
-              <div className="system-row">
-                <span className="system-heading">
-                  {t("运行环境", "Runtime")}
+
+              <button
+                type="button"
+                className={`nav-item ${tab === "standards" ? "active" : ""}`}
+                aria-current={tab === "standards" ? "page" : undefined}
+                onClick={() => selectTab("standards")}
+              >
+                <span className="nav-item-left">
+                  <Icons.BookOpen size={15} />
+                  <span>{t("评测规范与指标", "Standards & Metrics")}</span>
                 </span>
-                <StatusPill
-                  label={
+              </button>
+
+              <div
+                className="sidebar-footer-row"
+                style={{ padding: "8px 4px 0" }}
+              >
+                <span
+                  className="row gap-xs"
+                  title={
                     health
-                      ? `Bun ${health.bunVersion}`
-                      : t("连接中", "Connecting")
+                      ? t(
+                          `Bun ${health.bunVersion} · 驱动 ${availableDriverCount}/${drivers.length} · 深度指纹基线 ${profiles.length}`,
+                          `Bun ${health.bunVersion} · Drivers ${availableDriverCount}/${drivers.length} · Baselines ${profiles.length}`,
+                        )
+                      : t("正在连接本地服务…", "Connecting to local server…")
                   }
-                  tone={health ? "ok" : "warn"}
-                  mono={Boolean(health)}
-                />
-              </div>
-
-              <div className="system-row sidebar-lang-row">
-                <span>{t("语言", "Language")}</span>
+                >
+                  <span
+                    className={`status-dot ${health ? "ok" : "warn"}`}
+                    aria-hidden="true"
+                  />
+                  <span className="mono text-xs">
+                    {health
+                      ? `Bun ${health.bunVersion}`
+                      : t("连接中", "Connecting")}
+                  </span>
+                </span>
                 <LanguageToggle />
-              </div>
-
-              <div className="system-row">
-                <span>
-                  {t("驱动", "Drivers")}{" "}
-                  <strong className="mono">
-                    {drivers.filter((d) => d.available).length}/{drivers.length}
-                  </strong>
-                </span>
-                <span>
-                  {t("基线", "Profiles")}{" "}
-                  <strong className="mono">{profiles.length}</strong>
-                </span>
               </div>
 
               {health?.authRequired && (
@@ -513,6 +574,25 @@ export function App() {
             </section>
           ) : (
             <>
+              {visitedTabs.has("home") && (
+                <LazyTabPanel
+                  active={tab === "home"}
+                  loadingMessage={t("正在加载首页…", "Loading home…")}
+                >
+                  <HomeView
+                    targets={targets}
+                    runs={runs}
+                    monitorsCount={health?.monitors ?? 0}
+                    onNavigateTab={handleHomeNavigate}
+                    onOpenRun={openRunDetail}
+                    onQuickRunStarted={(runId) => {
+                      void refreshRuns();
+                      navigateTab("runs", runId);
+                    }}
+                  />
+                </LazyTabPanel>
+              )}
+
               {visitedTabs.has("checks") && (
                 <LazyTabPanel
                   active={tab === "checks"}
@@ -535,8 +615,8 @@ export function App() {
                 <LazyTabPanel
                   active={tab === "testsets"}
                   loadingMessage={t(
-                    "正在加载测试集编辑器…",
-                    "Loading TestSets…",
+                    "正在加载测试方案编辑器…",
+                    "Loading Test Playbooks…",
                   )}
                 >
                   <TestSetsView
@@ -569,6 +649,7 @@ export function App() {
                     runs={runs}
                     active={tab === "workbench"}
                     initialTestSetName={workbenchTestSet}
+                    initialPrefill={workbenchPrefill}
                     drivers={drivers}
                     onRunStarted={() => void refreshRuns()}
                     onRunFinished={async (runId) => {
@@ -590,6 +671,7 @@ export function App() {
                     profiles={profiles}
                     runs={runs}
                     active={tab === "detector"}
+                    requestedMode={detectorModeReq}
                     onRunStarted={() => void refreshRuns()}
                     onRunsChanged={() => void refreshRuns()}
                     onProfilesChanged={() => void refreshProfiles()}
@@ -610,6 +692,7 @@ export function App() {
                     onSelectRun={handleSelectRun}
                     onRefreshRuns={() => void refreshRuns()}
                     onNavigateWorkbench={() => navigateTab("workbench")}
+                    onNavigateStandards={() => navigateTab("standards")}
                   />
                 </LazyTabPanel>
               )}
@@ -646,11 +729,14 @@ export function App() {
                 >
                   <TargetsView
                     targets={targets}
-                    profiles={profiles}
+                    runs={runs}
                     onRefresh={() =>
                       void Promise.all([refreshTargets(), refreshProfiles()])
                     }
-                    onNavigateDetector={() => navigateTab("detector")}
+                    onAuditTarget={(targetName) =>
+                      handleHomeNavigate("workbench", { targetName })
+                    }
+                    onNavigateMonitors={() => navigateTab("monitors")}
                   />
                 </LazyTabPanel>
               )}
@@ -658,6 +744,23 @@ export function App() {
           )}
         </main>
       </div>
+
+      {showFloatingRunCapsule && (
+        <button
+          type="button"
+          className="bg-run-capsule"
+          onClick={() => openRunDetail(runningRuns[0]!.id)}
+        >
+          <span className="live-pulse-dot" aria-hidden="true" />
+          <span>
+            {t(
+              `后台体检中：${runningRuns[0]!.targetName}（点击查看实时进度）`,
+              `Running in background: ${runningRuns[0]!.targetName} (Inspect)`,
+            )}
+          </span>
+          <Icons.ArrowRight size={14} />
+        </button>
+      )}
     </div>
   );
 }

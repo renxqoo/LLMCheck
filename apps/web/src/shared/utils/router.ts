@@ -1,4 +1,5 @@
 export type TabId =
+  | "home"
   | "workbench"
   | "testsets"
   | "checks"
@@ -9,6 +10,7 @@ export type TabId =
   | "standards";
 
 export const VALID_TABS: readonly TabId[] = [
+  "home",
   "workbench",
   "testsets",
   "checks",
@@ -33,14 +35,14 @@ export function isTabId(value: string): value is TabId {
 export function parseHashRoute(hash: string): AppRoute {
   const normalized = hash.replace(/^#\/?/, "").trim();
   if (!normalized) {
-    return { tab: "workbench", runId: null };
+    return { tab: "home", runId: null };
   }
   const slashIdx = normalized.indexOf("/");
   const rawTab = slashIdx === -1 ? normalized : normalized.slice(0, slashIdx);
   const rawRest = slashIdx === -1 ? "" : normalized.slice(slashIdx + 1);
 
   if (!isTabId(rawTab)) {
-    return { tab: "workbench", runId: null };
+    return { tab: "home", runId: null };
   }
   if (rawTab === "runs" && rawRest.length > 0) {
     let runId = rawRest;

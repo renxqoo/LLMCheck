@@ -14,6 +14,7 @@ import {
   Icons,
   InsetTile,
   LoadingState,
+  MetricTerm,
   StatusPill,
   toneForStatus,
 } from "../../shared/ui/index.ts";
@@ -43,6 +44,7 @@ export function MonitorsView({
   const [heatmaps, setHeatmaps] = useState<Record<string, MonitorHeatmap>>({});
   const [loading, setLoading] = useState(true);
   const [range, setRange] = useState<MonitorHeatmapRange>("24h");
+  const [showCreate, setShowCreate] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -124,6 +126,7 @@ export function MonitorsView({
 
   const handleCreated = async (message?: string) => {
     setError(null);
+    setShowCreate(false);
     if (message) {
       setStatusMsg(message);
     }
@@ -134,13 +137,30 @@ export function MonitorsView({
     <div className="bento-stack">
       <div className="page-header">
         <div>
-          <h1 className="page-title">{t("巡检与 SLA", "Monitors & SLA")}</h1>
+          <h1 className="page-title">
+            {t("定时巡检与 SLA", "Monitors & SLA")}
+          </h1>
           <p className="page-subtitle">
             {t(
-              "持续追踪渠道可用率热力图、P95 延迟变化，以及基于 EWMA + CUSUM 的满血度纵向漂移。",
-              "Track continuous channel uptime, P95 latency, and EWMA + CUSUM full-blood model drift over time.",
-            )}
+              "持续追踪渠道可用率热力图与首字延迟变化，支持开启「暗中降级/换模监控」及时告警。",
+              "Continuously track channel availability, latency trends, and silent model downgrade alerts.",
+            )}{" "}
+            <MetricTerm term="DRIFT" label={t("原理说明", "How drift works")} />
           </p>
+        </div>
+        <div className="header-actions">
+          <button
+            type="button"
+            className="btn btn-primary btn-sm"
+            onClick={() => setShowCreate((v) => !v)}
+          >
+            {showCreate ? <Icons.X size={13} /> : <Icons.Plus size={14} />}
+            <span>
+              {showCreate
+                ? t("收起表单", "Hide Form")
+                : t("新建巡检任务", "New Monitor")}
+            </span>
+          </button>
         </div>
       </div>
 
@@ -156,18 +176,20 @@ export function MonitorsView({
         </AlertBanner>
       )}
 
-      <CreateMonitorCard
-        targets={targets}
-        testSets={testSets}
-        existingMonitorNames={monitors.map((m) => m.name)}
-        onCreated={handleCreated}
-        onTargetsChanged={onTargetsChanged}
-        onNavigateTargets={onNavigateTargets}
-        onError={(err) => {
-          if (err) setStatusMsg(null);
-          setError(err);
-        }}
-      />
+      {showCreate && (
+        <CreateMonitorCard
+          targets={targets}
+          testSets={testSets}
+          existingMonitorNames={monitors.map((m) => m.name)}
+          onCreated={handleCreated}
+          onTargetsChanged={onTargetsChanged}
+          onNavigateTargets={onNavigateTargets}
+          onError={(err) => {
+            if (err) setStatusMsg(null);
+            setError(err);
+          }}
+        />
+      )}
 
       {loading && monitors.length === 0 ? (
         <section className="card">
@@ -181,9 +203,21 @@ export function MonitorsView({
             icon={<Icons.Activity size={18} />}
             title={t("暂无运行中的巡检任务", "No active monitors yet")}
             description={t(
-              "在上方添加巡检任务，以持续追踪渠道可用率热力图、延迟波动及暗中换模型告警。",
-              "Add a monitor above to track availability heatmaps, latency drift, and silent model downgrades.",
+              "创建定时巡检后，系统会按周期自动监测渠道可用率、延迟波动及是否暗中替换弱模型。",
+              "Create a scheduled monitor to continuously watch uptime, latency drift, and silent model swaps.",
             )}
+            action={
+              !showCreate ? (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => setShowCreate(true)}
+                >
+                  <Icons.Plus size={14} />
+                  <span>{t("创建第一个巡检任务", "Create First Monitor")}</span>
+                </button>
+              ) : undefined
+            }
           />
         </section>
       ) : (

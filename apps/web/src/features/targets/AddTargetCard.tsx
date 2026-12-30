@@ -1,8 +1,9 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   ALL_PROTOCOLS,
   type AuthScheme,
   type ProtocolId,
+  type TargetSummary,
 } from "@llmcheck/spec";
 import { api } from "../../api/index.ts";
 import {
@@ -15,24 +16,81 @@ import { toggleItem } from "../../shared/utils/collections.ts";
 import { toErrorMessage } from "../../shared/utils/errors.ts";
 
 interface AddTargetCardProps {
+  editingTarget?: TargetSummary | null;
   onSaved: (message: string) => void;
+  onCancel?: () => void;
   onError: (message: string | null) => void;
 }
 
-export function AddTargetCard({ onSaved, onError }: AddTargetCardProps) {
+export function AddTargetCard({
+  editingTarget = null,
+  onSaved,
+  onCancel,
+  onError,
+}: AddTargetCardProps) {
   const { locale, t } = useI18n();
-  const [name, setName] = useState("");
-  const [baseUrl, setBaseUrl] = useState("");
+  const isEditing = Boolean(editingTarget);
+  const [name, setName] = useState(editingTarget?.name ?? "");
+  const [baseUrl, setBaseUrl] = useState(editingTarget?.baseUrl ?? "");
   const [apiKeyRef, setApiKeyRef] = useState("");
   const [showKey, setShowKey] = useState(false);
-  const [protocols, setProtocols] = useState<ProtocolId[]>([
-    "openai-chat",
-    "anthropic-messages",
-  ]);
-  const [defaultModel, setDefaultModel] = useState("");
-  const [authScheme, setAuthScheme] = useState<AuthScheme | "">("");
-  const [queryParamsText, setQueryParamsText] = useState("");
-  const [notes, setNotes] = useState("");
+  const [protocols, setProtocols] = useState<ProtocolId[]>(
+    editingTarget?.protocols.length
+      ? [...editingTarget.protocols]
+      : ["openai-chat", "anthropic-messages"],
+  );
+  const [defaultModel, setDefaultModel] = useState(
+    editingTarget?.defaultModel ?? "",
+  );
+  const [authScheme, setAuthScheme] = useState<AuthScheme | "">(
+    editingTarget?.authOverrides
+      ? (Object.values(editingTarget.authOverrides)[0] ?? "")
+      : "",
+  );
+  const [queryParamsText, setQueryParamsText] = useState(
+    editingTarget?.queryParams
+      ? Object.entries(editingTarget.queryParams)
+          .map(([k, v]) => `${k}=${v}`)
+          .join(", ")
+      : "",
+  );
+  const [notes, setNotes] = useState(editingTarget?.notes ?? "");
+
+  useEffect(() => {
+    if (!editingTarget) {
+      setName("");
+      setBaseUrl("");
+      setApiKeyRef("");
+      setProtocols(["openai-chat", "anthropic-messages"]);
+      setDefaultModel("");
+      setAuthScheme("");
+      setQueryParamsText("");
+      setNotes("");
+      return;
+    }
+    setName(editingTarget.name);
+    setBaseUrl(editingTarget.baseUrl);
+    setApiKeyRef("");
+    setProtocols(
+      editingTarget.protocols.length
+        ? [...editingTarget.protocols]
+        : ["openai-chat"],
+    );
+    setDefaultModel(editingTarget.defaultModel ?? "");
+    setAuthScheme(
+      editingTarget.authOverrides
+        ? (Object.values(editingTarget.authOverrides)[0] ?? "")
+        : "",
+    );
+    setQueryParamsText(
+      editingTarget.queryParams
+        ? Object.entries(editingTarget.queryParams)
+            .map(([k, v]) => `${k}=${v}`)
+            .join(", ")
+        : "",
+    );
+    setNotes(editingTarget.notes ?? "");
+  }, [editingTarget]);
 
   const handleSave = async () => {
     onError(null);
@@ -69,10 +127,15 @@ export function AddTargetCard({ onSaved, onError }: AddTargetCardProps) {
       setQueryParamsText("");
       setNotes("");
       onSaved(
-        t(
-          "已使用 AES-256-GCM 加密保存目标配置。",
-          "Target saved with AES-256-GCM encryption.",
-        ),
+        isEditing
+          ? t(
+              `已更新渠道「${name}」（AES-256-GCM 加密保存）。`,
+              `Updated channel "${name}" with AES-256-GCM encryption.`,
+            )
+          : t(
+              "已使用 AES-256-GCM 加密保存渠道配置。",
+              "Channel saved with AES-256-GCM encryption.",
+            ),
       );
     } catch (err) {
       onError(toErrorMessage(err));
@@ -84,31 +147,59 @@ export function AddTargetCard({ onSaved, onError }: AddTargetCardProps) {
       <div className="card-head">
         <div>
           <h2 className="card-title">
-            {t("新增中转目标", "Add Relay Target")}
+            {isEditing
+              ? t(
+                  `编辑渠道：${editingTarget!.name}`,
+                  `Edit Channel: ${editingTarget!.name}`,
+                )
+              : t("添加新渠道", "Add Channel")}
           </h2>
           <p className="card-desc">
-            {t(
-              "密钥落盘时自动 AES-256-GCM 加密；如需绑定环境变量 ",
-              "Keys are encrypted at rest with AES-256-GCM. Use the CLI to bind ",
+            {isEditing
+              ? t(
+                  "修改配置并重新输入 API Key 后即可原地更新（密钥落盘时自动 AES-256-GCM 加密）。",
+                  "Update settings and re-enter the API Key to save in place (encrypted with AES-256-GCM).",
+                )
+              : t(
+                  "密钥落盘时自动 AES-256-GCM 加密；如需绑定环境变量 ",
+                  "Keys are encrypted at rest with AES-256-GCM. Use CLI to bind ",
+                )}
+            {!isEditing && (
+              <>
+                <code>env:VAR_NAME</code>
+                {t(" 可通过 CLI 添加。", " references.")}
+              </>
             )}
-            <code>env:VAR_NAME</code>
-            {t(" 请通过 CLI 添加。", " references.")}
           </p>
         </div>
-        <span className="pill">
-          <Icons.Key size={13} />
-          <span>AES-256-GCM</span>
-        </span>
+        <div className="row gap-xs">
+          <span className="pill">
+            <Icons.Key size={13} />
+            <span>AES-256-GCM</span>
+          </span>
+          {onCancel && (
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label={t("关闭", "Close")}
+              onClick={onCancel}
+            >
+              <Icons.X size={15} />
+            </button>
+          )}
+        </div>
       </div>
 
       <div className="field-row">
         <label className="field">
-          {t("目标名称", "Target Name")}
+          {t("渠道名称", "Channel Name")}
           <input
             type="text"
             className="mono"
+            autoComplete="off"
             placeholder="vendor-alpha"
             value={name}
+            disabled={isEditing}
             onChange={(e) => setName(e.target.value)}
           />
         </label>
@@ -117,6 +208,7 @@ export function AddTargetCard({ onSaved, onError }: AddTargetCardProps) {
           <input
             type="text"
             className="mono"
+            autoComplete="off"
             placeholder="https://api.vendor.com"
             value={baseUrl}
             onChange={(e) => setBaseUrl(e.target.value)}
@@ -125,11 +217,26 @@ export function AddTargetCard({ onSaved, onError }: AddTargetCardProps) {
       </div>
 
       <label className="field">
-        API Key
+        <span>
+          API Key{" "}
+          {isEditing && (
+            <span className="field-hint">
+              ({t("当前密钥", "Current")}: {editingTarget!.apiKeyPreview})
+            </span>
+          )}
+        </span>
         <div className="input-password-wrap">
           <input
             type={showKey ? "text" : "password"}
-            placeholder="sk-..."
+            autoComplete="new-password"
+            placeholder={
+              isEditing
+                ? t(
+                    "重新输入 API Key 以确认更新…",
+                    "Re-enter API Key to update…",
+                  )
+                : "sk-..."
+            }
             value={apiKeyRef}
             onChange={(e) => setApiKeyRef(e.target.value)}
           />
@@ -171,8 +278,8 @@ export function AddTargetCard({ onSaved, onError }: AddTargetCardProps) {
         <summary>
           <span>
             {t(
-              "高级鉴权与查询参数 (Azure / Vertex)",
-              "Advanced Auth & Query Params (Azure / Vertex)",
+              "高级鉴权、默认模型与备注 (Azure / Vertex)",
+              "Advanced Auth, Default Model & Notes (Azure / Vertex)",
             )}
           </span>
           <span className="muted">{t("可选", "Optional")}</span>
@@ -211,7 +318,7 @@ export function AddTargetCard({ onSaved, onError }: AddTargetCardProps) {
             <input
               type="text"
               className="mono"
-              placeholder="gpt-5.4"
+              placeholder="claude-opus-4-6"
               value={defaultModel}
               onChange={(e) => setDefaultModel(e.target.value)}
             />
@@ -235,14 +342,27 @@ export function AddTargetCard({ onSaved, onError }: AddTargetCardProps) {
           onClick={() => void handleSave()}
           disabled={!name.trim() || !baseUrl.trim() || !apiKeyRef.trim()}
         >
-          <span>{t("保存目标", "Save Target")}</span>
+          <span>
+            {isEditing
+              ? t("保存修改", "Update Channel")
+              : t("保存渠道", "Save Channel")}
+          </span>
           <Icons.ArrowRight size={14} />
         </button>
+        {onCancel && (
+          <button
+            type="button"
+            className="btn btn-secondary"
+            onClick={onCancel}
+          >
+            {t("取消", "Cancel")}
+          </button>
+        )}
         {(!name.trim() || !baseUrl.trim() || !apiKeyRef.trim()) && (
           <span className="form-hint-inline warn">
             {t(
-              "请补全目标名称、Base URL 与 API Key",
-              "Enter target name, Base URL, and API Key",
+              "请补全名称、Base URL 与 API Key",
+              "Enter name, Base URL, and API Key",
             )}
           </span>
         )}

@@ -10,10 +10,12 @@ import {
   useI18n,
 } from "../../shared/i18n/index.tsx";
 import {
+  ActionDropdown,
   AlertBanner,
   EmptyState,
   Icons,
   LoadingState,
+  type ActionDropdownItem,
 } from "../../shared/ui/index.ts";
 import {
   formatFollowupReasons,
@@ -28,6 +30,7 @@ interface SequenceResultPanelProps {
   onRetryPrecision?: () => void;
   onJumpToEnroll?: (modelId: string) => void;
   onPreview?: () => void;
+  onShareCard?: () => void;
   onExportPdf?: () => void;
   onExport?: (format: "md" | "json" | "html") => void;
 }
@@ -48,6 +51,7 @@ export function SequenceResultPanel({
   onRetryPrecision,
   onJumpToEnroll,
   onPreview,
+  onShareCard,
   onExportPdf,
   onExport,
 }: SequenceResultPanelProps) {
@@ -218,46 +222,63 @@ export function SequenceResultPanel({
                   onClick={onPreview}
                 >
                   <Icons.FileText size={12} />
-                  <span>{t("预览正式报告", "Preview Report")}</span>
+                  <span>{t("预览报告", "Preview Report")}</span>
                 </button>
               )}
-              {onExportPdf && (
+              {onShareCard && (
                 <button
                   type="button"
                   className="btn btn-secondary btn-sm"
-                  onClick={onExportPdf}
+                  onClick={onShareCard}
                 >
-                  <Icons.Printer size={12} />
-                  <span>{t("导出 PDF", "Export PDF")}</span>
+                  <Icons.Share size={12} />
+                  <span>{t("生成鉴真长图", "Share Card")}</span>
                 </button>
               )}
-              {onExport && (
-                <>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() => onExport("html")}
-                  >
-                    <Icons.Download size={12} />
-                    <span>HTML</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() => onExport("md")}
-                  >
-                    <Icons.Download size={12} />
-                    <span>Markdown</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() => onExport("json")}
-                  >
-                    <Icons.Download size={12} />
-                    <span>JSON</span>
-                  </button>
-                </>
+              {(onExportPdf || onExport) && (
+                <ActionDropdown
+                  label={t("导出", "Export")}
+                  icon={<Icons.Download size={12} />}
+                  align="left"
+                  items={[
+                    ...(onExportPdf
+                      ? [
+                          {
+                            id: "pdf",
+                            label: t("打印 / 导出 PDF", "Print / PDF"),
+                            hint: ".pdf",
+                            icon: <Icons.Printer size={13} />,
+                            onClick: onExportPdf,
+                          } satisfies ActionDropdownItem,
+                        ]
+                      : []),
+                    ...(onExport
+                      ? [
+                          {
+                            id: "html",
+                            label: t("网页报告", "HTML Report"),
+                            hint: ".html",
+                            icon: <Icons.Download size={13} />,
+                            onClick: () => onExport("html"),
+                          },
+                          {
+                            id: "md",
+                            label: "Markdown",
+                            hint: ".md",
+                            icon: <Icons.Download size={13} />,
+                            onClick: () => onExport("md"),
+                          },
+                          {
+                            id: "json",
+                            label: t("原始数据", "Raw JSON"),
+                            hint: ".json",
+                            icon: <Icons.Download size={13} />,
+                            onClick: () => onExport("json"),
+                          },
+                        ]
+                      : []),
+                  ]}
+                />
               )}
             </div>
             {isOutOfBank && analysis.claimedModel && onJumpToEnroll && (

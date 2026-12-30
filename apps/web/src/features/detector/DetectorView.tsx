@@ -3,7 +3,6 @@ import type {
   DetectorBankStatus,
   ModelFingerprintProfile,
   RunSummary,
-  SequenceChallengeProtocol,
   TargetSummary,
 } from "@llmcheck/spec";
 import { api } from "../../api/index.ts";
@@ -15,12 +14,15 @@ import {
   type Locale,
 } from "../../shared/i18n/index.tsx";
 import {
+  ActionDropdown,
   AlertBanner,
   Icons,
   ReportPreviewModal,
+  ShareCardModal,
   StatusPill,
   toneForStatus,
   type AlertVariant,
+  type ShareCardData,
 } from "../../shared/ui/index.ts";
 import { formatByteSize } from "../../shared/utils/download.ts";
 import { toErrorMessage } from "../../shared/utils/errors.ts";
@@ -41,9 +43,8 @@ import {
   KeylessSequenceTab,
   type KeylessHandoffPayload,
 } from "./KeylessSequenceTab.tsx";
-import { LocalCliTab } from "./LocalCliTab.tsx";
 
-type DetectorTab = "api" | "sequence" | "local-cli" | "bundles";
+type DetectorTab = "api" | "sequence" | "bundles";
 
 interface StatusBannerState {
   text: string;
@@ -55,6 +56,7 @@ export interface DetectorViewProps {
   profiles: ModelFingerprintProfile[];
   runs?: RunSummary[];
   active?: boolean;
+  requestedMode?: { mode: DetectorTab; seq: number } | null;
   onRunStarted?: () => void;
   onRunsChanged?: () => void;
   onProfilesChanged: () => void;
@@ -67,6 +69,7 @@ export function DetectorView({
   profiles,
   runs = [],
   active = true,
+  requestedMode,
   onRunStarted,
   onRunsChanged,
   onProfilesChanged,
@@ -85,8 +88,7 @@ export function DetectorView({
   );
   const [error, setError] = useState<string | null>(null);
   const [prefillEnrollModel, setPrefillEnrollModel] = useState<string>("");
-  const [keylessHandoff, setKeylessHandoff] =
-    useState<KeylessHandoffPayload | null>(null);
+  const [keylessHandoff] = useState<KeylessHandoffPayload | null>(null);
   const [history, setHistory] = useState<DetectorHistoryItem[]>(() =>
     loadDetectorHistory(),
   );
@@ -95,11 +97,22 @@ export function DetectorView({
   const [previewItem, setPreviewItem] = useState<DetectorReportInput | null>(
     null,
   );
+  const [shareCard, setShareCard] = useState<ShareCardData | null>(null);
   const [previewLocale, setPreviewLocale] = useState<Locale>(locale);
 
   useEffect(() => {
     setPreviewLocale(locale);
   }, [locale]);
+
+  useEffect(() => {
+    if (!requestedMode) return;
+    setMode(requestedMode.mode);
+    setVisitedModes((prev) =>
+      prev.has(requestedMode.mode)
+        ? prev
+        : new Set([...prev, requestedMode.mode]),
+    );
+  }, [requestedMode]);
 
   const handleStatus = useCallback(
     (message: string | null, variant: AlertVariant = "ok") => {
@@ -144,14 +157,6 @@ export function DetectorView({
     );
   }, []);
 
-  const handleHandoffToKeyless = useCallback(
-    (protocol: SequenceChallengeProtocol, claimedModel: string) => {
-      setKeylessHandoff({ protocol, claimedModel, nonce: Date.now() });
-      selectMode("sequence");
-    },
-    [selectMode],
-  );
-
   const handleRecordAnalysis = useCallback(
     (entry: Omit<DetectorHistoryItem, "id" | "createdAt">) => {
       setHistory((prev) => appendDetectorHistory(prev, entry));
@@ -192,6 +197,94 @@ export function DetectorView({
     [locale],
   );
 
+  const handleOpenShareCard = useCallback(
+    (item: DetectorReportInput) => {
+      const a = item.analysis;
+      const top1 = a.primaryCandidates[0];
+      const top2 = a.primaryCandidates[1];
+      const pct = top1
+        ? `${((top1.probability ?? top1.similarity) * 100).toFixed(1)}%`
+        : `${(a.confidence * 100).toFixed(0)}%`;
+      const tone = toneForStatus(a.verdict);
+      const highlights: ShareCardData["highlights"] = [
+        {
+          text: t(
+            `最接近参考模型：${top1?.modelId ?? "—"}（匹配度 ${pct}）${top2 ? `，第 2 名 ${top2.modelId}` : ""}`,
+            `Top match: ${top1?.modelId ?? "—"} (${pct})${top2 ? ` · #2 ${top2.modelId}` : ""}`,
+          ),
+          tone: tone === "err" ? "err" : tone === "ok" ? "ok" : "warn",
+        },
+        ...(a.sequenceShape
+          ? [
+              {
+                text: a.sequenceShape.modelLike
+                  ? t(
+                      "序列防伪门禁通过：确认为真实大语言模型采样分布",
+                      "Anti-spoof shape gate passed: authentic LLM distribution",
+                    )
+                  : t(
+                      "序列防伪门禁未通过：疑似脚本伪造或非 LLM 输出",
+                      "Anti-spoof shape gate rejected: suspected non-LLM output",
+                    ),
+                tone: (a.sequenceShape.modelLike ? "ok" : "err") as
+                  "ok" | "err",
+              },
+            ]
+          : []),
+      ];
+
+      const numericPct = top1
+        ? (top1.probability ?? top1.similarity) * 100
+        : a.confidence * 100;
+      setShareCard({
+        kind: "authenticity",
+        badge: t("模型真伪验货卡", "Model Authenticity Card"),
+        title: `${item.claimedModel || a.claimedModel || "Unknown"}`,
+        subtitle: `${item.endpointLabel}${item.protocol ? ` · ${item.protocol}` : ""}`,
+        anonymousTitle: `${item.claimedModel || a.claimedModel || "Unknown"}`,
+        anonymousSubtitle: `${t("匿名检测来源", "Anonymous Source")}${item.protocol ? ` · ${item.protocol}` : ""}`,
+        verdictLabel:
+          a.decision === "out_of_bank"
+            ? t("参考库外模型", "Out of Bank")
+            : formatVerdict(a.verdict, locale),
+        verdictTone: tone,
+        scoreText: pct,
+        scoreSub: top1
+          ? t(`匹配 ${top1.modelId}`, `Matches ${top1.modelId}`)
+          : t("匹配置信度", "Confidence"),
+        numericScore: Math.round(numericPct),
+        dimensions: a.primaryCandidates.slice(0, 4).map((c) => ({
+          label: c.modelId,
+          score: Math.round((c.probability ?? c.similarity) * 100),
+          tested: true,
+        })),
+        metrics: [
+          {
+            label: t("宣称模型", "Claimed"),
+            value: item.claimedModel || a.claimedModel || "—",
+          },
+          {
+            label: t("指纹 Top-1", "Fingerprint #1"),
+            value: top1?.modelId ?? "—",
+            tone,
+          },
+          {
+            label: t("有效轮次", "Valid Rounds"),
+            value: `${a.usedOutputs}/${a.diagnostics.length}`,
+          },
+          {
+            label: t("Top-1/2 分差", "Top Margin"),
+            value: a.topMargin !== undefined ? String(a.topMargin) : "—",
+          },
+        ],
+        highlights,
+        timestamp: formatDateTime(item.createdAt, locale),
+        filename: `${buildDetectorReportSlug(item)}-card.png`,
+      });
+    },
+    [locale, t],
+  );
+
   const handleExportPdfItem = useCallback(
     (item: DetectorReportInput, targetLocale: Locale = locale) => {
       const html = buildDetectorHtmlReport(item, targetLocale);
@@ -199,13 +292,13 @@ export function DetectorView({
       printHtmlAsPdf(html, pdfTitle);
       handleStatus(
         t(
-          "已打开 PDF 打印预览，请在弹出窗口中选择「另存为 PDF」保存正式排版报告。",
-          "Opened PDF print preview — choose 'Save as PDF' to save the formatted A4 report.",
+          "已打开系统打印预览窗口，请选择「存储为 PDF」。",
+          'Print preview opened — select "Save as PDF".',
         ),
         "info",
       );
     },
-    [handleStatus, locale, t],
+    [locale, t, handleStatus],
   );
 
   const handleRemoveHistoryItem = (id: string) => {
@@ -217,60 +310,51 @@ export function DetectorView({
   };
 
   const handleClearHistory = () => {
-    setHistory([]);
     saveDetectorHistory([]);
+    setHistory([]);
+    setSelectedHistory(null);
   };
 
-  const handleSyncRealBank = useCallback(
-    async (customUrl?: string) => {
-      setError(null);
-      setStatusBanner(null);
-      setSyncingBank(true);
-      try {
-        const trimmedUrl = customUrl?.trim();
-        const res = await api.detectorSync(
-          trimmedUrl ? { manifestUrl: trimmedUrl } : {},
-        );
-        setBankStatus(res.bankStatus);
-        handleStatus(
-          t(
-            `已同步最新真实指纹库：${res.modelCount} 个真实模型（版本 ${res.version}，SHA-256 校验通过 ${res.sha256.slice(0, 12)}…）`,
-            `Synced real reference bank: ${res.modelCount} models (${res.version}, SHA-256 verified ${res.sha256.slice(0, 12)}…)`,
-          ),
-          "ok",
-        );
-      } catch (err) {
-        setError(
-          t(
-            `同步真实指纹库失败：${toErrorMessage(err)}`,
-            `Failed to sync real bank: ${toErrorMessage(err)}`,
-          ),
-        );
-      } finally {
-        setSyncingBank(false);
-      }
-    },
-    [handleStatus, t],
-  );
+  const handleSyncRealBank = async (customUrl?: string) => {
+    setError(null);
+    setStatusBanner(null);
+    setSyncingBank(true);
+    try {
+      const trimmed = customUrl?.trim();
+      const res = await api.detectorSync(
+        trimmed ? { manifestUrl: trimmed } : {},
+      );
+      setBankStatus(res.bankStatus);
+      handleStatus(
+        t(
+          `已成功同步真实指纹库：${res.bankStatus.modelCount} 个模型（${res.bankStatus.version}），SHA-256 校验通过。`,
+          `Synced real fingerprint bank: ${res.bankStatus.modelCount} models (${res.bankStatus.version}), SHA-256 verified.`,
+        ),
+        "ok",
+      );
+    } catch (err) {
+      setError(toErrorMessage(err));
+    } finally {
+      setSyncingBank(false);
+    }
+  };
 
   return (
     <div className="bento-stack">
       <div className="page-header">
         <div>
-          <h1 className="page-title">
-            {t("模型真伪检测", "Model Authenticity Detector")}
-          </h1>
+          <h1 className="page-title">{t("模型验真", "Model Authenticity")}</h1>
           <p className="page-subtitle">
             {t(
-              "快速识别中转站是否存在模型替换、降级或套壳，支持 API 直测、免 Key 盲测与一键导出报告。",
-              "Verify whether a relay serves the claimed model via quick API probes, keyless blind-tests, or 7-engine forensics.",
+              "快速识别中转站是否存在模型替换、降级或套壳；支持 API 一键直测与不交密钥的免 Key 盲测。",
+              "Catch model swaps, wrappers, or silent downgrades via one-click API detection or zero-key blind testing.",
             )}
           </p>
         </div>
         <div
           className="segmented"
           role="tablist"
-          aria-label={t("检测模式", "Detector mode")}
+          aria-label={t("模型验真模式", "Authenticity mode")}
         >
           <button
             type="button"
@@ -279,7 +363,7 @@ export function DetectorView({
             className={`segmented-btn ${mode === "api" ? "active" : ""}`}
             onClick={() => selectMode("api")}
           >
-            {t("API 检测", "API Detect")}
+            {t("API 一键验真", "API Check")}
           </button>
           <button
             type="button"
@@ -288,16 +372,7 @@ export function DetectorView({
             className={`segmented-btn ${mode === "sequence" ? "active" : ""}`}
             onClick={() => selectMode("sequence")}
           >
-            {t("免 Key 盲测", "Keyless 2+1")}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={mode === "local-cli"}
-            className={`segmented-btn ${mode === "local-cli" ? "active" : ""}`}
-            onClick={() => selectMode("local-cli")}
-          >
-            {t("本机零密钥命令", "Zero-Key CLI")}
+            {t("免 Key 盲测", "Keyless Blind Test")}
           </button>
           <button
             type="button"
@@ -307,36 +382,12 @@ export function DetectorView({
             onClick={() => selectMode("bundles")}
           >
             {t(
-              `指纹库 (${bankStatus?.modelCount ?? profiles.length})`,
-              `Banks (${bankStatus?.modelCount ?? profiles.length})`,
+              `指纹库 (${bankStatus?.modelCount ?? 0})`,
+              `Bank (${bankStatus?.modelCount ?? 0})`,
             )}
           </button>
         </div>
       </div>
-
-      {bankStatus?.source === "builtin-starter" && (
-        <AlertBanner
-          variant="warn"
-          className="alert-banner-center"
-          action={
-            <button
-              type="button"
-              className="btn btn-primary shrink-0"
-              disabled={syncingBank}
-              onClick={() => void handleSyncRealBank()}
-            >
-              {syncingBank
-                ? t("同步并校验 SHA-256 中…", "Syncing & verifying…")
-                : t("同步真实 90+ 模型指纹库", "Sync Real 90+ Model Bank")}
-            </button>
-          }
-        >
-          {t(
-            "当前仅加载了内置 9 模型演示库，建议同步上游 90+ 模型真实指纹库以获得生产级准确率。",
-            "Using the 9-model offline starter bank. Sync the 90+ real model reference bank for production accuracy.",
-          )}
-        </AlertBanner>
-      )}
 
       {error && (
         <AlertBanner variant="err" onDismiss={() => setError(null)}>
@@ -368,6 +419,7 @@ export function DetectorView({
             onStatus={handleStatus}
             onJumpToEnroll={handleJumpToEnroll}
             onPreviewReport={handleOpenPreview}
+            onShareCard={handleOpenShareCard}
             onExportPdf={(item) => handleExportPdfItem(item)}
             onRecordAnalysis={handleRecordAnalysis}
           />
@@ -383,17 +435,9 @@ export function DetectorView({
             onStatus={handleStatus}
             onJumpToEnroll={handleJumpToEnroll}
             onPreviewReport={handleOpenPreview}
+            onShareCard={handleOpenShareCard}
             onExportPdf={(item) => handleExportPdfItem(item)}
             onRecordAnalysis={handleRecordAnalysis}
-          />
-        </div>
-      )}
-
-      {visitedModes.has("local-cli") && (
-        <div className="tab-panel" hidden={mode !== "local-cli"}>
-          <LocalCliTab
-            onError={setError}
-            onHandoffToKeyless={handleHandoffToKeyless}
           />
         </div>
       )}
@@ -422,14 +466,14 @@ export function DetectorView({
             <div>
               <h2 className="card-title">
                 {t(
-                  `最近检测历史（${history.length}）`,
-                  `Recent Detections (${history.length})`,
+                  `最近验真记录（${history.length}）`,
+                  `Recent Authenticity Checks (${history.length})`,
                 )}
               </h2>
               <p className="card-desc">
                 {t(
-                  "仅保存在本地浏览器（不含密钥），支持随时回看结论或一键下载报告。",
-                  "Stored locally without credentials; reopen any verdict or export a report anytime.",
+                  "已自动脱敏密钥；随时回看结论、生成鉴真长图或导出完整报告。",
+                  "Credentials stripped automatically; reopen verdicts, share cards, or export reports.",
                 )}
               </p>
             </div>
@@ -438,25 +482,31 @@ export function DetectorView({
               className="btn btn-secondary btn-sm"
               onClick={handleClearHistory}
             >
-              {t("清空记录", "Clear History")}
+              {t("清空记录", "Clear")}
             </button>
           </div>
           <div className="detector-history-list">
-            {history.slice(0, 10).map((item) => {
+            {history.slice(0, 8).map((item) => {
               const top1 = item.analysis.primaryCandidates[0]?.modelId ?? "—";
+              const topPct = item.analysis.primaryCandidates[0]
+                ? `${((item.analysis.primaryCandidates[0].probability ?? item.analysis.primaryCandidates[0].similarity) * 100).toFixed(0)}%`
+                : null;
               return (
                 <div key={item.id} className="detector-history-row">
-                  <div className="stack-xs">
+                  <div className="stack-xs min-w-0">
                     <div className="row row-wrap gap-sm">
                       <strong className="mono">{item.claimedModel}</strong>
                       <span className="muted">→</span>
-                      <span className="mono">{top1}</span>
+                      <span className="mono">
+                        {top1}
+                        {topPct ? ` (${topPct})` : ""}
+                      </span>
                       <StatusPill
                         label={formatVerdict(item.analysis.verdict, locale)}
                         tone={toneForStatus(item.analysis.verdict)}
                       />
                     </div>
-                    <div className="muted text-sm">
+                    <div className="muted text-xs">
                       {formatDateTime(item.createdAt, locale)} ·{" "}
                       {item.endpointLabel}
                       {item.protocol
@@ -466,63 +516,73 @@ export function DetectorView({
                       {item.analysis.diagnostics.length}
                     </div>
                   </div>
-                  <div className="export-bar">
-                    <button
-                      type="button"
-                      className="btn btn-primary btn-sm"
-                      onClick={() => handleOpenPreview(item)}
-                    >
-                      <Icons.FileText size={12} />
-                      <span>{t("预览报告", "Preview")}</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-secondary btn-sm"
-                      onClick={() => handleExportPdfItem(item)}
-                    >
-                      <Icons.Printer size={12} />
-                      <span>PDF</span>
-                    </button>
+                  <div className="row gap-xs shrink-0">
                     <button
                       type="button"
                       className="btn btn-secondary btn-sm"
                       onClick={() => handleInspectHistory(item)}
                     >
-                      {t("载入", "Load")}
+                      {t("载入", "Open")}
                     </button>
                     <button
                       type="button"
                       className="btn btn-sm"
-                      onClick={() => handleDownloadHistoryItem(item, "html")}
+                      onClick={() => handleOpenShareCard(item)}
                     >
-                      <Icons.Download size={12} />
-                      <span>HTML</span>
+                      <Icons.Share size={12} />
+                      <span>{t("长图", "Card")}</span>
                     </button>
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      onClick={() => handleDownloadHistoryItem(item, "md")}
-                    >
-                      <Icons.Download size={12} />
-                      <span>MD</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      onClick={() => handleDownloadHistoryItem(item, "json")}
-                    >
-                      <Icons.Download size={12} />
-                      <span>JSON</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-danger btn-sm"
-                      title={t("删除此条本地记录", "Remove local entry")}
-                      aria-label={t("删除记录", "Remove entry")}
-                      onClick={() => handleRemoveHistoryItem(item.id)}
-                    >
-                      <Icons.X size={13} />
-                    </button>
+                    <ActionDropdown
+                      label={t("导出", "Export")}
+                      icon={<Icons.Download size={12} />}
+                      items={[
+                        {
+                          id: "preview",
+                          label: t("预览正式报告", "Preview Report"),
+                          icon: <Icons.FileText size={13} />,
+                          onClick: () => handleOpenPreview(item),
+                        },
+                        {
+                          id: "pdf",
+                          label: t("导出 PDF", "Print / PDF"),
+                          hint: ".pdf",
+                          icon: <Icons.Printer size={13} />,
+                          dividerBefore: true,
+                          onClick: () => handleExportPdfItem(item),
+                        },
+                        {
+                          id: "html",
+                          label: t("网页报告", "HTML Report"),
+                          hint: ".html",
+                          icon: <Icons.Download size={13} />,
+                          onClick: () =>
+                            handleDownloadHistoryItem(item, "html"),
+                        },
+                        {
+                          id: "md",
+                          label: "Markdown",
+                          hint: ".md",
+                          icon: <Icons.Download size={13} />,
+                          onClick: () => handleDownloadHistoryItem(item, "md"),
+                        },
+                        {
+                          id: "json",
+                          label: t("原始数据", "Raw JSON"),
+                          hint: ".json",
+                          icon: <Icons.Download size={13} />,
+                          onClick: () =>
+                            handleDownloadHistoryItem(item, "json"),
+                        },
+                        {
+                          id: "delete",
+                          label: t("删除此条记录", "Delete Entry"),
+                          icon: <Icons.X size={13} />,
+                          danger: true,
+                          dividerBefore: true,
+                          onClick: () => handleRemoveHistoryItem(item.id),
+                        },
+                      ]}
+                    />
                   </div>
                 </div>
               );
@@ -557,6 +617,8 @@ export function DetectorView({
           onClose={() => setPreviewItem(null)}
         />
       )}
+
+      <ShareCardModal data={shareCard} onClose={() => setShareCard(null)} />
     </div>
   );
 }

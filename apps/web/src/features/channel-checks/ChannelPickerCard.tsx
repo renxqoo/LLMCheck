@@ -65,6 +65,7 @@ export function ChannelPickerCard({
 }: ChannelPickerCardProps) {
   const { locale, t } = useI18n();
   const [showKey, setShowKey] = useState(false);
+  const [catalogExpanded, setCatalogExpanded] = useState(false);
   const effectiveReadyChannels =
     saved.length +
     (temporary && url.trim().length > 0 && apiKey.trim().length > 0 ? 1 : 0);
@@ -104,26 +105,47 @@ export function ChannelPickerCard({
         </span>
       </div>
 
-      <div className="chip-group">
-        {targets.map((target) => (
-          <button
-            type="button"
-            key={target.id}
-            className={`chip ${saved.includes(target.name) ? "selected" : ""}`}
-            aria-pressed={saved.includes(target.name)}
-            title={target.baseUrl}
-            onClick={() => onToggleSaved(target.name)}
-          >
-            {target.name}
-          </button>
-        ))}
+      <div className="channel-select-grid">
+        {targets.map((target) => {
+          const isSelected = saved.includes(target.name);
+          return (
+            <button
+              type="button"
+              key={target.id}
+              className={`channel-select-card ${isSelected ? "selected" : ""}`}
+              aria-pressed={isSelected}
+              title={target.baseUrl}
+              onClick={() => onToggleSaved(target.name)}
+            >
+              <span className="channel-check-box" aria-hidden="true">
+                {isSelected && <Icons.Check size={11} />}
+              </span>
+              <div className="min-w-0 flex-1">
+                <div className="fw-semibold text-sm mono truncate">
+                  {target.name}
+                </div>
+                <div className="text-xs muted truncate">{target.baseUrl}</div>
+              </div>
+            </button>
+          );
+        })}
         <button
           type="button"
-          className={`chip ${temporary ? "selected" : ""}`}
+          className={`channel-select-card ${temporary ? "selected" : ""}`}
           aria-pressed={temporary}
           onClick={onToggleTemporary}
         >
-          {t("临时渠道", "Temporary Channel")}
+          <span className="channel-check-box" aria-hidden="true">
+            {temporary && <Icons.Check size={11} />}
+          </span>
+          <div className="min-w-0 flex-1">
+            <div className="fw-semibold text-sm">
+              {t("临时渠道", "Temporary Channel")}
+            </div>
+            <div className="text-xs muted">
+              {t("仅本次临时填 Key", "Ad-hoc URL & Key")}
+            </div>
+          </div>
         </button>
       </div>
 
@@ -202,65 +224,115 @@ export function ChannelPickerCard({
       </div>
 
       {catalogCounts.size > 0 && (
-        <div className="mt-md">
-          <label className="field">
-            <span>
-              {t(
-                `筛选 ${catalogCounts.size} 个模型`,
-                `Filter ${catalogCounts.size} models`,
-              )}{" "}
-              <span className="field-hint">
-                {t(
-                  "（右侧数字表示支持的渠道数）",
-                  "(right count = channels supporting model)",
-                )}
+        <div className="model-discovery-box compact mt-md">
+          <div className="model-discovery-head">
+            <div className="row row-wrap gap-xs">
+              <span className="model-discovery-label">
+                {t("在线模型目录", "Model Catalog")}
               </span>
-            </span>
-            <div className="input-search-wrap">
-              <input
-                type="text"
-                placeholder={t("搜索模型 ID", "Search model ID")}
-                value={query}
-                onChange={(e) => onQueryChange(e.target.value)}
-              />
-              <span className="input-search-icon">
-                <Icons.Search size={14} />
-              </span>
-            </div>
-          </label>
-          <div className="chip-group mt-sm">
-            <button
-              type="button"
-              className="chip"
-              onClick={() =>
-                onSelectSharedModels(
-                  filtered.filter(
-                    (m) => catalogCounts.get(m) === connectionCount,
-                  ),
-                )
-              }
-            >
-              {t("选择共有模型", "Select Shared Models")}
-            </button>
-            <button type="button" className="chip" onClick={onClearModels}>
-              {t("清空", "Clear")}
-            </button>
-          </div>
-          <div className="model-list">
-            {filtered.map((m) => (
-              <label key={m} className="model-list-item">
-                <input
-                  type="checkbox"
-                  checked={models.includes(m)}
-                  onChange={() => onToggleModel(m)}
+              <button
+                type="button"
+                className="model-picker-trigger"
+                aria-expanded={catalogExpanded}
+                onClick={() => setCatalogExpanded((v) => !v)}
+              >
+                <span>
+                  {catalogExpanded
+                    ? t(
+                        `收起列表 (${catalogCounts.size})`,
+                        `Hide (${catalogCounts.size})`,
+                      )
+                    : t(
+                        `从 ${catalogCounts.size} 个模型中挑选`,
+                        `Browse ${catalogCounts.size} models`,
+                      )}
+                </span>
+                <Icons.ChevronDown
+                  size={13}
+                  className={catalogExpanded ? "rotate-180" : undefined}
                 />
-                <span>{m}</span>
-                <small>
-                  {catalogCounts.get(m)}/{connectionCount}
-                </small>
-              </label>
-            ))}
+              </button>
+            </div>
+            <div className="row gap-xs">
+              <button
+                type="button"
+                className="btn-link-muted"
+                onClick={() =>
+                  onSelectSharedModels(
+                    filtered.filter(
+                      (m) => catalogCounts.get(m) === connectionCount,
+                    ),
+                  )
+                }
+              >
+                {t("选共有模型", "Shared")}
+              </button>
+              {models.length > 0 && (
+                <button
+                  type="button"
+                  className="btn-link-muted"
+                  onClick={onClearModels}
+                >
+                  {t("清空", "Clear")}
+                </button>
+              )}
+            </div>
           </div>
+
+          {models.length > 0 && (
+            <div className="model-selected-tags">
+              {models.slice(0, 6).map((m) => (
+                <span key={m} className="model-tag-chip mono">
+                  <span>{m}</span>
+                  <button
+                    type="button"
+                    className="model-tag-remove"
+                    aria-label={t(`移除 ${m}`, `Remove ${m}`)}
+                    onClick={() => onToggleModel(m)}
+                  >
+                    <Icons.X size={11} />
+                  </button>
+                </span>
+              ))}
+              {models.length > 6 && (
+                <span className="pill text-xs">+{models.length - 6}</span>
+              )}
+            </div>
+          )}
+
+          {catalogExpanded && (
+            <div className="model-discovery-drawer">
+              <div className="input-search-wrap mb-sm">
+                <input
+                  type="text"
+                  placeholder={t(
+                    `搜索 ${catalogCounts.size} 个模型 ID…`,
+                    `Search ${catalogCounts.size} models…`,
+                  )}
+                  value={query}
+                  onChange={(e) => onQueryChange(e.target.value)}
+                />
+                <span className="input-search-icon">
+                  <Icons.Search size={14} />
+                </span>
+              </div>
+              <div className="model-list">
+                {filtered.map((m) => (
+                  <label key={m} className="model-list-item">
+                    <input
+                      type="checkbox"
+                      checked={models.includes(m)}
+                      onChange={() => onToggleModel(m)}
+                    />
+                    <span>{m}</span>
+                    <small>
+                      {catalogCounts.get(m)}/{connectionCount}
+                    </small>
+                  </label>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       )}
 

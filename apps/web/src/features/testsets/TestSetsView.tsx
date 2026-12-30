@@ -122,6 +122,7 @@ export function TestSetsView({
   const [toolsJsonDraft, setToolsJsonDraft] = useState<string | null>(null);
   const [toolsError, setToolsError] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [railCollapsed, setRailCollapsed] = useState(false);
   const [pendingNav, setPendingNav] = useState<
     { kind: "select"; name: string } | { kind: "new" } | null
   >(null);
@@ -695,6 +696,18 @@ export function TestSetsView({
         <div className="header-actions">
           <button
             type="button"
+            className="btn btn-sm"
+            onClick={() => setRailCollapsed((v) => !v)}
+          >
+            <Icons.PanelLeft size={13} />
+            <span>
+              {railCollapsed
+                ? t("展开方案列表", "Show List")
+                : t("专注编辑", "Focus Editor")}
+            </span>
+          </button>
+          <button
+            type="button"
             className="btn btn-secondary"
             onClick={() => setImportOpen((v) => !v)}
           >
@@ -707,7 +720,7 @@ export function TestSetsView({
             onClick={requestCreateNew}
           >
             <Icons.Plus size={14} />
-            <span>{t("新建测试集", "New TestSet")}</span>
+            <span>{t("新建方案", "New Playbook")}</span>
           </button>
         </div>
       </div>
@@ -913,123 +926,131 @@ export function TestSetsView({
         </section>
       )}
 
-      <div className="runs-shell">
+      <div className={`runs-shell${railCollapsed ? " rail-collapsed" : ""}`}>
         {/* Left Master Rail (Sticky + Zero Truncated Templates) */}
-        <aside className="card card-compact ts-rail">
-          <div className="input-search-wrap">
-            <input
-              type="search"
-              aria-label={t("搜索测试集", "Search TestSets")}
-              placeholder={t(
-                "搜索名称、场景或标签…",
-                "Search name, scene, tag…",
-              )}
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-            />
-            <span className="input-search-icon">
-              <Icons.Search size={14} />
-            </span>
-          </div>
+        {!railCollapsed && (
+          <aside className="card card-compact ts-rail">
+            <div className="input-search-wrap">
+              <input
+                type="search"
+                aria-label={t("搜索测试集", "Search TestSets")}
+                placeholder={t(
+                  "搜索名称、场景或标签…",
+                  "Search name, scene, tag…",
+                )}
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+              />
+              <span className="input-search-icon">
+                <Icons.Search size={14} />
+              </span>
+            </div>
 
-          <div className="ts-rail-scroll">
-            <div className="stack-xs">
-              <div className="section-label mt-0 mb-0">
-                <span>{t("我的测试集", "My TestSets")}</span>
-                <span className="section-hint">{savedItems.length}</span>
+            <div className="ts-rail-scroll">
+              <div className="stack-xs">
+                <div className="section-label mt-0 mb-0">
+                  <span>{t("我的测试集", "My TestSets")}</span>
+                  <span className="section-hint">{savedItems.length}</span>
+                </div>
+
+                {savedItems.length === 0 ? (
+                  <div className="inset-tile muted text-xs">
+                    {t(
+                      "还没有保存的测试集。点击「新建测试集」或从下方场景模板一键复制开始。",
+                      "No saved TestSets yet. Click New TestSet or pick a starter template below.",
+                    )}
+                  </div>
+                ) : (
+                  <div className="stack-xs">
+                    {savedItems.map((ts) => {
+                      const active =
+                        !showStarterPicker &&
+                        !isNew &&
+                        selectedName === ts.name;
+                      return (
+                        <button
+                          key={ts.id}
+                          type="button"
+                          className={`run-list-item${active ? " active" : ""}`}
+                          onClick={() => requestSelectTestSet(ts.name)}
+                        >
+                          <div className="row-between gap-xs">
+                            <span className="ts-list-title-wrap">
+                              {ts.title}
+                            </span>
+                            <span className="pill mono text-xs shrink-0">
+                              v{ts.version}
+                            </span>
+                          </div>
+                          <div className="muted text-xs">
+                            {t(
+                              `${ts.caseCount} 题 · ${ts.probeCount} 探针 · ${ts.ruleCount} 规则`,
+                              `${ts.caseCount} cases · ${ts.probeCount} probes · ${ts.ruleCount} rules`,
+                            )}
+                            {active && isDirty && (
+                              <span
+                                style={{
+                                  marginLeft: 6,
+                                  color: "var(--warn-ink)",
+                                  fontWeight: 600,
+                                }}
+                              >
+                                · {t("未保存", "Unsaved")}
+                              </span>
+                            )}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
 
-              {savedItems.length === 0 ? (
-                <div className="inset-tile muted text-xs">
-                  {t(
-                    "还没有保存的测试集。点击「新建测试集」或从下方场景模板一键复制开始。",
-                    "No saved TestSets yet. Click New TestSet or pick a starter template below.",
-                  )}
+              <div className="stack-xs">
+                <div className="section-label mt-0 mb-0">
+                  <span>{t("场景模板库", "Starter Templates")}</span>
+                  <span className="section-hint">{templateItems.length}</span>
                 </div>
-              ) : (
                 <div className="stack-xs">
-                  {savedItems.map((ts) => {
+                  {templateItems.map((tpl) => {
+                    const meta = localizeTemplateMeta(
+                      tpl.name,
+                      tpl.title,
+                      tpl.description,
+                      locale,
+                    );
                     const active =
-                      !showStarterPicker && !isNew && selectedName === ts.name;
+                      !showStarterPicker && !isNew && selectedName === tpl.name;
                     return (
                       <button
-                        key={ts.id}
+                        key={tpl.id}
                         type="button"
                         className={`run-list-item${active ? " active" : ""}`}
-                        onClick={() => requestSelectTestSet(ts.name)}
+                        onClick={() => requestSelectTestSet(tpl.name)}
                       >
                         <div className="row-between gap-xs">
-                          <span className="ts-list-title-wrap">{ts.title}</span>
-                          <span className="pill mono text-xs shrink-0">
-                            v{ts.version}
+                          <span className="ts-list-title-wrap">
+                            {meta.title}
                           </span>
                         </div>
-                        <div className="muted text-xs">
-                          {t(
-                            `${ts.caseCount} 题 · ${ts.probeCount} 探针 · ${ts.ruleCount} 规则`,
-                            `${ts.caseCount} cases · ${ts.probeCount} probes · ${ts.ruleCount} rules`,
-                          )}
-                          {active && isDirty && (
-                            <span
-                              style={{
-                                marginLeft: 6,
-                                color: "var(--warn-ink)",
-                                fontWeight: 600,
-                              }}
-                            >
-                              · {t("未保存", "Unsaved")}
-                            </span>
-                          )}
+                        <div className="ts-list-desc">{meta.description}</div>
+                        <div className="row-between gap-xs text-xs muted">
+                          <span>
+                            {t(
+                              `${tpl.probeCount} 探针 · ${tpl.caseCount} 题 · ${tpl.ruleCount} 规则`,
+                              `${tpl.probeCount}P · ${tpl.caseCount}C · ${tpl.ruleCount}R`,
+                            )}
+                          </span>
+                          <span className="pill text-xs">{meta.badge}</span>
                         </div>
                       </button>
                     );
                   })}
                 </div>
-              )}
-            </div>
-
-            <div className="stack-xs">
-              <div className="section-label mt-0 mb-0">
-                <span>{t("场景模板库", "Starter Templates")}</span>
-                <span className="section-hint">{templateItems.length}</span>
-              </div>
-              <div className="stack-xs">
-                {templateItems.map((tpl) => {
-                  const meta = localizeTemplateMeta(
-                    tpl.name,
-                    tpl.title,
-                    tpl.description,
-                    locale,
-                  );
-                  const active =
-                    !showStarterPicker && !isNew && selectedName === tpl.name;
-                  return (
-                    <button
-                      key={tpl.id}
-                      type="button"
-                      className={`run-list-item${active ? " active" : ""}`}
-                      onClick={() => requestSelectTestSet(tpl.name)}
-                    >
-                      <div className="row-between gap-xs">
-                        <span className="ts-list-title-wrap">{meta.title}</span>
-                      </div>
-                      <div className="ts-list-desc">{meta.description}</div>
-                      <div className="row-between gap-xs text-xs muted">
-                        <span>
-                          {t(
-                            `${tpl.probeCount} 探针 · ${tpl.caseCount} 题 · ${tpl.ruleCount} 规则`,
-                            `${tpl.probeCount}P · ${tpl.caseCount}C · ${tpl.ruleCount}R`,
-                          )}
-                        </span>
-                        <span className="pill text-xs">{meta.badge}</span>
-                      </div>
-                    </button>
-                  );
-                })}
               </div>
             </div>
-          </div>
-        </aside>
+          </aside>
+        )}
 
         {/* Right Workspace: Starter Picker / Template Preview / 4-Tab Studio */}
         <section className="card bento-stack">
@@ -2265,6 +2286,53 @@ export function TestSetsView({
           )}
         </section>
       </div>
+
+      {isDirty && (
+        <div className="sticky-save-bar" role="status">
+          <div className="row gap-sm">
+            <span className="status-dot warn" aria-hidden="true" />
+            <span className="text-sm fw-medium">
+              {t("你有尚未保存的方案修改", "You have unsaved playbook changes")}
+            </span>
+          </div>
+          <div className="row gap-xs">
+            <button
+              type="button"
+              className="btn btn-sm"
+              style={{
+                background: "rgba(255,255,255,0.12)",
+                borderColor: "rgba(255,255,255,0.22)",
+                color: "#fff",
+              }}
+              onClick={() => {
+                if (selectedRecord) {
+                  void loadRecord(selectedRecord.name);
+                } else {
+                  setShowStarterPicker(true);
+                }
+              }}
+            >
+              {t("放弃修改", "Discard")}
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm"
+              style={{
+                background: "#ffffff",
+                borderColor: "#ffffff",
+                color: "#111318",
+                fontWeight: 600,
+              }}
+              disabled={saving || blockingIssues.length > 0}
+              onClick={() => void saveDraftRecord()}
+            >
+              {saving
+                ? t("保存中…", "Saving…")
+                : t("保存方案", "Save Playbook")}
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

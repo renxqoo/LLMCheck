@@ -503,29 +503,87 @@ export function localizeRunText(text: string, locale: Locale): string {
     return "跨 SDK 驱动兼容性矩阵";
   }
   let out = text;
+
+  // Case titles & suite descriptions
   out = out.replace(
     /Six-engine model authenticity, logprobs, behavioral & anti-downgrade forensics/gi,
     "7 引擎模型真伪、token 概率分布、行为特征与防降级深度取证",
-  );
-  out = out.replace(
-    /Interrupted \(CANCELLED\): Cancelled via API/gi,
-    "任务已中断（手动取消）",
-  );
-  out = out.replace(
-    /Interrupted \(CANCELLED\): Run timed out after (\d+)ms/gi,
-    "任务超时中断（超过 $1ms）",
-  );
-  out = out.replace(
-    /Interrupted \(CANCELLED\): Cancelled by user/gi,
-    "任务已中断（用户取消）",
   );
   out = out.replace(
     /Non-stream connectivity, anti-fake-alive & schema compliance/gi,
     "非流式连通性、防假活与响应结构合规",
   );
   out = out.replace(
+    /Non-stream connectivity & schema/gi,
+    "非流式连通性与响应结构",
+  );
+  out = out.replace(
+    /SSE streaming lifecycle, UTF-8 & usage/gi,
+    "SSE 流式生命周期、UTF-8 与用量",
+  );
+  out = out.replace(
     /Streaming SSE delivery, anti-fake-streaming & chunk cadence/gi,
     "流式 SSE 传输、防假流式与输出节奏检测",
+  );
+  out = out.replace(
+    /Mid-stream client Abort handling/gi,
+    "流式中途客户端中断 (Abort) 处理",
+  );
+  out = out.replace(
+    /Streaming parallel tool calls & JSON integrity/gi,
+    "流式并行工具调用与 JSON 完整性",
+  );
+  out = out.replace(
+    /Native server-side built-in tool \(web_search\) compatibility/gi,
+    "原生内置工具 (web_search) 兼容性",
+  );
+  out = out.replace(
+    /Large 32KB tool payload integrity & tool is_error recovery turn/gi,
+    "32KB 大工具载荷完整性与 is_error 恢复轮",
+  );
+  out = out.replace(
+    /Structured JSON Schema & max_tokens finish_reason/gi,
+    "结构化 JSON Schema 与截断 finish_reason",
+  );
+  out = out.replace(
+    /Streaming deep Structured JSON Schema \(nested objects, enum, nullable & typed arrays\)/gi,
+    "流式嵌套结构化 JSON Schema 合规性",
+  );
+  out = out.replace(
+    /Parameter compatibility, tool_choice controls & stateful\/count_tokens/gi,
+    "参数兼容性、tool_choice 控制与计费接口",
+  );
+  out = out.replace(
+    /Gzip SSE incremental delivery & protocol-native advanced roles\/blocks/gi,
+    "Gzip SSE 真流式传输与高级角色块兼容",
+  );
+  out = out.replace(
+    /Negative error semantics \(401 auth \/ 404 model \/ 400 param\)/gi,
+    "异常错误码语义（401 鉴权 / 404 模型 / 400 参数）",
+  );
+  out = out.replace(
+    /Models catalog \(\/v1\/models\) reachability & consistency/gi,
+    "模型目录 (/v1/models) 可达性与一致性",
+  );
+  out = out.replace(
+    /Boundary errors \(malformed JSON \/ empty messages \/ oversized max_tokens\) & keepalive\/429 hygiene/gi,
+    "边界异常输入与 429/Keepalive 规范",
+  );
+  out = out.replace(
+    /System Prompt priority & hidden prompt injection drift/gi,
+    "系统提示词优先级与隐藏注入检测",
+  );
+  out = out.replace(
+    /Thinking mode parameter mapping & effort differentiation/gi,
+    "深度思考参数映射与推理挡位区分度",
+  );
+  out = out.replace(
+    /Multi-turn tool call thinking signature passthrough/gi,
+    "多轮工具调用思考签名透传",
+  );
+  out = out.replace(
+    /Concurrent wave \/ ramp-up knee \/ soak SLA availability & P50\/P95\/P99 latency/gi,
+    "并发压测、拐点探测与 SLA 可用率",
   );
   out = out.replace(
     /Tool calling schema compliance & argument fidelity/gi,
@@ -546,6 +604,221 @@ export function localizeRunText(text: string, locale: Locale): string {
   out = out.replace(
     /Usage accounting, token accuracy & prompt caching integrity/gi,
     "Token 计费准确性与提示词缓存完整性",
+  );
+
+  // Assertion names
+  out = out.replace(
+    /HTTP 2xx without wrapped error/gi,
+    "HTTP 2xx 且无包裹错误",
+  );
+  out = out.replace(
+    /Non-empty model output \(anti-fake-alive\)/gi,
+    "非空模型输出（防假活）",
+  );
+  out = out.replace(/Usage token accounting present/gi, "Token 用量统计上报");
+  out = out.replace(
+    /Returned text\/event-stream/gi,
+    "返回标准 SSE 流（text/event-stream）",
+  );
+  out = out.replace(
+    /Strict SSE lifecycle & terminal marker/gi,
+    "严格 SSE 生命周期与结束标记",
+  );
+  out = out.replace(
+    /Non-empty visible assistant text streamed/gi,
+    "流式输出非空可见正文",
+  );
+  out = out.replace(
+    /Multi-byte UTF-8 integrity across chunk splits/gi,
+    "多字节 UTF-8 跨分片无乱码",
+  );
+  out = out.replace(
+    /Real incremental streaming \(anti-buffered fake streaming\)/gi,
+    "真流式增量输出（防缓冲假流式）",
+  );
+  out = out.replace(
+    /SSE and visible output gaps <= (\d+)ms/gi,
+    "流式帧与正文输出间隔 ≤ $1ms",
+  );
+  out = out.replace(/Streaming usage reporting/gi, "流式 Token 用量上报");
+  out = out.replace(
+    /Client mid-stream cancel terminates cleanly/gi,
+    "流式中途取消正常终止",
+  );
+  out = out.replace(
+    /Proxy observed upstream stream teardown before completion/gi,
+    "代理观测到上游流提前断开",
+  );
+  out = out.replace(
+    /Streaming tool call arguments form valid JSON/gi,
+    "流式工具参数拼接为合法 JSON",
+  );
+  out = out.replace(/Tool calls emitted/gi, "成功触发工具调用");
+  out = out.replace(
+    /Structured JSON output complies with schema/gi,
+    "结构化 JSON 严格符合 Schema",
+  );
+  out = out.replace(
+    /Truncation maps accurately to length\/max_tokens finish_reason/gi,
+    "长度截断准确返回 length/max_tokens",
+  );
+  out = out.replace(
+    /System prompt takes precedence over conflicting user instruction/gi,
+    "系统提示词优先于冲突用户指令",
+  );
+  out = out.replace(/Overall model authenticity verdict/gi, "模型真伪综合判定");
+  out = out.replace(
+    /Stop sequence halts generation before trailing text/gi,
+    "停止词 (stop) 在后续文本前准确截断生成",
+  );
+  out = out.replace(
+    /tool_choice='required' \(Anthropic 'any' \/ Gemini 'ANY'\) enforces valid tool call/gi,
+    "tool_choice='required' 强制触发有效工具调用",
+  );
+  out = out.replace(
+    /tool_choice='none' suppresses tool calls/gi,
+    "tool_choice='none' 准确禁止工具调用",
+  );
+  out = out.replace(
+    /OpenAI Chat accepts max_completion_tokens parameter/gi,
+    "支持 max_completion_tokens 参数",
+  );
+  out = out.replace(
+    /OpenAI Chat accepts seed, penalties & logprobs/gi,
+    "支持 seed、惩罚项与 logprobs 参数",
+  );
+  out = out.replace(
+    /Accept-Encoding: gzip does not break or buffer incremental SSE streaming/gi,
+    "Gzip 压缩不破坏或缓冲真流式 SSE 输出",
+  );
+  out = out.replace(
+    /OpenAI Chat accepts modern role='developer' and preserves priority/gi,
+    "支持新版 role='developer' 并保持高优先级",
+  );
+  out = out.replace(
+    /Built-in web_search payload does not crash gateway \(no 5xx \/ 200 error-wrap\)/gi,
+    "原生 web_search 载荷未触发网关 5xx 或 200 包裹错误",
+  );
+  out = out.replace(
+    /Built-in web_search tool invoked or returned citations/gi,
+    "成功调用内置 web_search 工具或返回引用来源",
+  );
+  out = out.replace(
+    /Streaming nested JSON Schema \(enum \+ anyOf\/nullable \+ array items\) complies strictly/gi,
+    "流式嵌套 JSON Schema（枚举 / 可空 / 数组）严格合规",
+  );
+  out = out.replace(
+    /Structured output streamed cleanly over SSE/gi,
+    "结构化输出通过 SSE 完整流式传输",
+  );
+  out = out.replace(
+    /Large (\d+)KB role='tool' payload preserved without silent tail truncation/gi,
+    "$1KB 大工具结果载荷完整保留，无静默尾部截断",
+  );
+  out = out.replace(
+    /Tool error result \(is_error=true\) passed cleanly for model recovery/gi,
+    "工具报错 (is_error=true) 正确透传并触发模型纠错恢复",
+  );
+
+  // Common assertion observed messages
+  out = out.replace(/^Returned HTTP (\d+)$/i, "返回 HTTP $1");
+  out = out.replace(/^Model output "([^"]*)"$/i, '模型回复 "$1"');
+  out = out.replace(
+    /^Reported in=(\d+), out=(\d+)$/i,
+    "上报输入 $1 / 输出 $2 token",
+  );
+  out = out.replace(/^Received (\d+) SSE frames$/i, "收到 $1 个 SSE 帧");
+  out = out.replace(
+    /^SSE lifecycle events and end sentinel verified$/i,
+    "SSE 生命周期事件与结束标记校验通过",
+  );
+  out = out.replace(
+    /^Streamed (\d+) visible chars$/i,
+    "流式输出 $1 个可见字符",
+  );
+  out = out.replace(
+    /^Chinese\/emoji UTF-8 characters reassembled cleanly$/i,
+    "中文与 Emoji UTF-8 字符跨分片完整重组",
+  );
+  out = out.replace(
+    /^Incremental streaming verified \((\d+) frames, maxITL=([\d.]+)ms\)$/i,
+    "已验证真流式（$1 帧，最大出字间隔 $2ms）",
+  );
+  out = out.replace(
+    /^SSE event gap ([\d.]+)ms during output, visible output gap ([\d.]+)ms \(within (\d+)ms budget\)$/i,
+    "事件间隔 $1ms，正文间隔 $2ms（阈值 $3ms 内）",
+  );
+  out = out.replace(
+    /^Stream usage reported: in=(\d+), out=(\d+)$/i,
+    "流式上报输入 $1 / 输出 $2 token",
+  );
+  out = out.replace(
+    /^Stop sequence not enforced or empty output \(HTTP (\d+), text="([^"]*)"\)$/i,
+    '停止词未生效或输出为空（HTTP $1，实际输出 "$2"）',
+  );
+  out = out.replace(
+    /^tool_choice='required' triggered (\d+) valid call\(s\)$/i,
+    "tool_choice='required' 已触发 $1 次有效工具调用",
+  );
+  out = out.replace(
+    /^tool_choice='none' cleanly returned direct text with 0 tool calls$/i,
+    "tool_choice='none' 正常返回纯文本（0 次工具调用）",
+  );
+  out = out.replace(
+    /^Accepted max_completion_tokens cleanly$/i,
+    "已正常接受 max_completion_tokens 参数",
+  );
+  out = out.replace(
+    /^Accepted seed\/penalties\/logprobs \(logprobs entries=(\d+)\)$/i,
+    "已接受 seed/惩罚项/logprobs（logprobs 条数 $1）",
+  );
+  out = out.replace(
+    /^Emitted (\d+) parallel tool calls?$/i,
+    "已并发触发 $1 次并行工具调用",
+  );
+  out = out.replace(
+    /^Preserved full (\d+)-byte tool/i,
+    "完整保留 $1 字节工具载荷",
+  );
+  out = out.replace(
+    /^Gzip SSE streamed cleanly \((\d+)/i,
+    "Gzip 真流式输出正常（$1",
+  );
+  out = out.replace(
+    /^Stream aborted cleanly after (\d+) chunk\(s\) in (\d+)ms$/i,
+    "流式中断正常终止（收到 $1 帧后断开，耗时 $2ms）",
+  );
+  out = out.replace(/^Final answer matched$/i, "最终答案校验匹配");
+  out = out.replace(
+    /^Turn timed out after (\d+)ms$/i,
+    "单轮调用超时（超过 $1ms）",
+  );
+  out = out.replace(
+    /^Built-in web_search verified/i,
+    "内置 web_search 工具校验通过",
+  );
+  out = out.replace(
+    /^Nested streaming JSON Schema/i,
+    "流式嵌套 JSON Schema 校验通过",
+  );
+  out = out.replace(/^Structured JSON output parsed/i, "结构化 JSON 解析合规");
+
+  // Interruptions & long-task strings
+  out = out.replace(
+    /Interrupted \(CANCELLED\): Cancelled via API/gi,
+    "任务已中断（手动取消）",
+  );
+  out = out.replace(
+    /Interrupted \(CANCELLED\): Run timed out after (\d+)ms/gi,
+    "任务超时中断（超过 $1ms）",
+  );
+  out = out.replace(
+    /Run timed out after (\d+)ms/gi,
+    "运行超时中断（超过 $1ms）",
+  );
+  out = out.replace(
+    /Interrupted \(CANCELLED\): Cancelled by user/gi,
+    "任务已中断（用户取消）",
   );
   out = out.replace(
     /Multi-step execution finished without fatal HTTP\/stream crash/gi,

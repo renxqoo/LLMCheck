@@ -11,6 +11,7 @@ import {
 import { api } from "../../api/index.ts";
 import {
   formatDateTime,
+  formatDurationCompact,
   formatProtocolLabel,
   formatStatus,
   formatVerdict,
@@ -18,6 +19,8 @@ import {
 } from "../../shared/i18n/index.tsx";
 import {
   AlertBanner,
+  Icons,
+  MetricTerm,
   StatusPill,
   toneForStatus,
 } from "../../shared/ui/index.ts";
@@ -92,6 +95,7 @@ export function ChannelResults({
   const [interval, setIntervalSec] = useState(300);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+  const [expandedRows, setExpandedRows] = useState<Record<string, boolean>>({});
   const [runMetricsById, setRunMetricsById] = useState<
     Record<string, EnrichedRunMetrics>
   >({});
@@ -258,19 +262,23 @@ export function ChannelResults({
     }
   }
 
-  const allProtoRows = useMemo(() => {
-    const list: Array<{
-      channel: string;
-      model: string;
-      row: ProtocolCheckBreakdown;
-    }> = [];
-    for (const r of enrichedRankings) {
-      for (const row of r.protocolBreakdown ?? []) {
-        list.push({ channel: r.channel, model: r.model, row });
-      }
-    }
-    return list;
+  const bestTtftMs = useMemo(() => {
+    const vals = enrichedRankings
+      .map((r) => r.ttftMs)
+      .filter((v): v is number => v !== undefined && Number.isFinite(v));
+    return vals.length >= 2 ? Math.min(...vals) : undefined;
   }, [enrichedRankings]);
+
+  const bestTps = useMemo(() => {
+    const vals = enrichedRankings
+      .map((r) => r.tps)
+      .filter((v): v is number => v !== undefined && Number.isFinite(v));
+    return vals.length >= 2 ? Math.max(...vals) : undefined;
+  }, [enrichedRankings]);
+
+  const toggleRow = (key: string) => {
+    setExpandedRows((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
 
   return (
     <div className="stack-md">
@@ -318,161 +326,348 @@ export function ChannelResults({
           <thead>
             <tr>
               <th>{t("模型 / 渠道", "Model / Channel")}</th>
-              <th>{t("用例通过", "Cases Passed")}</th>
-              <th>{t("完成轮数", "Rounds")}</th>
-              <th>{t("首字 ms", "TTFT ms")}</th>
-              <th>{t("输出 tok/s", "Output tok/s")}</th>
-              <th>{t("KV 缓存命中", "KV Cache")}</th>
-              <th>{t("用例 ms", "Latency ms")}</th>
-              <th>{t("估算 USD", "Est. USD")}</th>
-              <th>{t("建议和依据", "Verdict & Rationale")}</th>
+              <th>{t("通过率", "Pass Rate")}</th>
+              <th>{t("轮次", "Rounds")}</th>
+              <th>
+                <MetricTerm term="TTFT" label={t("首字延迟", "TTFT")} />
+              </th>
+              <th>
+                <MetricTerm term="TPS" label={t("输出速度", "Output tok/s")} />
+              </th>
+              <th>
+                <MetricTerm term="KV" label={t("KV 缓存", "KV Cache")} />
+              </th>
+              <th>{t("平均耗时", "Avg Latency")}</th>
+              <th>{t("估算费用", "Est. USD")}</th>
+              <th>{t("推荐结论", "Verdict & Rationale")}</th>
               <th>{t("操作", "Action")}</th>
             </tr>
           </thead>
           <tbody>
-            {enrichedRankings.map((r) => (
-              <tr key={`${r.channel}::${r.model}`}>
-                <td>
-                  <div className="mono fw-semibold">{r.model}</div>
-                  <div className="muted">
-                    {localizeCheckChannelName(r.channel, locale)}
-                  </div>
-                </td>
-                <td className="mono">
-                  {r.passed}/{r.total} ·{" "}
-                  {r.total ? ((r.passed / r.total) * 100).toFixed(0) : 0}%
-                </td>
-                <td className="mono">
-                  {r.rounds}/{report.rounds}
-                </td>
-                <td className="mono">{fmtNum(r.ttftMs)}</td>
-                <td className="mono">{fmtNum(r.tps)}</td>
-                <td className="mono">
-                  {r.cacheHitRatePct !== undefined ? (
-                    <div>
-                      <span className="kv-hit-badge">
-                        {r.cacheHitRatePct.toFixed(1)}%
-                      </span>
-                      <div className="muted text-xs mt-2xs">
-                        {t("读", "read")}{" "}
-                        {(r.cacheReadTokens ?? 0).toLocaleString()}
-                        {r.cacheSpeedupRatio
-                          ? ` · ${r.cacheSpeedupRatio.toFixed(2)}x`
-                          : ""}
-                      </div>
-                    </div>
-                  ) : (
-                    <span className="muted">—</span>
-                  )}
-                </td>
-                <td className="mono">{fmtNum(r.latencyMs)}</td>
-                <td className="mono">${r.usd.toFixed(5)}</td>
-                <td className="check-reason-cell">
-                  <div className="row row-wrap gap-xs">
-                    <StatusPill
-                      label={formatVerdict(r.verdict, locale)}
-                      tone={toneForStatus(r.verdict)}
-                    />
-                    {r.customScore !== undefined && (
-                      <span className="pill mono">
-                        {r.verdictLabel ? `${r.verdictLabel} · ` : ""}
-                        {r.customScore}/100
-                      </span>
-                    )}
-                  </div>
-                  <div className="muted mt-xxs">
-                    {localizeCheckReason(r.reason, locale)}
-                  </div>
-                </td>
-                <td>
-                  {targets.some((target) => target.name === r.channel) ? (
-                    <button
-                      className="btn btn-secondary btn-sm"
-                      type="button"
-                      onClick={() => {
-                        setWatch(r);
-                        setError("");
-                      }}
-                    >
-                      {t("设置巡检", "Add Monitor")}
-                    </button>
-                  ) : (
-                    <span className="muted">{t("临时渠道", "Temporary")}</span>
-                  )}
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
+            {enrichedRankings.map((r) => {
+              const rowKey = `${r.channel}::${r.model}`;
+              const isExpanded = Boolean(expandedRows[rowKey]);
+              const rowSamples = enrichedSamples.filter(
+                (s) => s.channel === r.channel && s.model === r.model,
+              );
+              const rowProtos = r.protocolBreakdown ?? [];
+              const hasDetails = rowProtos.length > 0 || rowSamples.length > 0;
+              const isFastestTtft =
+                bestTtftMs !== undefined &&
+                r.ttftMs !== undefined &&
+                Math.abs(r.ttftMs - bestTtftMs) < 1;
+              const isFastestTps =
+                bestTps !== undefined &&
+                r.tps !== undefined &&
+                Math.abs(r.tps - bestTps) < 0.05;
 
-      {allProtoRows.length > 0 && (
-        <details className="fold" open={allProtoRows.length > 1}>
-          <summary>
-            <span>
-              {t(
-                "按协议拆分对比（TTFT / 输出速度 / KV 缓存）",
-                "Per-Protocol Breakdown (TTFT / TPS / KV Cache)",
-              )}
-            </span>
-            <span className="pill">
-              {t(
-                `${allProtoRows.length} 组协议`,
-                `${allProtoRows.length} protocols`,
-              )}
-            </span>
-          </summary>
-          <div className="table-wrap table-scroll">
-            <table className="table">
-              <thead>
-                <tr>
-                  <th>{t("模型 / 渠道", "Model / Channel")}</th>
-                  <th>{t("接口协议", "Protocol")}</th>
-                  <th>{t("通过率", "Pass Rate")}</th>
-                  <th>{t("首字 ms", "TTFT ms")}</th>
-                  <th>{t("输出 tok/s", "Output tok/s")}</th>
-                  <th>{t("平均耗时 ms", "Avg Latency ms")}</th>
-                  <th>{t("KV 缓存命中", "KV Cache")}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {allProtoRows.map(({ channel, model, row }) => (
-                  <tr key={`${channel}::${model}::${row.protocol}`}>
+              return (
+                <React.Fragment key={rowKey}>
+                  <tr>
                     <td>
-                      <span className="mono fw-semibold">{model}</span>{" "}
-                      <span className="muted">
-                        · {localizeCheckChannelName(channel, locale)}
-                      </span>
+                      <div className="mono fw-semibold">{r.model}</div>
+                      <div className="muted">
+                        {localizeCheckChannelName(r.channel, locale)}
+                      </div>
                     </td>
-                    <td>{formatProtocolLabel(row.protocol, locale)}</td>
                     <td className="mono">
-                      {row.passed}/{row.total}
+                      {r.passed}/{r.total} ·{" "}
+                      {r.total ? ((r.passed / r.total) * 100).toFixed(0) : 0}%
                     </td>
-                    <td className="mono">{fmtNum(row.ttftMs)}</td>
-                    <td className="mono">{fmtNum(row.tps)}</td>
-                    <td className="mono">{fmtNum(row.latencyMs)}</td>
                     <td className="mono">
-                      {row.cacheHitRatePct !== undefined ? (
-                        <span className="kv-hit-badge">
-                          {row.cacheHitRatePct.toFixed(1)}% ·{" "}
-                          {(row.cacheReadTokens ?? 0).toLocaleString()}
+                      {r.rounds}/{report.rounds}
+                    </td>
+                    <td
+                      className="mono"
+                      title={
+                        r.ttftMs !== undefined
+                          ? `${r.ttftMs.toFixed(1)} ms`
+                          : undefined
+                      }
+                    >
+                      {r.ttftMs !== undefined
+                        ? formatDurationCompact(r.ttftMs)
+                        : "—"}
+                      {isFastestTtft && (
+                        <span className="winner-chip">
+                          {t("最快", "Fastest")}
                         </span>
+                      )}
+                    </td>
+                    <td className="mono">
+                      {fmtNum(r.tps)}
+                      {isFastestTps && (
+                        <span className="winner-chip">
+                          {t("最快", "Fastest")}
+                        </span>
+                      )}
+                    </td>
+                    <td className="mono">
+                      {r.cacheHitRatePct !== undefined ? (
+                        <div>
+                          <span className="kv-hit-badge">
+                            {r.cacheHitRatePct.toFixed(1)}%
+                          </span>
+                          <div className="muted text-xs mt-2xs">
+                            {t("读", "read")}{" "}
+                            {(r.cacheReadTokens ?? 0).toLocaleString()}
+                            {r.cacheSpeedupRatio
+                              ? ` · ${r.cacheSpeedupRatio.toFixed(2)}x`
+                              : ""}
+                          </div>
+                        </div>
                       ) : (
                         <span className="muted">—</span>
                       )}
                     </td>
+                    <td
+                      className="mono"
+                      title={
+                        r.latencyMs !== undefined
+                          ? `${r.latencyMs.toFixed(1)} ms`
+                          : undefined
+                      }
+                    >
+                      {r.latencyMs !== undefined
+                        ? formatDurationCompact(r.latencyMs)
+                        : "—"}
+                    </td>
+                    <td className="mono">${r.usd.toFixed(4)}</td>
+                    <td className="check-reason-cell">
+                      <div className="row row-wrap gap-xs">
+                        <StatusPill
+                          label={formatVerdict(r.verdict, locale)}
+                          tone={toneForStatus(r.verdict)}
+                        />
+                        {r.customScore !== undefined && (
+                          <span className="pill mono">
+                            {r.verdictLabel ? `${r.verdictLabel} · ` : ""}
+                            {r.customScore}/100
+                          </span>
+                        )}
+                      </div>
+                      <div className="muted mt-xxs">
+                        {localizeCheckReason(r.reason, locale)}
+                      </div>
+                    </td>
+                    <td>
+                      <div className="row gap-xs">
+                        {hasDetails && (
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            aria-expanded={isExpanded}
+                            onClick={() => toggleRow(rowKey)}
+                          >
+                            <span>
+                              {isExpanded
+                                ? t("收起", "Hide")
+                                : t("明细", "Details")}
+                            </span>
+                            <Icons.ChevronDown
+                              size={12}
+                              className={isExpanded ? "rotate-180" : undefined}
+                            />
+                          </button>
+                        )}
+                        {targets.some((target) => target.name === r.channel) ? (
+                          <button
+                            className="btn btn-secondary btn-sm"
+                            type="button"
+                            onClick={() => {
+                              setWatch(r);
+                              setError("");
+                            }}
+                          >
+                            {t("设巡检", "Watch")}
+                          </button>
+                        ) : null}
+                      </div>
+                    </td>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </details>
-      )}
 
-      <p className="muted m-0">
+                  {isExpanded && hasDetails && (
+                    <tr className="pk-expand-row">
+                      <td colSpan={10} style={{ padding: 0 }}>
+                        <div className="pk-expand-box">
+                          {rowProtos.length > 0 && (
+                            <div>
+                              <div className="text-xs fw-semibold muted mb-xs">
+                                {t("分协议表现拆解", "Per-Protocol Breakdown")}
+                              </div>
+                              <div className="table-wrap">
+                                <table className="table">
+                                  <thead>
+                                    <tr>
+                                      <th>{t("接口协议", "Protocol")}</th>
+                                      <th>{t("通过率", "Pass Rate")}</th>
+                                      <th>{t("首字延迟", "TTFT")}</th>
+                                      <th>{t("输出 tok/s", "TPS")}</th>
+                                      <th>{t("平均耗时", "Avg Latency")}</th>
+                                      <th>{t("KV 缓存", "KV Cache")}</th>
+                                    </tr>
+                                  </thead>
+                                  <tbody>
+                                    {rowProtos.map((row) => (
+                                      <tr key={`${rowKey}::${row.protocol}`}>
+                                        <td>
+                                          {formatProtocolLabel(
+                                            row.protocol,
+                                            locale,
+                                          )}
+                                        </td>
+                                        <td className="mono">
+                                          {row.passed}/{row.total}
+                                        </td>
+                                        <td className="mono">
+                                          {row.ttftMs !== undefined
+                                            ? formatDurationCompact(row.ttftMs)
+                                            : "—"}
+                                        </td>
+                                        <td className="mono">
+                                          {fmtNum(row.tps)}
+                                        </td>
+                                        <td className="mono">
+                                          {row.latencyMs !== undefined
+                                            ? formatDurationCompact(
+                                                row.latencyMs,
+                                              )
+                                            : "—"}
+                                        </td>
+                                        <td className="mono">
+                                          {row.cacheHitRatePct !== undefined ? (
+                                            <span className="kv-hit-badge">
+                                              {row.cacheHitRatePct.toFixed(1)}%
+                                              ·{" "}
+                                              {(
+                                                row.cacheReadTokens ?? 0
+                                              ).toLocaleString()}
+                                            </span>
+                                          ) : (
+                                            <span className="muted">—</span>
+                                          )}
+                                        </td>
+                                      </tr>
+                                    ))}
+                                  </tbody>
+                                </table>
+                              </div>
+                            </div>
+                          )}
+
+                          {rowSamples.length > 0 && (
+                            <div>
+                              <div className="text-xs fw-semibold muted mb-xs">
+                                {t(
+                                  "逐轮明细与 Agent 回执",
+                                  "Per-Round Samples",
+                                )}
+                              </div>
+                              <div className="table-wrap">
+                                <table className="table">
+                                  <thead>
+                                    <tr>
+                                      <th>{t("轮次", "Round")}</th>
+                                      <th>{t("状态", "State")}</th>
+                                      <th>
+                                        {t("通过 / 警告 / 失败", "P/W/F")}
+                                      </th>
+                                      <th>{t("KV 缓存", "KV Cache")}</th>
+                                      <th>
+                                        {t("Agent 步数与回执", "Agent Steps")}
+                                      </th>
+                                      <th>{t("报告", "Run")}</th>
+                                    </tr>
+                                  </thead>
+                                  <tbody>
+                                    {rowSamples.map((s) => (
+                                      <tr key={sampleKey(s)}>
+                                        <td className="mono">#{s.round}</td>
+                                        <td>
+                                          <StatusPill
+                                            label={formatStatus(
+                                              s.state,
+                                              locale,
+                                            )}
+                                            tone={toneForStatus(s.state)}
+                                          />
+                                          {s.reason && (
+                                            <div className="muted text-xs mt-2xs">
+                                              {localizeCheckReason(
+                                                s.reason,
+                                                locale,
+                                              )}
+                                            </div>
+                                          )}
+                                        </td>
+                                        <td className="mono">
+                                          {s.passed} / {s.warnings} /{" "}
+                                          {s.failures}
+                                        </td>
+                                        <td className="mono">
+                                          {s.cacheHitRatePct !== undefined ? (
+                                            <span className="kv-hit-badge">
+                                              {s.cacheHitRatePct.toFixed(1)}% (
+                                              {(
+                                                s.cacheReadTokens ?? 0
+                                              ).toLocaleString()}
+                                              )
+                                            </span>
+                                          ) : (
+                                            <span className="muted">—</span>
+                                          )}
+                                        </td>
+                                        <td>
+                                          {s.agents.length > 0 ? (
+                                            s.agents.map((a) => (
+                                              <div
+                                                key={`${a.driver}:${a.task}`}
+                                                className="mono text-xs muted"
+                                              >
+                                                {a.driver} · {a.task} ·{" "}
+                                                {a.steps}/{a.target} ·{" "}
+                                                {a.passed
+                                                  ? t("通过", "Pass")
+                                                  : t("失败", "Fail")}
+                                              </div>
+                                            ))
+                                          ) : (
+                                            <span className="muted">—</span>
+                                          )}
+                                        </td>
+                                        <td>
+                                          {s.runId && (
+                                            <button
+                                              type="button"
+                                              className="btn btn-secondary btn-sm"
+                                              onClick={() => onOpen(s.runId!)}
+                                            >
+                                              {t("完整取证", "Inspect")}
+                                            </button>
+                                          )}
+                                        </td>
+                                      </tr>
+                                    ))}
+                                  </tbody>
+                                </table>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  )}
+                </React.Fragment>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+
+      <p className="muted text-xs m-0">
         {t(
-          "速度与耗时仅统计通过用例；Agent 多步任务自动从抓包报文汇总平均 TTFT 与端到端速度，KV 缓存命中率按各协议有效输入 token 口径计算。",
-          "Speed and latency aggregate passing cases; multi-step agent tasks backfill TTFT & E2E TPS from captured wires, and KV cache hit rate uses protocol-aware effective input tokens.",
+          "点击每行右侧「明细」可展开查看按协议拆解与逐轮 Agent 步数；速度与耗时仅统计通过用例，悬停延迟数值可看精确毫秒。",
+          "Click Details on any row to expand per-protocol breakdown and per-round samples; hover durations for exact ms.",
         )}
       </p>
 
@@ -509,7 +704,7 @@ export function ChannelResults({
           </div>
           <p className="muted mt-0 mb-sm">
             {t(
-              "服务运行期间自动执行 smoke 检查，会持续使用该渠道的额度。可在「巡检与 SLA」中删除。",
+              "服务运行期间自动执行 smoke 检查，会持续使用该渠道的额度。可在「定时巡检」中管理或删除。",
               "Runs periodic smoke checks while the server is active (consumes quota). Manage or remove it in Monitors & SLA.",
             )}
           </p>
@@ -547,88 +742,6 @@ export function ChannelResults({
           )}
         </div>
       )}
-
-      <details className="fold" open={enrichedSamples.length <= 8}>
-        <summary>
-          <span>
-            {t("逐轮明细与 Agent 步数", "Per-Round Samples & Agent Steps")}
-          </span>
-          <span className="pill">
-            {t(
-              `${enrichedSamples.length} 条记录`,
-              `${enrichedSamples.length} samples`,
-            )}
-          </span>
-        </summary>
-        <div className="table-wrap table-scroll">
-          <table className="table">
-            <thead>
-              <tr>
-                <th>{t("轮次", "Round")}</th>
-                <th>{t("渠道", "Channel")}</th>
-                <th>{t("模型", "Model")}</th>
-                <th>{t("状态", "State")}</th>
-                <th>{t("通过 / 警告 / 失败", "Pass / Warn / Fail")}</th>
-                <th>{t("KV 缓存", "KV Cache")}</th>
-                <th>{t("工具步数和回执", "Agent Steps & Receipt")}</th>
-                <th>{t("记录", "Run")}</th>
-              </tr>
-            </thead>
-            <tbody>
-              {enrichedSamples.map((s) => (
-                <tr key={sampleKey(s)}>
-                  <td className="mono">{s.round}</td>
-                  <td>{localizeCheckChannelName(s.channel, locale)}</td>
-                  <td className="mono">{s.model}</td>
-                  <td className="check-reason-cell">
-                    <StatusPill
-                      label={formatStatus(s.state, locale)}
-                      tone={toneForStatus(s.state)}
-                    />
-                    {s.reason && (
-                      <div className="muted mt-xxs">
-                        {localizeCheckReason(s.reason, locale)}
-                      </div>
-                    )}
-                  </td>
-                  <td className="mono">
-                    {s.passed} / {s.warnings} / {s.failures}
-                  </td>
-                  <td className="mono">
-                    {s.cacheHitRatePct !== undefined ? (
-                      <span className="kv-hit-badge">
-                        {s.cacheHitRatePct.toFixed(1)}% (
-                        {(s.cacheReadTokens ?? 0).toLocaleString()})
-                      </span>
-                    ) : (
-                      <span className="muted">—</span>
-                    )}
-                  </td>
-                  <td>
-                    {s.agents.map((a) => (
-                      <div key={`${a.driver}:${a.task}`} className="mono muted">
-                        {a.driver} · {a.task} · {a.steps}/{a.target} ·{" "}
-                        {a.passed ? t("通过", "Pass") : t("失败", "Fail")}
-                      </div>
-                    ))}
-                  </td>
-                  <td>
-                    {s.runId && (
-                      <button
-                        type="button"
-                        className="btn btn-secondary btn-sm"
-                        onClick={() => onOpen(s.runId!)}
-                      >
-                        {t("详情", "Inspect")}
-                      </button>
-                    )}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </details>
     </div>
   );
 }

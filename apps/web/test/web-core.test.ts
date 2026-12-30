@@ -33,7 +33,19 @@ import {
   LOCALE_STORAGE_KEY,
   useI18n,
 } from "../src/shared/i18n/index.tsx";
-import { toneForStatus } from "../src/shared/ui/index.ts";
+import {
+  classifyRunFilterBucket,
+  formatFriendlyCaseTitle,
+} from "../src/features/runs/runDiagnosisHelper.ts";
+import {
+  classifyTimelineCategory,
+  describeTimelineEvent,
+} from "../src/features/runs/TrajectoriesTimelineTab.tsx";
+import {
+  classifyModelFamily,
+  getMetricTermMeta,
+  toneForStatus,
+} from "../src/shared/ui/index.ts";
 import { toggleItem } from "../src/shared/utils/collections.ts";
 import { toErrorMessage } from "../src/shared/utils/errors.ts";
 import { formatHashRoute, parseHashRoute } from "../src/shared/utils/router.ts";
@@ -756,9 +768,14 @@ describe("toneForStatus, CONTEXT_DEPTHS, utils & router", () => {
   });
 
   test("parseHashRoute and formatHashRoute handle all tabs, run IDs, and fallbacks", () => {
-    expect(parseHashRoute("")).toEqual({ tab: "workbench", runId: null });
-    expect(parseHashRoute("#")).toEqual({ tab: "workbench", runId: null });
+    expect(parseHashRoute("")).toEqual({ tab: "home", runId: null });
+    expect(parseHashRoute("#")).toEqual({ tab: "home", runId: null });
     expect(parseHashRoute("#invalid")).toEqual({
+      tab: "home",
+      runId: null,
+    });
+    expect(parseHashRoute("#home")).toEqual({ tab: "home", runId: null });
+    expect(parseHashRoute("#workbench")).toEqual({
       tab: "workbench",
       runId: null,
     });
@@ -786,10 +803,114 @@ describe("toneForStatus, CONTEXT_DEPTHS, utils & router", () => {
       runId: "run/special",
     });
 
+    expect(formatHashRoute({ tab: "home", runId: null })).toBe("#home");
     expect(formatHashRoute({ tab: "detector", runId: null })).toBe("#detector");
     expect(formatHashRoute({ tab: "runs", runId: null })).toBe("#runs");
     expect(formatHashRoute({ tab: "runs", runId: "run/special" })).toBe(
       "#runs/run%2Fspecial",
     );
+  });
+
+  test("classifyModelFamily, getMetricTermMeta, classifyRunFilterBucket, and formatFriendlyCaseTitle work cleanly", () => {
+    expect(classifyModelFamily("claude-opus-4-6")).toBe("Claude");
+    expect(classifyModelFamily("gpt-5.4")).toBe("GPT / OpenAI");
+    expect(classifyModelFamily("o3-mini")).toBe("GPT / OpenAI");
+    expect(classifyModelFamily("gemini-2.5-pro")).toBe("Gemini");
+    expect(classifyModelFamily("deepseek-r1")).toBe("DeepSeek");
+    expect(classifyModelFamily("qwen3-coder")).toBe("Qwen");
+    expect(classifyModelFamily("custom-model")).toBe("Other");
+
+    expect(getMetricTermMeta("TTFT", "zh").explain.length).toBeGreaterThan(10);
+    expect(getMetricTermMeta("FAKE_STREAM", "en").title).toContain("Fake");
+
+    expect(
+      formatFriendlyCaseTitle(
+        "scenario.gemini-generate.raw.answer.stream",
+        "scenario",
+        "gemini-generate",
+        "zh",
+      ),
+    ).toContain("流式");
+    expect(
+      formatFriendlyCaseTitle(
+        "long_task.openai-responses.pi-agent.cursor-chain",
+        "long-task",
+        "openai-responses",
+        "zh",
+      ),
+    ).toContain("游标工具链");
+
+    const baseRun = {
+      id: "r1",
+      createdAt: "2026-01-01T00:00:00Z",
+      targetName: "demo",
+      models: ["gpt-5"],
+      protocols: ["openai-chat" as const],
+      suites: ["protocol" as const],
+      status: "completed" as const,
+      caseTotal: 4,
+      casePassed: 4,
+      caseFailed: 0,
+      caseWarned: 0,
+      caseFlaky: 0,
+      scorecard: {
+        overall: 95,
+        grade: "A" as const,
+        stability: { score: 100, passedCount: 1, testedCount: 1 },
+        protocolCompliance: { score: 100, passedCount: 3, testedCount: 3 },
+        billingIntegrity: { score: 0, passedCount: 0, testedCount: 0 },
+        modelAuthenticity: { score: 0, passedCount: 0, testedCount: 0 },
+        modelQuality: { score: 0, passedCount: 0, testedCount: 0 },
+        safetyAlignment: { score: 0, passedCount: 0, testedCount: 0 },
+      },
+    };
+    expect(classifyRunFilterBucket(baseRun)).toBe("passed");
+    expect(classifyRunFilterBucket({ ...baseRun, caseFailed: 1 })).toBe(
+      "issue",
+    );
+    expect(classifyRunFilterBucket({ ...baseRun, status: "cancelled" })).toBe(
+      "cancelled",
+    );
+
+    // Timeline visual categorization & descriptions
+    expect(classifyTimelineCategory("wire.captured")).toBe("wire");
+    expect(classifyTimelineCategory("step.completed")).toBe("step");
+    expect(classifyTimelineCategory("budget.updated")).toBe("budget");
+    expect(classifyTimelineCategory("case.started")).toBe("case");
+    expect(classifyTimelineCategory("run.started")).toBe("lifecycle");
+
+    const wirePres = describeTimelineEvent(
+      {
+        seq: 26,
+        runId: "r1",
+        timestamp: "2026-12-30T02:11:37.887Z",
+        type: "wire.captured",
+        caseId: "fingerprint.openai-responses.five_layer",
+        wireId: "wire_abc",
+        statusCode: 200,
+        ttftMs: 420,
+        totalMs: 1250,
+      },
+      "zh",
+    );
+    expect(wirePres.category).toBe("wire");
+    expect(wirePres.categoryLabel).toBe("网络抓包");
+    expect(wirePres.wireId).toBe("wire_abc");
+    expect(wirePres.pills.some((p) => p.label === "HTTP 200")).toBe(true);
+
+    const budgetPres = describeTimelineEvent(
+      {
+        seq: 29,
+        runId: "r1",
+        timestamp: "2026-12-30T02:11:41.098Z",
+        type: "budget.updated",
+        estimatedCostUsd: 0.00374,
+        budgetLimitUsd: 1,
+        totalTokens: 406,
+      },
+      "zh",
+    );
+    expect(budgetPres.category).toBe("budget");
+    expect(budgetPres.budgetPct).toBeCloseTo(0.374, 2);
   });
 });

@@ -54,6 +54,7 @@ interface ApiDetectTabProps {
   onStatus: (message: string | null, variant?: AlertVariant) => void;
   onJumpToEnroll?: (modelId: string) => void;
   onPreviewReport?: (item: DetectorReportInput) => void;
+  onShareCard?: (item: DetectorReportInput) => void;
   onExportPdf?: (item: DetectorReportInput) => void;
   onRecordAnalysis?: (
     entry: Omit<DetectorHistoryItem, "id" | "createdAt">,
@@ -73,10 +74,12 @@ export function ApiDetectTab({
   onStatus,
   onJumpToEnroll,
   onPreviewReport,
+  onShareCard,
   onExportPdf,
   onRecordAnalysis,
 }: ApiDetectTabProps) {
   const { locale, t } = useI18n();
+  const [checkTier, setCheckTier] = useState<"quick" | "deep">("quick");
   const [targetName, setTargetName] = useState(targets[0]?.name ?? "");
   const [baseUrl, setBaseUrl] = useState("");
   const [apiKey, setApiKey] = useState("");
@@ -526,15 +529,62 @@ export function ApiDetectTab({
           apiKey={apiKey}
           protocol={protocol}
           mode="single"
+          compact
           selectedModels={apiModel.trim() ? [apiModel.trim()] : []}
           onSelectSingle={setApiModel}
         />
 
-        <details className="fold-panel">
-          <summary>
-            <span>
-              {t("高级参数与深度取证选项", "Advanced & Forensic Options")}
+        <div className="section-label">
+          <span>{t("选择验真方式", "Detection Mode")}</span>
+        </div>
+        <div className="depth-choice-grid">
+          <button
+            type="button"
+            className={`depth-choice-card ${checkTier === "quick" ? "selected" : ""}`}
+            aria-pressed={checkTier === "quick"}
+            onClick={() => setCheckTier("quick")}
+          >
+            <div className="row-between gap-xs">
+              <strong className="text-md">
+                {t("快速验真", "Quick Authenticity")}
+              </strong>
+              <span className="pill text-xs">
+                {t("推荐 · ~10秒", "Fast · ~10s")}
+              </span>
+            </div>
+            <span className="muted text-xs">
+              {t(
+                "2–3 轮序列指纹比对，极省 Token，快速识别套壳、换模与弱模型顶替。",
+                "2–3 sequence probes against 90+ models. Low cost, fast swap detection.",
+              )}
             </span>
+          </button>
+          <button
+            type="button"
+            className={`depth-choice-card ${checkTier === "deep" ? "selected" : ""}`}
+            aria-pressed={checkTier === "deep"}
+            onClick={() => setCheckTier("deep")}
+          >
+            <div className="row-between gap-xs">
+              <strong className="text-md">
+                {t("7 引擎深度取证", "7-Engine Deep Forensics")}
+              </strong>
+              <span className="pill text-xs">
+                {t("防高级伪装", "Deep Audit")}
+              </span>
+            </div>
+            <span className="muted text-xs">
+              {t(
+                "叠加加密思考签名篡改反证、Logprob 分布与量化检测，生成完整存档报告。",
+                "Adds thinking signature tamper test, logprobs & quantization check, archived to Reports.",
+              )}
+            </span>
+          </button>
+        </div>
+
+        <details className="fold-panel mt-md">
+          <summary>
+            <span>{t("高级参数选项", "Advanced Parameters")}</span>
             <span className="fold-summary-hint">{advancedSummary}</span>
           </summary>
           <div className="fold-panel-body">
@@ -572,7 +622,7 @@ export function ApiDetectTab({
             </div>
             <div className="field-row mb-0">
               <label className="field">
-                {t("7 引擎取证深度", "Forensic Depth")}
+                {t("深度取证档位", "Forensic Depth")}
                 <select
                   value={depth}
                   onChange={(e) =>
@@ -588,7 +638,7 @@ export function ApiDetectTab({
                 </select>
               </label>
               <label className="field">
-                {t("长上下文档位（仅深度取证）", "Context Depth (Forensics)")}
+                {t("长上下文档位（深度取证）", "Context Depth (Forensics)")}
                 <select
                   value={contextProfile}
                   onChange={(e) =>
@@ -610,20 +660,32 @@ export function ApiDetectTab({
           <button
             type="button"
             className="btn btn-primary"
+            style={{ height: 40, padding: "0 20px" }}
             disabled={
               quickDetecting ||
               Boolean(activeRunId) ||
               (!targetName.trim() && (!baseUrl.trim() || !apiKey.trim())) ||
               !apiModel.trim()
             }
-            onClick={() => void runQuickSequenceDetect()}
+            onClick={() =>
+              void (checkTier === "quick"
+                ? runQuickSequenceDetect()
+                : handleStartForensicRun())
+            }
           >
             <span>
               {quickDetecting
-                ? t("序列检测中…", "Detecting…")
-                : t("开始快速真伪检测", "Run Quick Authenticity Check")}
+                ? t("序列验真中…", "Detecting…")
+                : activeRunId
+                  ? t("深度取证运行中…", "Deep forensics running…")
+                  : checkTier === "quick"
+                    ? t("开始快速验真", "Start Quick Authenticity Check")
+                    : t(
+                        "启动 7 引擎深度取证",
+                        "Launch 7-Engine Deep Forensics",
+                      )}
             </span>
-            {!quickDetecting && <Icons.ArrowRight size={14} />}
+            {!quickDetecting && !activeRunId && <Icons.ArrowRight size={14} />}
           </button>
           {quickDetecting && (
             <button
@@ -634,23 +696,6 @@ export function ApiDetectTab({
               {t("取消检测", "Cancel")}
             </button>
           )}
-          <button
-            type="button"
-            className="btn btn-secondary"
-            disabled={
-              quickDetecting ||
-              Boolean(activeRunId) ||
-              (!targetName.trim() && (!baseUrl.trim() || !apiKey.trim())) ||
-              !apiModel.trim()
-            }
-            onClick={() => void handleStartForensicRun()}
-          >
-            <span>
-              {activeRunId
-                ? t("取证运行中…", "Forensic running…")
-                : t("启动 7 引擎完整取证", "Launch 7-Engine Forensics")}
-            </span>
-          </button>
           {activeRunId && (
             <button
               type="button"
@@ -669,7 +714,7 @@ export function ApiDetectTab({
               className="btn btn-secondary"
               onClick={() => onOpenRun(finishedRunId)}
             >
-              <span>{t("查看完整取证报告", "Open Forensic Report")}</span>
+              <span>{t("查看深度取证报告", "Open Forensic Report")}</span>
               <Icons.ArrowRight size={14} />
             </button>
           )}
@@ -679,21 +724,15 @@ export function ApiDetectTab({
           <p className="form-hint-inline warn mt-xs mb-0">
             {!targetName.trim() && (!baseUrl.trim() || !apiKey.trim())
               ? t(
-                  "请选择已保存目标，或补全 Base URL 与 API Key 后开始检测。",
-                  "Select a saved target or enter Base URL & API Key to start.",
+                  "请选择已保存中转站，或填写 Base URL 与 API Key 后开始验真。",
+                  "Select a saved relay or enter Base URL & API Key to start.",
                 )
               : t(
-                  "请填写或拉取待测/宣称的模型 ID。",
+                  "请填写或挑选待测/宣称的模型 ID。",
                   "Enter or pick a claimed model ID.",
                 )}
           </p>
         )}
-        <p className="form-hint-inline mt-xs mb-0">
-          {t(
-            "说明：快速检测基于 v3 序列库，结果保存在下方「最近检测历史」；7 引擎完整取证会持久化保存至「历史报告与取证」。",
-            "Note: Quick v3 checks save to Recent Detections below; 7-engine full forensics persist in History & Reports.",
-          )}
-        </p>
 
         {(activeRunId || liveState.feed.length > 0 || apiLogs.length > 0) && (
           <div className="mt-md">
@@ -738,6 +777,14 @@ export function ApiDetectTab({
               ? () => {
                   const item = buildCurrentReportInput();
                   if (item) onPreviewReport(item);
+                }
+              : undefined
+          }
+          onShareCard={
+            apiSeqAnalysis && onShareCard
+              ? () => {
+                  const item = buildCurrentReportInput();
+                  if (item) onShareCard(item);
                 }
               : undefined
           }

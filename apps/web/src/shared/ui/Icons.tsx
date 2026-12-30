@@ -232,4 +232,73 @@ export const Icons = {
       <line x1="12" y1="19" x2="20" y2="19" />
     </Svg>
   ),
+  Home: (p: IconProps) => (
+    <Svg {...p}>
+      <path d="M3 9.5 12 3l9 6.5V20a1 1 0 0 1-1 1h-5.5v-6.5h-5V21H4a1 1 0 0 1-1-1V9.5Z" />
+    </Svg>
+  ),
+  Zap: (p: IconProps) => (
+    <Svg {...p}>
+      <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
+    </Svg>
+  ),
+  Scale: (p: IconProps) => (
+    <Svg {...p}>
+      <path d="M12 3v18" />
+      <path d="M5 7h14" />
+      <path d="m3 14 3-7 3 7a3 3 0 0 1-6 0Z" />
+      <path d="m15 14 3-7 3 7a3 3 0 0 1-6 0Z" />
+      <path d="M8 21h8" />
+    </Svg>
+  ),
+  HelpCircle: (p: IconProps) => (
+    <Svg {...p}>
+      <circle cx="12" cy="12" r="10" />
+      <path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3" />
+      <line x1="12" y1="17" x2="12.01" y2="17" />
+    </Svg>
+  ),
+  Edit: (p: IconProps) => (
+    <Svg {...p}>
+      <path d="M12 20h9" />
+      <path d="M16.5 3.5a2.121 2.121 0 1 1 3 3L7 19l-4 1 1-4Z" />
+    </Svg>
+  ),
+  Share: (p: IconProps) => (
+    <Svg {...p}>
+      <circle cx="18" cy="5" r="3" />
+      <circle cx="6" cy="12" r="3" />
+      <circle cx="18" cy="19" r="3" />
+      <line x1="8.59" y1="13.51" x2="15.42" y2="17.49" />
+      <line x1="15.41" y1="6.51" x2="8.59" y2="10.49" />
+    </Svg>
+  ),
+  AlertTriangle: (p: IconProps) => (
+    <Svg {...p}>
+      <path d="m10.29 3.86-8.48 14.7A2 2 0 0 0 3.53 21h16.94a2 2 0 0 0 1.72-2.44l-8.48-14.7a2 2 0 0 0-3.42 0Z" />
+      <line x1="12" y1="9" x2="12" y2="13" />
+      <line x1="12" y1="17" x2="12.01" y2="17" />
+    </Svg>
+  ),
+  Check: (p: IconProps) => (
+    <Svg {...p}>
+      <polyline points="20 6 9 17 4 12" />
+    </Svg>
+  ),
+  ChevronRight: (p: IconProps) => (
+    <Svg {...p}>
+      <polyline points="9 18 15 12 9 6" />
+    </Svg>
+  ),
+  PanelLeft: (p: IconProps) => (
+    <Svg {...p}>
+      <rect x="3" y="3" width="18" height="18" rx="2" />
+      <line x1="9" y1="3" x2="9" y2="21" />
+    </Svg>
+  ),
+  Play: (p: IconProps) => (
+    <Svg {...p}>
+      <polygon points="6 3 20 12 6 21 6 3" />
+    </Svg>
+  ),
 };
