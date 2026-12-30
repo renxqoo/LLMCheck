@@ -209,6 +209,9 @@ export function buildOpenAiResponsesRequest(
   if (includeFields.length > 0) {
     body.include = includeFields;
   }
+  if (req.promptCacheKey) {
+    body.prompt_cache_key = req.promptCacheKey;
+  }
   if (req.extraBody) {
     const extraInclude = req.extraBody.include;
     Object.assign(body, req.extraBody);

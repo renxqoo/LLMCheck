@@ -186,6 +186,7 @@ export function streamSseResponse(params: StreamSseResponseParams): Response {
           firstByteAtMs: params.firstByteAtMs,
           firstTokenAtMs: ttftRef,
           completedAtMs,
+          lastFrameAtMs: inspected.lastFrameAtMs,
           maxItlMs: inspected.maxItlMs,
           avgItlMs: inspected.avgItlMs,
           p50ItlMs: inspected.p50ItlMs,

@@ -14,6 +14,7 @@ import {
   type RunDetail,
   type RunEvent,
   type TargetSummary,
+  type WireExchange,
 } from "@llmcheck/spec";
 import { ApiError } from "../src/api/client.ts";
 import {
@@ -31,6 +32,14 @@ import {
   buildRunHtmlReport,
   buildRunMarkdownReport,
 } from "../src/features/runs/runReportRenderer.ts";
+import {
+  buildRunDiagnosticHighlights,
+  buildRunRecommendation,
+} from "../src/features/runs/runDiagnosisHelper.ts";
+import {
+  CasesDiagnosticsTab,
+  cleanCaseTitle,
+} from "../src/features/runs/CasesDiagnosticsTab.tsx";
 import {
   computeCaseKvSummary,
   computeEffectiveInputTokens,
@@ -169,7 +178,9 @@ describe("Workbench buildRunPayload & workbenchReducer", () => {
     ]);
     expect(payload.fingerprint?.depth).toBe("standard");
     expect(payload.thinking?.enabled).toBe(true);
-    expect(payload.budget?.timeoutMs).toBe(300_000);
+    expect(payload.budget?.maxUsd).toBe(1);
+    expect(payload.budget?.maxTokens).toBeUndefined();
+    expect(payload.budget?.timeoutMs).toBeUndefined();
     expect(payload.longTask?.stepTimeoutMs).toBe(45_000);
   });
 
@@ -245,7 +256,9 @@ describe("Workbench buildRunPayload & workbenchReducer", () => {
 
     const payload = buildRunPayload(oneAgent);
     expect(RunPlanInputSchema.safeParse(payload).success).toBe(true);
-    expect(payload.budget?.timeoutMs).toBe(1_200_000);
+    expect(payload.budget?.maxUsd).toBe(1);
+    expect(payload.budget?.maxTokens).toBeUndefined();
+    expect(payload.budget?.timeoutMs).toBeUndefined();
     expect(payload.longTask?.stepTimeoutMs).toBe(65_000);
 
     // Selecting a standard template exits cursor-chain mode and restores raw driver
@@ -2073,5 +2086,543 @@ describe("TestSets UX helpers: localization, type-aware operators, readiness & v
     const fallbackPayload = buildEffectiveRunPayload(state, null);
     expect("testSetName" in fallbackPayload).toBe(false);
     expect("protocols" in fallbackPayload).toBe(true);
+  });
+
+  test("run diagnostics, reports, and CasesDiagnosticsTab surface early termination reasons and multi-model filters", () => {
+    const partialDetail: RunDetail = {
+      id: "run_partial_01",
+      targetName: "relay-multi",
+      status: "failed",
+      errorMessage: "Run timed out after 300000ms",
+      createdAt: "2026-12-30T04:03:49Z",
+      startedAt: "2026-12-30T04:03:49Z",
+      finishedAt: "2026-12-30T04:08:49Z",
+      preset: "standard",
+      rubricId: "relay-production",
+      rubricVersion: "1.0.0",
+      gatePassed: false,
+      gateFailures: [],
+      models: ["gpt-6-astra", "gpt-6-sol", "gpt-6.1-sol"],
+      protocols: ["openai-chat", "openai-responses"],
+      suites: ["protocol"],
+      traceMode: "compact",
+      budgetLimitUsd: 5,
+      errorBreakdown: {},
+      totalInputTokens: 1000,
+      totalOutputTokens: 200,
+      estimatedCostUsd: 0.05,
+      caseTotal: 6,
+      casePassed: 1,
+      caseFailed: 1,
+      caseWarned: 0,
+      caseFlaky: 0,
+      config: {
+        targetName: "relay-multi",
+        models: ["gpt-6-astra", "gpt-6-sol", "gpt-6.1-sol"],
+        protocols: ["openai-chat", "openai-responses"],
+        crossProtocolMatrix: false,
+        drivers: ["raw"],
+        preset: "standard",
+        rubric: "relay-production",
+        traceMode: "compact",
+        concurrency: 3,
+      },
+      scorecard: {
+        overall: 60,
+        grade: "C",
+        stability: { score: 0, passedCount: 0, testedCount: 0, highlights: [] },
+        protocolCompliance: {
+          score: 50,
+          passedCount: 1,
+          testedCount: 2,
+          highlights: [],
+        },
+        billingIntegrity: {
+          score: 0,
+          passedCount: 0,
+          testedCount: 0,
+          highlights: [],
+        },
+        modelAuthenticity: {
+          score: 0,
+          passedCount: 0,
+          testedCount: 0,
+          highlights: [],
+        },
+      },
+      cases: [
+        {
+          id: "c1",
+          runId: "run_partial_01",
+          seq: 0,
+          caseId: "protocol.openai-chat.basic@gpt-6-astra",
+          suiteId: "protocol",
+          title: "[gpt-6-astra] [openai-chat] Non-stream connectivity & schema",
+          model: "gpt-6-astra",
+          protocol: "openai-chat",
+          driver: "raw",
+          status: "passed",
+          severity: "info",
+          durationMs: 500,
+          attempts: 1,
+          createdAt: "2026-12-30T04:03:51Z",
+          assertions: [
+            {
+              id: "a1",
+              name: "Case execution completed",
+              passed: true,
+              severity: "info",
+              message: "HTTP 200",
+            },
+          ],
+          diagnostics: [],
+          metrics: {},
+          wireIds: [],
+        },
+        {
+          id: "c2",
+          runId: "run_partial_01",
+          seq: 1,
+          caseId: "protocol.openai-responses.basic@gpt-6-sol",
+          suiteId: "protocol",
+          title:
+            "[gpt-6-sol] [openai-responses] Non-stream connectivity & schema",
+          model: "gpt-6-sol",
+          protocol: "openai-responses",
+          driver: "raw",
+          status: "failed",
+          severity: "error",
+          durationMs: 400,
+          attempts: 1,
+          createdAt: "2026-12-30T04:03:52Z",
+          assertions: [
+            {
+              id: "a2",
+              name: "HTTP 200",
+              passed: false,
+              severity: "error",
+              message: "HTTP 400",
+            },
+          ],
+          diagnostics: [],
+          metrics: {},
+          wireIds: [],
+        },
+      ],
+      fingerprintReports: [],
+    };
+
+    // 1. Diagnostic findings surface termination reason first even when failures also exist
+    const findings = buildRunDiagnosticHighlights(partialDetail, [], "zh");
+    expect(findings[0]?.id).toBe("run-terminated");
+    expect(findings[0]?.title).toContain("2/6");
+    expect(findings[0]?.detail).toContain("Run timed out after 300000ms");
+
+    // 2. Exported HTML and Markdown include errorMessage and unexecuted planned models
+    const html = buildRunHtmlReport(partialDetail, { locale: "zh" });
+    expect(html).toContain("Run timed out after 300000ms");
+    expect(html).toContain("计划 6 项、实际执行 2 项用例");
+    expect(html).toContain("<td>gpt-6.1-sol</td><td>—</td><td>—</td>");
+    const md = buildRunMarkdownReport(partialDetail, "zh");
+    expect(md).toContain("Run timed out after 300000ms");
+
+    // 2b. Partial-pass early-terminated runs never get green "Audit Passed" / "Recommended Primary" / "all-passed"
+    const partialPassTimedOut: RunDetail = {
+      ...partialDetail,
+      status: "failed",
+      caseTotal: 6,
+      casePassed: 1,
+      caseFailed: 0,
+      cases: [partialDetail.cases[0]!],
+      scorecard: {
+        ...partialDetail.scorecard,
+        overall: 100,
+        grade: "A",
+        protocolCompliance: {
+          score: 100,
+          passedCount: 1,
+          testedCount: 1,
+          highlights: [],
+        },
+      },
+      errorMessage: "Line 1 timeout\nLine 2 detail",
+    };
+    expect(buildRunRecommendation(partialPassTimedOut, "zh").tone).toBe("err");
+    expect(
+      buildRunRecommendation(
+        { ...partialPassTimedOut, status: "budget_exceeded" },
+        "zh",
+      ).tone,
+    ).toBe("warn");
+    const partialHtml = buildRunHtmlReport(partialPassTimedOut, {
+      locale: "zh",
+    });
+    expect(partialHtml).not.toContain('class="exec-callout ok"');
+    expect(partialHtml).not.toContain("验收通过");
+    expect(partialHtml).toContain("计划 6 项、实际执行 1 项用例");
+    const partialMd = buildRunMarkdownReport(partialPassTimedOut, "zh");
+    expect(partialMd).toContain("Line 1 timeout Line 2 detail");
+
+    const budgetTrippedOnLastCase: RunDetail = {
+      ...partialPassTimedOut,
+      status: "budget_exceeded",
+      caseTotal: 1,
+      casePassed: 1,
+    };
+    const budgetFindings = buildRunDiagnosticHighlights(
+      budgetTrippedOnLastCase,
+      [],
+      "zh",
+    );
+    expect(budgetFindings[0]?.id).toBe("run-terminated");
+    expect(budgetFindings.some((f) => f.id === "all-passed")).toBe(false);
+
+    // 3. cleanCaseTitle strips both dotted/dashed model prefix and protocol prefix while preserving TestSet probe labels
+    expect(
+      cleanCaseTitle(
+        "[gpt-6.1-sol] [openai-chat] Non-stream connectivity & schema",
+        "en",
+        "gpt-6.1-sol",
+        "openai-chat",
+      ),
+    ).toBe("Non-stream connectivity & schema");
+    expect(
+      cleanCaseTitle(
+        "[gpt-6-astra] [openai-chat] Non-stream connectivity & schema",
+        "en",
+        "gpt-6-astra",
+        "openai-chat",
+      ),
+    ).toBe("Non-stream connectivity & schema");
+    expect(
+      cleanCaseTitle(
+        "[gpt-6.1-sol] [cache-probe] [openai-chat] Prompt cache check",
+        "en",
+        "gpt-6.1-sol",
+        "openai-chat",
+      ),
+    ).toBe("[cache-probe] [openai-chat] Prompt cache check");
+
+    // 4. CasesDiagnosticsTab renders multi-model filter chips (including 0-count unexecuted models) and row badges
+    const casesMarkup = renderToStaticMarkup(
+      React.createElement(
+        I18nProvider,
+        null,
+        React.createElement(CasesDiagnosticsTab, {
+          cases: partialDetail.cases,
+          plannedModels: partialDetail.models,
+          onCopyError: () => undefined,
+        }),
+      ),
+    );
+    expect(casesMarkup).toContain("gpt-6-astra");
+    expect(casesMarkup).toContain("gpt-6-sol");
+    expect(casesMarkup).toContain("gpt-6.1-sol");
+    expect(casesMarkup).toContain("case-model-code");
+    expect(casesMarkup).not.toContain("[openai-chat]");
+
+    // 5. Legacy zero-cache runs with stale cacheSpeedupRatio do not surface bogus cache speedup in UI metrics
+    const zeroCacheDetail: RunDetail = {
+      ...partialDetail,
+      status: "completed",
+      errorMessage: undefined,
+      economics: {
+        totalEstimatedCostUsd: 0.12,
+        validOutputTokens: 100,
+        totalInputTokens: 12000,
+        cacheSpeedupRatio: 1.15,
+      },
+      cases: [
+        {
+          ...partialDetail.cases[0]!,
+          usage: {
+            inputTokens: 12000,
+            outputTokens: 18,
+            cacheReadInputTokens: 0,
+            totalTokens: 12018,
+          },
+          usageAudit: {
+            reported: {
+              inputTokens: 4000,
+              outputTokens: 6,
+              cacheReadInputTokens: 0,
+            },
+            estimatedLocalInputTokens: 4000,
+            estimatedLocalOutputTokens: 6,
+            tokenizerMethod: "o200k_base",
+            tokenizerConfidence: "exact",
+            cacheReadObserved: false,
+            cacheSpeedupRatio: 1.15,
+            cacheSavingsPct: 0,
+            anomalies: [],
+          },
+        },
+      ],
+    };
+    expect(
+      computeCaseKvSummary(zeroCacheDetail.cases[0]!).speedupRatio,
+    ).toBeUndefined();
+    expect(
+      computeEnrichedRunMetrics(zeroCacheDetail, []).cacheSpeedupRatio,
+    ).toBeUndefined();
+
+    // 6. Fake-cache diagnosis, global input-weighted cacheSavingsPct, true frame-level ITL P95, and transparent custom rule/baseline scores
+    const frameDeltas = [
+      ...Array.from({ length: 20 }, (_, idx) => ({
+        seq: idx,
+        receivedAtMs: 500 + idx * 50,
+        deltaMs: idx === 0 ? 500 : 50,
+        data: JSON.stringify({ choices: [{ delta: { content: "a" } }] }),
+        isComment: false,
+        byteLength: 40,
+      })),
+      {
+        seq: 20,
+        receivedAtMs: 13_650,
+        deltaMs: 12_150,
+        data: JSON.stringify({ choices: [{ delta: { content: "b" } }] }),
+        isComment: false,
+        byteLength: 40,
+      },
+    ];
+    const mixedDetail: RunDetail = {
+      ...partialDetail,
+      status: "completed",
+      errorMessage: undefined,
+      caseTotal: 3,
+      casePassed: 1,
+      caseWarned: 1,
+      caseFailed: 1,
+      totalInputTokens: 30_000,
+      totalOutputTokens: 300,
+      scorecard: {
+        overall: 54,
+        grade: "F",
+        stability: { score: 0, testedCount: 0, passedCount: 0, highlights: [] },
+        protocolCompliance: {
+          score: 49,
+          testedCount: 1,
+          passedCount: 0,
+          highlights: [],
+        },
+        billingIntegrity: {
+          score: 61,
+          testedCount: 2,
+          passedCount: 1,
+          highlights: [],
+        },
+        modelAuthenticity: {
+          score: 0,
+          testedCount: 0,
+          passedCount: 0,
+          highlights: [],
+        },
+      },
+      economics: {
+        totalEstimatedCostUsd: 0.25,
+        validOutputTokens: 300,
+        totalInputTokens: 30_000,
+        totalCacheReadTokens: 16_000,
+        cacheHitRatePct: 53.3,
+        // Stale legacy buggy savings (86.9%) must be recomputed from verified cases
+        cacheSavingsPct: 86.9,
+      },
+      evaluation: {
+        testSetId: "ts_bar",
+        testSetName: "relay-bar-2",
+        testSetVersion: 1,
+        verdict: "fail",
+        verdictLabel: "不达标（拦截）",
+        customScore: 0,
+        passRatio: 0,
+        hardFailures: 2,
+        warnings: 0,
+        requiredCasesFailed: 1,
+        metrics: { "scorecard.overall": 54 },
+        ruleResults: [
+          {
+            ruleId: "r-ttft",
+            label: "ttft.p95Ms <=",
+            field: "ttft.p95Ms",
+            op: "<=",
+            target: 2500,
+            observedValue: 12000,
+            passed: false,
+            status: "fail",
+            severity: "hard_fail",
+            weight: 30,
+            message: "failed",
+          },
+          {
+            ruleId: "r-cache",
+            label: "cache.hitRatePct >=",
+            field: "cache.hitRatePct",
+            op: ">=",
+            target: 40,
+            observedValue: 30.2,
+            passed: false,
+            status: "fail",
+            severity: "hard_fail",
+            weight: 30,
+            message: "failed",
+          },
+        ],
+        summary: "不达标（拦截） (0/100) · 0/2 rules passed",
+      },
+      cases: [
+        {
+          ...partialDetail.cases[0]!,
+          id: "case_genuine",
+          caseId: "usage.openai-chat.prompt_cache@genuine",
+          model: "genuine",
+          status: "passed",
+          usage: {
+            inputTokens: 10_000,
+            outputTokens: 100,
+            cacheReadInputTokens: 8_000,
+            totalTokens: 10_100,
+          },
+          usageAudit: {
+            reported: {
+              inputTokens: 10_000,
+              outputTokens: 100,
+              cacheReadInputTokens: 8_000,
+            },
+            estimatedLocalInputTokens: 10_000,
+            estimatedLocalOutputTokens: 100,
+            tokenizerMethod: "o200k_base",
+            tokenizerConfidence: "exact",
+            cacheReadObserved: true,
+            cacheSpeedupRatio: 2.0,
+            cacheSavingsPct: 72,
+            anomalies: [],
+          },
+        },
+        {
+          ...partialDetail.cases[0]!,
+          id: "case_fake",
+          caseId: "usage.openai-chat.prompt_cache@fake",
+          model: "fake",
+          status: "failed",
+          usage: {
+            inputTokens: 10_000,
+            outputTokens: 100,
+            cacheReadInputTokens: 8_000,
+            totalTokens: 10_100,
+          },
+          usageAudit: {
+            reported: {
+              inputTokens: 10_000,
+              outputTokens: 100,
+              cacheReadInputTokens: 8_000,
+            },
+            estimatedLocalInputTokens: 10_000,
+            estimatedLocalOutputTokens: 100,
+            tokenizerMethod: "o200k_base",
+            tokenizerConfidence: "exact",
+            cacheReadObserved: true,
+            cacheSavingsPct: 0,
+            anomalies: [
+              "Suspected fabricated cache_read tokens on cold Turn 1 with unique prefix",
+            ],
+          },
+        },
+        {
+          ...partialDetail.cases[0]!,
+          id: "case_stream",
+          caseId: "protocol.openai-chat.streaming@slow",
+          model: "slow",
+          status: "warning",
+          ttftMs: 6000,
+          maxItlMs: 12_150,
+          usage: {
+            inputTokens: 10_000,
+            outputTokens: 100,
+            cacheReadInputTokens: 0,
+            totalTokens: 10_100,
+          },
+          waterfall: {
+            ttfbMs: 500,
+            ttftMs: 6000,
+            totalMs: 13_600,
+            itlP95Ms: 12_150,
+            maxItlMs: 12_150,
+            stallCount: 1,
+            totalStallMs: 12_150,
+            frameCount: 20,
+            fakeStreamingDetected: false,
+          },
+        },
+      ],
+    };
+    const mixedWires: WireExchange[] = [
+      {
+        id: "wire_stream_1",
+        runId: mixedDetail.id,
+        caseId: "protocol.openai-chat.streaming@slow",
+        protocol: "openai-chat",
+        traceMode: "compact",
+        method: "POST",
+        urlRedacted: "https://relay.example.com/v1/chat/completions",
+        requestHeaders: {},
+        requestBodyPreview: "",
+        requestBodyTruncated: false,
+        requestByteLength: 100,
+        statusCode: 200,
+        responseHeaders: { "content-type": "text/event-stream" },
+        responseBodyPreview: "",
+        responseBodyTruncated: false,
+        responseByteLength: 800,
+        timings: {
+          startedAtMs: 0,
+          completedAtMs: 13_600,
+          totalMs: 13_600,
+          chunkCount: 20,
+          ttfbMs: 500,
+          ttftMs: 500,
+          p95ItlMs: 12_150,
+          maxItlMs: 12_150,
+        },
+        sseStats: {
+          isEventStream: true,
+          frameCount: 20,
+          commentCount: 0,
+          hasDoneSentinel: true,
+          utf8ReplacementCount: 0,
+          invalidJsonFrames: 0,
+          stallCount: 1,
+          totalStallMs: 12_150,
+          abortedByClient: false,
+          abortedMidStream: false,
+        },
+        sseFrames: frameDeltas,
+        createdAt: "2026-12-30T07:15:00Z",
+      },
+    ];
+
+    const enrichedMixed = computeEnrichedRunMetrics(mixedDetail, mixedWires);
+    expect(enrichedMixed.fakeCacheSuspected).toBe(true);
+    // Only genuine's 8000 / 30000 = 26.7% verified hit rate => 26.7 * 0.9 = 24.0% savings (not stale 86.9%)
+    expect(enrichedMixed.cacheSavingsPct).toBe(24);
+    expect(enrichedMixed.cacheSpeedupRatio).toBe(2);
+    // True frame-level P95 across 20 intervals (19×50ms + 1×12150ms) = 50ms, while maxItlMs preserves 12150ms
+    expect(enrichedMixed.itlP95Ms).toBe(50);
+    expect(enrichedMixed.maxItlMs).toBe(12_150);
+
+    const mixedFindings = buildRunDiagnosticHighlights(
+      mixedDetail,
+      mixedWires,
+      "zh",
+    );
+    expect(mixedFindings.some((f) => f.id === "fake-cache")).toBe(true);
+    expect(mixedFindings.some((f) => f.id === "kv-hit")).toBe(false);
+
+    const mixedHtml = buildRunHtmlReport(mixedDetail, {
+      locale: "zh",
+      wires: mixedWires,
+    });
+    expect(mixedHtml).toContain("规则达标分");
+    expect(mixedHtml).toContain("基础评分 54/100");
+    expect(mixedHtml).toContain("0/2 规则");
   });
 });

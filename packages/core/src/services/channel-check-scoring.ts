@@ -27,8 +27,6 @@ export function channelPlan(
       ...(input.agents.length > 0 ? { drivers: input.agents } : {}),
       budget: {
         maxUsd: input.maxUsd,
-        maxTokens: 1_000_000,
-        timeoutMs: 900_000,
       },
     });
   }
@@ -120,8 +118,6 @@ export function channelPlan(
     qualityGate: { maxFailedCases: 0 },
     budget: {
       maxUsd: input.maxUsd,
-      maxTokens: 1_000_000,
-      timeoutMs: agent ? 1_800_000 : 900_000,
     },
   });
 }
@@ -236,7 +232,15 @@ export function recordCheck(sample: CheckSample, run: RunDetail): void {
       totalCacheRead += Math.max(0, c.usage.cacheReadInputTokens ?? 0);
       totalCacheWrite += Math.max(0, c.usage.cacheCreationInputTokens ?? 0);
     }
-    if (c.usageAudit?.cacheSpeedupRatio && c.usageAudit.cacheSpeedupRatio > 0) {
+    const fakeCache = Boolean(
+      c.usageAudit?.anomalies?.some((a) => /fake|fabricated.*cache/i.test(a)),
+    );
+    if (
+      !fakeCache &&
+      c.usageAudit?.cacheReadObserved !== false &&
+      c.usageAudit?.cacheSpeedupRatio &&
+      c.usageAudit.cacheSpeedupRatio > 0
+    ) {
       speedups.push(c.usageAudit.cacheSpeedupRatio);
     }
   }

@@ -36,7 +36,7 @@ export function buildStructuredOutputCase(params: {
           maxTokens: ctx.plan.modelParams?.maxTokens ?? 512,
           temperature: ctx.plan.modelParams?.temperature,
         },
-        { timeoutMs: 45_000 },
+        { timeoutMs: ctx.timeoutMs ?? 45_000 },
       );
 
       const parsed = parseJsonObject(stripMarkdownFence(jsonResp.text));
@@ -136,7 +136,7 @@ export function buildStructuredOutputDeepCase(params: {
           maxTokens: ctx.plan.modelParams?.maxTokens ?? 512,
           temperature: ctx.plan.modelParams?.temperature,
         },
-        { timeoutMs: 45_000 },
+        { timeoutMs: ctx.timeoutMs ?? 45_000 },
       );
 
       const parsed = parseJsonObject(stripMarkdownFence(resp.text));

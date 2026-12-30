@@ -239,7 +239,7 @@ export function buildThinkingSuiteCases(params: {
               includeThoughts: true,
             },
           },
-          { timeoutMs: 45_000 },
+          { timeoutMs: ctx.timeoutMs ?? 45_000 },
         );
 
         const firstTool = turn1.toolCalls[0];
@@ -293,7 +293,7 @@ export function buildThinkingSuiteCases(params: {
               includeThoughts: true,
             },
           },
-          { timeoutMs: 45_000 },
+          { timeoutMs: ctx.timeoutMs ?? 45_000 },
         );
         ctx.onStep?.({
           stepIndex: 1,
@@ -354,7 +354,7 @@ export function buildThinkingSuiteCases(params: {
                 includeThoughts: true,
               },
             },
-            { timeoutMs: 45_000 },
+            { timeoutMs: ctx.timeoutMs ?? 45_000 },
           );
           tamperStatusCode = tamperResp.statusCode;
           if (tamperResp.ok) {

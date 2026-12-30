@@ -267,6 +267,7 @@ export interface WireExchangeTimingInput {
   readonly firstByteAtMs?: number;
   readonly firstTokenAtMs?: number;
   readonly ttftRefMs?: number;
+  readonly lastFrameAtMs?: number;
   readonly maxItlMs?: number;
   readonly avgItlMs?: number;
   readonly p50ItlMs?: number;
@@ -311,6 +312,9 @@ function buildWireTimings(input: WireExchangeTimingInput): WireTimings {
     timings.ttftMs = Math.max(0, input.firstTokenAtMs - input.startedAtMs);
   } else if (input.ttftRefMs !== undefined) {
     timings.ttftMs = Math.max(0, input.ttftRefMs - input.startedAtMs);
+  }
+  if (input.lastFrameAtMs !== undefined) {
+    timings.lastFrameAtMs = input.lastFrameAtMs;
   }
   if (input.maxItlMs !== undefined) timings.maxItlMs = input.maxItlMs;
   if (input.avgItlMs !== undefined) timings.avgItlMs = input.avgItlMs;

@@ -162,8 +162,9 @@ export function toRunPlanInput(
       !input.testSet
         ? {
             maxUsd: input.maxBudgetUsd ?? 1.0,
-            maxTokens: input.maxTokens ?? 500_000,
-            timeoutMs: 300_000,
+            ...(input.maxTokens !== undefined
+              ? { maxTokens: input.maxTokens }
+              : {}),
           }
         : undefined,
     modelParams:

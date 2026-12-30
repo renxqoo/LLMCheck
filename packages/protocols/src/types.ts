@@ -115,6 +115,7 @@ export interface NormalizedRequest {
     includeThoughts?: boolean;
   };
   readonly promptCache?: boolean;
+  readonly promptCacheKey?: string;
   readonly store?: boolean;
   readonly previousResponseId?: string;
   /** Complete earlier turns. Opts into one SDK recovery after a missing reference. */

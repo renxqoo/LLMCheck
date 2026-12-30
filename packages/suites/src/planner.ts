@@ -256,6 +256,7 @@ function buildCasesFromTestSetSnapshot(
     ...c,
     caseId: needsProbePrefix ? `${probe.id}::${c.caseId}` : c.caseId,
     title: probe.label ? `[${probe.label}] ${c.title}` : c.title,
+    timeoutMs: c.timeoutMs ?? def.defaults.caseTimeoutMs,
     probeId: probe.id,
     required: probe.required,
     weight: probe.weight,

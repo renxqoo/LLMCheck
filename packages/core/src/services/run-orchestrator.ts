@@ -13,6 +13,7 @@ import {
   type EvaluationReport,
   type FingerprintReport,
   type PlannedRun,
+  type RunBudget,
   type RunDetail,
   type RunEvent,
   type RunPlanInput,
@@ -55,11 +56,9 @@ import { resolveTestSetForRunPlan } from "./test-set-resolver.ts";
 import type { TestSetService } from "./test-set-service.ts";
 
 const IDEMPOTENCY_TTL_MS = 10 * 60_000;
-const DEFAULT_RUN_BUDGET = {
+const DEFAULT_RUN_BUDGET: RunBudget = {
   maxUsd: 1.0,
-  maxTokens: 500_000,
-  timeoutMs: 300_000,
-} as const;
+};
 
 const SCHEMA_DEFAULT_KEYS = [
   "preset",
@@ -90,17 +89,7 @@ function isUnchangedSchemaDefault(key: string, value: unknown): boolean {
     case "concurrency":
       return value === 3;
     case "budget":
-      return (
-        Boolean(value) &&
-        typeof value === "object" &&
-        !Array.isArray(value) &&
-        (value as Record<string, unknown>).maxUsd ===
-          DEFAULT_RUN_BUDGET.maxUsd &&
-        (value as Record<string, unknown>).maxTokens ===
-          DEFAULT_RUN_BUDGET.maxTokens &&
-        (value as Record<string, unknown>).timeoutMs ===
-          DEFAULT_RUN_BUDGET.timeoutMs
-      );
+      return value === undefined;
     default:
       return false;
   }
@@ -464,11 +453,13 @@ export class RunOrchestrator {
       const abortController = new AbortController();
       let cancelledByUser = false;
 
-      timeoutTimer = setTimeout(() => {
-        abortController.abort(
-          new Error(`Run timed out after ${budgetCfg.timeoutMs}ms`),
-        );
-      }, budgetCfg.timeoutMs);
+      if (budgetCfg.timeoutMs !== undefined) {
+        timeoutTimer = setTimeout(() => {
+          abortController.abort(
+            new Error(`Run timed out after ${budgetCfg.timeoutMs}ms`),
+          );
+        }, budgetCfg.timeoutMs);
+      }
 
       const budgetGuard = new BudgetGuard(
         budgetCfg,

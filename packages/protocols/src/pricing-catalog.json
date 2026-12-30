@@ -62,7 +62,7 @@
       }
     },
     {
-      "pattern": "gemini.*flash",
+      "pattern": "gemini.*(?:flash|helium|argon)",
       "pricing": {
         "inputPerMillionUsd": 0.15,
         "outputPerMillionUsd": 0.6,
@@ -71,7 +71,16 @@
       }
     },
     {
-      "pattern": "gemini.*pro",
+      "pattern": "gemini.*(?:pro|neon|carbon|hydrogen)",
+      "pricing": {
+        "inputPerMillionUsd": 1.25,
+        "outputPerMillionUsd": 10,
+        "cacheReadPerMillionUsd": 0.3125,
+        "cacheWritePerMillionUsd": 1.25
+      }
+    },
+    {
+      "pattern": "(?:^|/)gemini(?:$|[-_.])",
       "pricing": {
         "inputPerMillionUsd": 1.25,
         "outputPerMillionUsd": 10,

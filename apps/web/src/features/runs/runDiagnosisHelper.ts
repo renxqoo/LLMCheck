@@ -58,6 +58,18 @@ export function buildRunRecommendation(
       tone: "neutral",
     };
   }
+  if (detail.status === "budget_exceeded") {
+    return {
+      label: locale === "zh" ? "预算熔断 · 部分完成" : "Stopped at Budget Cap",
+      tone: "warn",
+    };
+  }
+  if (detail.status === "failed") {
+    return {
+      label: locale === "zh" ? "异常中止 · 未完成" : "Terminated Early",
+      tone: "err",
+    };
+  }
   if (detail.evaluation) {
     return {
       label: detail.evaluation.verdictLabel,
@@ -119,6 +131,64 @@ export function buildRunDiagnosticHighlights(
     ];
   }
 
+  // 0. Early termination / explicit run-level error (timeout, budget cap, cancellation, fatal error)
+  const unexecutedCount = Math.max(0, detail.caseTotal - detail.cases.length);
+  if (
+    detail.errorMessage ||
+    detail.status === "budget_exceeded" ||
+    (detail.status !== "completed" && unexecutedCount > 0)
+  ) {
+    const tone: StatusTone =
+      detail.status === "cancelled" || detail.status === "aborted_on_restart"
+        ? "neutral"
+        : detail.status === "budget_exceeded"
+          ? "warn"
+          : "err";
+    const title =
+      detail.status === "budget_exceeded"
+        ? locale === "zh"
+          ? "达到预算上限后提前停止"
+          : "Stopped early at budget cap"
+        : detail.status === "cancelled" ||
+            detail.status === "aborted_on_restart"
+          ? locale === "zh"
+            ? "本次体检已中途取消"
+            : "Audit cancelled before completion"
+          : unexecutedCount > 0
+            ? locale === "zh"
+              ? `任务提前中止（仅执行 ${detail.cases.length}/${detail.caseTotal} 项，${unexecutedCount} 项未执行）`
+              : `Run stopped early (${detail.cases.length}/${detail.caseTotal} executed, ${unexecutedCount} not run)`
+            : locale === "zh"
+              ? "任务执行异常中止"
+              : "Run terminated with an error";
+    const detailParts: string[] = [];
+    if (detail.errorMessage) {
+      detailParts.push(detail.errorMessage);
+    }
+    if (
+      unexecutedCount > 0 &&
+      (detail.status === "budget_exceeded" ||
+        detail.status === "cancelled" ||
+        detail.status === "aborted_on_restart")
+    ) {
+      detailParts.push(
+        locale === "zh"
+          ? `已完成 ${detail.cases.length}/${detail.caseTotal} 项用例（剩余 ${unexecutedCount} 项未执行）。`
+          : `Completed ${detail.cases.length}/${detail.caseTotal} cases (${unexecutedCount} not executed).`,
+      );
+    }
+    findings.push({
+      id: "run-terminated",
+      tone,
+      title,
+      detail:
+        detailParts.join(" · ") ||
+        (locale === "zh"
+          ? "可在下方「用例诊断」或「轨迹时间线」查看中断位置。"
+          : "Inspect Cases Diagnostics or Timeline below to see where execution stopped."),
+    });
+  }
+
   // 1. Fake streaming detection (highest-impact relay cheating signal)
   let fakeStreamCases = 0;
   for (const c of detail.cases) {
@@ -159,6 +229,22 @@ export function buildRunDiagnosticHighlights(
     });
   }
 
+  // 2b. Fabricated / anomalous prompt cache detection
+  if (metrics.fakeCacheSuspected) {
+    findings.push({
+      id: "fake-cache",
+      tone: "err",
+      title:
+        locale === "zh"
+          ? "检出疑似伪造或异常 KV 缓存上报"
+          : "Suspected fabricated or anomalous KV cache reporting",
+      detail:
+        locale === "zh"
+          ? "冷启动首轮即上报高比例缓存命中，或命中后无对应首字加速，计费缓存字段不可信。"
+          : "High cached_tokens reported on a fresh cold prefix or without corresponding TTFT speedup; cache telemetry is untrusted.",
+    });
+  }
+
   // 3. Failures & timeouts
   if (detail.caseFailed > 0) {
     const timeoutCases = detail.cases.filter(
@@ -185,6 +271,18 @@ export function buildRunDiagnosticHighlights(
 
   // 4. Slow TTFT or severe streaming stalls
   const ttftP50 = metrics.ttftDistribution?.p50Ms;
+  const itlSummaryZh =
+    metrics.itlP95Ms !== undefined
+      ? `ITL P95 ${formatDurationCompact(metrics.itlP95Ms)}${metrics.maxItlMs !== undefined && metrics.maxItlMs > metrics.itlP95Ms * 1.2 ? `，最大间隔 ${formatDurationCompact(metrics.maxItlMs)}` : ""}`
+      : metrics.maxItlMs !== undefined
+        ? `最大间隔 ${formatDurationCompact(metrics.maxItlMs)}`
+        : "";
+  const itlSummaryEn =
+    metrics.itlP95Ms !== undefined
+      ? `ITL P95 ${formatDurationCompact(metrics.itlP95Ms)}${metrics.maxItlMs !== undefined && metrics.maxItlMs > metrics.itlP95Ms * 1.2 ? `, max gap ${formatDurationCompact(metrics.maxItlMs)}` : ""}`
+      : metrics.maxItlMs !== undefined
+        ? `max gap ${formatDurationCompact(metrics.maxItlMs)}`
+        : "";
   if (ttftP50 !== undefined && ttftP50 > 5000) {
     findings.push({
       id: "slow-ttft",
@@ -196,8 +294,8 @@ export function buildRunDiagnosticHighlights(
       detail:
         metrics.totalStallCount > 0
           ? locale === "zh"
-            ? `同时观测到 ${metrics.totalStallCount} 次流式卡顿（ITL P95 ${formatDurationCompact(metrics.itlP95Ms ?? 0)}）。`
-            : `Also observed ${metrics.totalStallCount} stream stall(s) (ITL P95 ${formatDurationCompact(metrics.itlP95Ms ?? 0)}).`
+            ? `同时观测到 ${metrics.totalStallCount} 次流式卡顿${itlSummaryZh ? `（${itlSummaryZh}）` : ""}。`
+            : `Also observed ${metrics.totalStallCount} stream stall(s)${itlSummaryEn ? ` (${itlSummaryEn})` : ""}.`
           : locale === "zh"
             ? "等待首个字符时间较长，对话类场景体感延迟明显。"
             : "Long initial wait before first visible token impacts interactive UX.",
@@ -212,13 +310,14 @@ export function buildRunDiagnosticHighlights(
           : `${metrics.totalStallCount} streaming stalls detected`,
       detail:
         locale === "zh"
-          ? `出字间隔抖动 P95 达 ${formatDurationCompact(metrics.itlP95Ms ?? 0)}，建议对比其他渠道。`
-          : `Inter-token latency P95 reached ${formatDurationCompact(metrics.itlP95Ms ?? 0)}.`,
+          ? `出字间隔抖动 ${itlSummaryZh || formatDurationCompact(0)}，建议对比其他渠道。`
+          : `Inter-token latency ${itlSummaryEn || formatDurationCompact(0)}.`,
     });
   }
 
   // 5. Positive signals (KV Cache / Clean Pass)
   if (
+    !metrics.fakeCacheSuspected &&
     metrics.cacheHitRatePct !== undefined &&
     metrics.cacheHitRatePct >= 5 &&
     findings.length < 3
@@ -238,6 +337,8 @@ export function buildRunDiagnosticHighlights(
   }
 
   if (
+    detail.status === "completed" &&
+    !detail.errorMessage &&
     detail.caseFailed === 0 &&
     detail.casePassed > 0 &&
     detail.casePassed === detail.caseTotal &&

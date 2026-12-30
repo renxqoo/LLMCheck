@@ -110,9 +110,22 @@ export function EvaluationReportTab({ evaluation }: EvaluationReportTabProps) {
 
         <div className="row gap-md text-sm">
           <div>
-            <span className="muted">{t("自定义得分", "Score")}: </span>
+            <span className="muted">
+              {evaluation.ruleResults.length > 0
+                ? t("规则达标分", "Rule Score")
+                : t("自定义得分", "Score")}
+              :{" "}
+            </span>
             <strong className="mono">{evaluation.customScore}/100</strong>
           </div>
+          {typeof evaluation.metrics["scorecard.overall"] === "number" && (
+            <div>
+              <span className="muted">{t("基础评分卡", "Baseline")}: </span>
+              <strong className="mono">
+                {evaluation.metrics["scorecard.overall"]}/100
+              </strong>
+            </div>
+          )}
           <div>
             <span className="muted">{t("硬门禁失败", "Hard Fails")}: </span>
             <strong className="mono">{evaluation.hardFailures}</strong>

@@ -45,16 +45,19 @@ export function computeRunSummaryMetrics(
   const e2eTpsList: number[] = [];
   const prefillTpsList: number[] = [];
   const tpotList: number[] = [];
-  const auditedCacheSavingsList: number[] = [];
   const cacheSpeedupList: number[] = [];
   const errorBreakdown: Record<string, number> = {};
 
   let totalEffectiveInput = 0;
   let totalCacheReadTokens = 0;
+  let verifiedCacheReadTokens = 0;
   let totalCacheCreationTokens = 0;
   let totalReasoningTokens = 0;
 
   for (const c of caseResults) {
+    const fakeCache = Boolean(
+      c.usageAudit?.anomalies?.some((a) => /fake|fabricated.*cache/i.test(a)),
+    );
     if (c.ttftMs !== undefined) ttfts.push(c.ttftMs);
     else if (c.waterfall?.ttftMs !== undefined) ttfts.push(c.waterfall.ttftMs);
     if (c.waterfall?.ttfcMs !== undefined) ttfcs.push(c.waterfall.ttfcMs);
@@ -71,18 +74,24 @@ export function computeRunSummaryMetrics(
     }
     if (c.usage) {
       const effIn = effectiveInputTokens(c.usage, c.protocol);
+      const cacheRead = Math.max(0, c.usage.cacheReadInputTokens ?? 0);
       totalEffectiveInput += effIn;
-      totalCacheReadTokens += Math.max(0, c.usage.cacheReadInputTokens ?? 0);
+      totalCacheReadTokens += cacheRead;
+      if (!fakeCache) {
+        verifiedCacheReadTokens += cacheRead;
+      }
       totalCacheCreationTokens += Math.max(
         0,
         c.usage.cacheCreationInputTokens ?? 0,
       );
       totalReasoningTokens += Math.max(0, c.usage.reasoningTokens ?? 0);
     }
-    if (c.usageAudit?.cacheSavingsPct && c.usageAudit.cacheSavingsPct > 0) {
-      auditedCacheSavingsList.push(c.usageAudit.cacheSavingsPct);
-    }
-    if (c.usageAudit?.cacheSpeedupRatio && c.usageAudit.cacheSpeedupRatio > 0) {
+    if (
+      !fakeCache &&
+      c.usageAudit?.cacheReadObserved !== false &&
+      c.usageAudit?.cacheSpeedupRatio &&
+      c.usageAudit.cacheSpeedupRatio > 0
+    ) {
       cacheSpeedupList.push(c.usageAudit.cacheSpeedupRatio);
     }
     for (const d of c.diagnostics ?? []) {
@@ -144,11 +153,18 @@ export function computeRunSummaryMetrics(
           Math.round((totalCacheReadTokens / totalInput) * 1000) / 10,
         )
       : undefined;
+  const verifiedHitRatePct =
+    verifiedCacheReadTokens > 0 && totalInput > 0
+      ? Math.min(
+          100,
+          Math.round((verifiedCacheReadTokens / totalInput) * 1000) / 10,
+        )
+      : 0;
   const cacheSavingsPct =
-    auditedCacheSavingsList.length > 0
-      ? meanRounded(auditedCacheSavingsList, 1)
-      : cacheHitRatePct !== undefined
-        ? Math.min(90, Math.round(cacheHitRatePct * 0.9 * 10) / 10)
+    verifiedHitRatePct > 0
+      ? Math.min(90, Math.round(verifiedHitRatePct * 0.9 * 10) / 10)
+      : totalCacheReadTokens > 0
+        ? 0
         : undefined;
   const cacheSpeedupRatio = meanRounded(cacheSpeedupList, 2);
 

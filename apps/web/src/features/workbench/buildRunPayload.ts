@@ -228,8 +228,6 @@ export function buildRunPayload(state: WorkbenchFormState): RunPlanInput {
       concurrency: 3,
       budget: {
         maxUsd: state.maxBudgetUsd,
-        maxTokens: 500_000,
-        timeoutMs: 600_000,
       },
     };
   }
@@ -267,8 +265,6 @@ export function buildRunPayload(state: WorkbenchFormState): RunPlanInput {
     concurrency: 3,
     budget: {
       maxUsd: state.maxBudgetUsd,
-      maxTokens: 500_000,
-      timeoutMs: cursorChain ? 1_200_000 : 300_000,
     },
     thinking: {
       enabled: state.thinkingEffort !== "none",

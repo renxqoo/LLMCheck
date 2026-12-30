@@ -5,6 +5,7 @@ import type {
   WireExchange,
 } from "@llmcheck/spec";
 import type { NormalizedResponse } from "./types.ts";
+import { extractStreamStageTimestamps } from "./waterfall.ts";
 
 export interface DiagnosticContext {
   readonly protocol: ProtocolId;
@@ -91,6 +92,7 @@ function detectGatewayVendorHint(
 export function diagnoseNetworkError(
   networkError: string,
   ctx: DiagnosticContext,
+  wire?: WireExchange,
 ): ErrorDiagnostic {
   const lower = networkError.toLowerCase();
   const isDns =
@@ -100,6 +102,124 @@ export function diagnoseNetworkError(
   const isTls =
     lower.includes("cert") || lower.includes("tls") || lower.includes("ssl");
   const isTimeout = lower.includes("timeout") || lower.includes("timed out");
+
+  if (
+    isTimeout &&
+    wire &&
+    wire.statusCode !== undefined &&
+    wire.statusCode >= 200 &&
+    wire.statusCode < 300
+  ) {
+    const totalMs = wire.timings.totalMs;
+    const ttfbMs = wire.timings.ttfbMs;
+    const frames = wire.sseFrames ?? [];
+    const frameCount = wire.sseStats?.frameCount ?? frames.length;
+    const isEventStream = Boolean(
+      wire.sseStats?.isEventStream || frames.length > 0,
+    );
+
+    if (isEventStream && frameCount > 0) {
+      const framesComplete = frames.length >= frameCount;
+      let lastFrameAtMs: number | undefined = wire.timings.lastFrameAtMs;
+      if (lastFrameAtMs === undefined && framesComplete) {
+        for (let i = frames.length - 1; i >= 0; i--) {
+          const fr = frames[i];
+          if (fr && !fr.isComment) {
+            lastFrameAtMs = fr.receivedAtMs;
+            break;
+          }
+        }
+        if (lastFrameAtMs === undefined && frames.length > 0) {
+          lastFrameAtMs = frames[frames.length - 1]!.receivedAtMs;
+        }
+      }
+      const tailSilenceMs =
+        lastFrameAtMs !== undefined
+          ? Math.max(0, totalMs - lastFrameAtMs)
+          : undefined;
+      const stageInfo =
+        framesComplete && frames.length > 0
+          ? extractStreamStageTimestamps(ctx.protocol, frames)
+          : undefined;
+      const reasoningOnly = Boolean(
+        stageInfo &&
+        stageInfo.visibleFrames === 0 &&
+        stageInfo.ttfrMs !== undefined,
+      );
+
+      if (
+        wire.sseStats?.abortedByClient &&
+        ((tailSilenceMs !== undefined && tailSilenceMs < 15_000) ||
+          (tailSilenceMs === undefined && !framesComplete))
+      ) {
+        return {
+          stage: "stream_mid_body",
+          category: "CLIENT_BUDGET_OR_ABORT",
+          owner: "client_config",
+          statusCode: wire.statusCode,
+          why: `Client request timeout (${Math.round(totalMs)}ms) aborted an active HTTP ${wire.statusCode} SSE stream after ${frameCount} frame(s)${reasoningOnly ? " while still in reasoning phase with zero visible output" : ""}${tailSilenceMs !== undefined ? `; last frame arrived ${Math.round(tailSilenceMs)}ms before abort.` : "."}`,
+          remediation:
+            "Increase caseTimeoutMs for slow or extended-thinking models, lower reasoning_effort, or verify upstream generation speed (this was a client total-request timeout, not a gateway header/idle timeout).",
+          evidence: {
+            networkError,
+            statusCode: wire.statusCode,
+            totalMs: Math.round(totalMs),
+            frameCount,
+            lastFrameAtMs,
+            tailSilenceMs:
+              tailSilenceMs !== undefined
+                ? Math.round(tailSilenceMs)
+                : undefined,
+            reasoningOnly,
+            abortedByClient: true,
+          },
+          linkedWireId: ctx.linkedWireId,
+          reproCurl: ctx.reproCurl,
+        };
+      }
+
+      return {
+        stage: "stream_mid_body",
+        category: "GATEWAY_IDLE_TIMEOUT",
+        owner: "relay_gateway",
+        statusCode: wire.statusCode,
+        why: `HTTP ${wire.statusCode} SSE stream stalled mid-body after ${frameCount} frame(s)${tailSilenceMs !== undefined ? ` (silent for ${Math.round(tailSilenceMs)}ms before timeout at ${Math.round(totalMs)}ms)` : ` (timeout at ${Math.round(totalMs)}ms)`}.`,
+        remediation:
+          "Check upstream mid-stream stalls or reverse-proxy read timeouts, and emit periodic SSE keepalive comments (: ping) during extended reasoning pauses.",
+        evidence: {
+          networkError,
+          statusCode: wire.statusCode,
+          totalMs: Math.round(totalMs),
+          frameCount,
+          lastFrameAtMs,
+          tailSilenceMs:
+            tailSilenceMs !== undefined ? Math.round(tailSilenceMs) : undefined,
+          reasoningOnly,
+        },
+        linkedWireId: ctx.linkedWireId,
+        reproCurl: ctx.reproCurl,
+      };
+    }
+
+    return {
+      stage: "stream_first_token",
+      category: "GATEWAY_IDLE_TIMEOUT",
+      owner: "relay_gateway",
+      statusCode: wire.statusCode,
+      why: `HTTP ${wire.statusCode} headers received${ttfbMs !== undefined ? ` in ${Math.round(ttfbMs)}ms` : ""}, but timed out after ${Math.round(totalMs)}ms waiting for the first token.`,
+      remediation:
+        "Check upstream prefill/queue latency or increase caseTimeoutMs and reverse-proxy read timeouts.",
+      evidence: {
+        networkError,
+        statusCode: wire.statusCode,
+        ttfbMs: ttfbMs !== undefined ? Math.round(ttfbMs) : undefined,
+        totalMs: Math.round(totalMs),
+      },
+      linkedWireId: ctx.linkedWireId,
+      reproCurl: ctx.reproCurl,
+    };
+  }
+
   return {
     stage: isDns
       ? "dns_resolve"
@@ -502,7 +622,7 @@ export function diagnoseResponseIssue(params: {
     reproCurl: wire?.reproCurl,
   };
 
-  if (networkError) return diagnoseNetworkError(networkError, ctx);
+  if (networkError) return diagnoseNetworkError(networkError, ctx, wire);
   if (!response && !wire) return undefined;
 
   const status = response?.statusCode ?? wire?.statusCode ?? 0;

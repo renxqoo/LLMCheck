@@ -296,8 +296,6 @@ export function HomeView({
         traceMode: "compact",
         budget: {
           maxUsd: quickDepth === "smoke" ? 0.3 : 1.0,
-          maxTokens: 200_000,
-          timeoutMs: 180_000,
         },
       });
       onQuickRunStarted(runId);

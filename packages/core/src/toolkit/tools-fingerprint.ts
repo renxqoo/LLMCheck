@@ -60,8 +60,6 @@ export function createFingerprintTools(
           concurrency: 1,
           budget: {
             maxUsd: input.maxBudgetUsd,
-            maxTokens: 300_000,
-            timeoutMs: 180_000,
           },
           fingerprint: {
             depth: input.depth,

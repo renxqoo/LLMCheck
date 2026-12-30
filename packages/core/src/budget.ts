@@ -96,7 +96,10 @@ export class BudgetGuard {
         this.exceeded = true;
         this.exceededReason = `Estimated cost $${this.estimatedCostUsd.toFixed(4)} exceeded budget limit $${this.budget.maxUsd.toFixed(4)}`;
         this.abortController.abort(new Error(this.exceededReason));
-      } else if (totalTokens > this.budget.maxTokens) {
+      } else if (
+        this.budget.maxTokens !== undefined &&
+        totalTokens > this.budget.maxTokens
+      ) {
         this.exceeded = true;
         this.exceededReason = `Total tokens ${totalTokens} exceeded budget token limit ${this.budget.maxTokens}`;
         this.abortController.abort(new Error(this.exceededReason));

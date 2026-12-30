@@ -175,9 +175,12 @@ function buildCompatibilityTables(
   cases: CaseResult[],
   protocols: string[],
   locale: Locale,
+  plannedModels: readonly string[] = [],
 ): CompatibilityTable[] {
   const tables: CompatibilityTable[] = [];
-  const models = Array.from(new Set(cases.map((c) => c.model)));
+  const models = Array.from(
+    new Set([...plannedModels, ...cases.map((c) => c.model)]),
+  );
   if (protocols.length > 1 && models.length > 0) {
     tables.push({
       title:
@@ -261,6 +264,11 @@ export function buildRunMarkdownReport(
     `- **${zh ? "报告编号" : "Run ID"}**: \`${detail.id}\``,
     `- **${zh ? "生成时间" : "Timestamp"}**: ${formatDateTime(detail.createdAt, locale)}`,
     `- **${zh ? "运行状态" : "Status"}**: ${formatStatus(detail.status, locale)} (${detail.gatePassed ? (zh ? "门禁通过" : "Gate PASS") : zh ? "门禁未通过" : "Gate FAIL"})`,
+    ...(detail.errorMessage
+      ? [
+          `- **${zh ? "中止/异常原因" : "Termination Reason"}**: ${detail.errorMessage.replace(/[\r\n]+/g, " ")}`,
+        ]
+      : []),
     `- **${zh ? "评分标准" : "Rubric"}**: ${formatRubricName(detail.rubricId, detail.rubricApplied?.name ?? detail.rubricId, locale)} (\`${detail.rubricId}@${detail.rubricVersion}\`)`,
     ...(detail.testSetName
       ? [
@@ -399,20 +407,34 @@ export function buildRunHtmlReport(
 
   const s = detail.scorecard;
   const ev = detail.evaluation;
+  const isEarlyStop =
+    detail.status === "failed" ||
+    detail.status === "budget_exceeded" ||
+    detail.status === "cancelled" ||
+    detail.status === "aborted_on_restart";
   const testedOverall = ev ? true : s.grade !== "N/A";
-  const overallTone = ev
-    ? ev.verdict === "pass"
-      ? "ok"
-      : ev.verdict === "warn"
-        ? "warn"
-        : "fail"
-    : !testedOverall
-      ? "warn"
-      : s.overall >= 85
-        ? "ok"
-        : s.overall >= 65
-          ? "warn"
-          : "fail";
+  const overallTone =
+    detail.status === "failed"
+      ? "fail"
+      : detail.status === "budget_exceeded" ||
+          detail.status === "cancelled" ||
+          detail.status === "aborted_on_restart"
+        ? ev?.verdict === "fail"
+          ? "fail"
+          : "warn"
+        : ev
+          ? ev.verdict === "pass"
+            ? "ok"
+            : ev.verdict === "warn"
+              ? "warn"
+              : "fail"
+          : !testedOverall
+            ? "warn"
+            : s.overall >= 85
+              ? "ok"
+              : s.overall >= 65
+                ? "warn"
+                : "fail";
   const created = formatDateTime(detail.createdAt, locale);
   const passPct =
     detail.caseTotal > 0
@@ -456,31 +478,67 @@ export function buildRunHtmlReport(
     .filter((d) => d.dim && d.dim.testedCount > 0 && d.dim.score < 70)
     .map((d) => d.name);
 
-  const execTitle = ev
-    ? `${ev.verdictLabel} (${ev.customScore}/100)`
-    : !testedOverall
+  const evHasRules = Boolean(ev && ev.ruleResults.length > 0);
+  const evEvaluatedRules = ev
+    ? ev.ruleResults.filter(
+        (r) => r.status !== "skipped" && r.severity !== "info",
+      ).length
+    : 0;
+  const evPassedRules = ev
+    ? ev.ruleResults.filter((r) => r.status === "pass").length
+    : 0;
+  const baselineScoreNoteZh =
+    ev && s.grade !== "N/A" ? `基础评分 ${s.overall}/100` : "";
+  const baselineScoreNoteEn =
+    ev && s.grade !== "N/A" ? `Baseline ${s.overall}/100` : "";
+
+  const execTitle =
+    detail.status === "budget_exceeded"
       ? zh
-        ? "本次任务未产生完整评分（已取消或用例被跳过）"
-        : "Run did not produce a complete score (cancelled or skipped)"
-      : s.overall >= 85
+        ? "预算熔断：任务达到上限后提前中止"
+        : "Budget Limit Reached: Run stopped before completion"
+      : detail.status === "cancelled" || detail.status === "aborted_on_restart"
         ? zh
-          ? "验收通过：通道整体表现稳定合规"
-          : "Audit Passed: Endpoint meets quality and compliance bar"
-        : s.overall >= 65
+          ? "任务已中途取消：仅完成部分检测"
+          : "Run Cancelled: Only partial checks completed"
+        : detail.status === "failed"
           ? zh
-            ? "存在风险项：建议排查警告与失败用例后再上线"
-            : "Caution: Resolve warnings and failures before production rollout"
-          : failingDimNames.length > 0
-            ? zh
-              ? `验收不通过：${failingDimNames.join("、")}未达标`
-              : `Audit Failed: ${failingDimNames.join(", ")} below quality bar`
-            : zh
-              ? "验收不通过：存在未通过的关键用例或门禁项"
-              : "Audit Failed: Quality gate or critical case failed";
+            ? "任务异常中止：部分或全部检测未完成"
+            : "Run Terminated Early: Audit did not finish cleanly"
+          : ev
+            ? `${ev.verdictLabel} (${evHasRules ? (zh ? `规则达标分 ${ev.customScore}/100` : `Rule Score ${ev.customScore}/100`) : `${ev.customScore}/100`}${baselineScoreNoteZh ? ` · ${zh ? baselineScoreNoteZh : baselineScoreNoteEn}` : ""})`
+            : !testedOverall
+              ? zh
+                ? "本次任务未产生完整评分（已取消或用例被跳过）"
+                : "Run did not produce a complete score (cancelled or skipped)"
+              : s.overall >= 85
+                ? zh
+                  ? "验收通过：通道整体表现稳定合规"
+                  : "Audit Passed: Endpoint meets quality and compliance bar"
+                : s.overall >= 65
+                  ? zh
+                    ? "存在风险项：建议排查警告与失败用例后再上线"
+                    : "Caution: Resolve warnings and failures before production rollout"
+                  : failingDimNames.length > 0
+                    ? zh
+                      ? `验收不通过：${failingDimNames.join("、")}未达标`
+                      : `Audit Failed: ${failingDimNames.join(", ")} below quality bar`
+                    : zh
+                      ? "验收不通过：存在未通过的关键用例或门禁项"
+                      : "Audit Failed: Quality gate or critical case failed";
+
+  const executedPrefixZh =
+    isEarlyStop && detail.cases.length < detail.caseTotal
+      ? `计划 ${detail.caseTotal} 项、实际执行 ${detail.cases.length} 项用例`
+      : `共执行 ${detail.caseTotal} 项用例`;
+  const executedPrefixEn =
+    isEarlyStop && detail.cases.length < detail.caseTotal
+      ? `Executed ${detail.cases.length}/${detail.caseTotal} planned case(s)`
+      : `Executed ${detail.caseTotal} case(s)`;
 
   const execDesc = zh
-    ? `共执行 ${detail.caseTotal} 项用例（通过 ${detail.casePassed} 项、警告 ${detail.caseWarned} 项、失败 ${detail.caseFailed} 项、波动 ${detail.caseFlaky} 项），累计消耗 ${totalTokens.toLocaleString()} token${m.cacheHitRatePct !== undefined ? `（KV 缓存命中率 ${m.cacheHitRatePct.toFixed(1)}%，命中读 ${m.totalCacheReadTokens.toLocaleString()} token）` : ""}，估算费用 $${m.totalEstimatedCostUsd.toFixed(4)}。`
-    : `Executed ${detail.caseTotal} case(s) (${detail.casePassed} passed, ${detail.caseWarned} warned, ${detail.caseFailed} failed, ${detail.caseFlaky} flaky) across ${totalTokens.toLocaleString()} tokens${m.cacheHitRatePct !== undefined ? ` (KV cache hit ${m.cacheHitRatePct.toFixed(1)}%, read ${m.totalCacheReadTokens.toLocaleString()})` : ""} ($${m.totalEstimatedCostUsd.toFixed(4)} est.).`;
+    ? `${executedPrefixZh}（通过 ${detail.casePassed} 项、警告 ${detail.caseWarned} 项、失败 ${detail.caseFailed} 项、波动 ${detail.caseFlaky} 项），累计消耗 ${totalTokens.toLocaleString()} token${m.cacheHitRatePct !== undefined ? `（KV 缓存命中率 ${m.cacheHitRatePct.toFixed(1)}%，命中读 ${m.totalCacheReadTokens.toLocaleString()} token）` : ""}，估算费用 $${m.totalEstimatedCostUsd.toFixed(4)}。`
+    : `${executedPrefixEn} (${detail.casePassed} passed, ${detail.caseWarned} warned, ${detail.caseFailed} failed, ${detail.caseFlaky} flaky) across ${totalTokens.toLocaleString()} tokens${m.cacheHitRatePct !== undefined ? ` (KV cache hit ${m.cacheHitRatePct.toFixed(1)}%, read ${m.totalCacheReadTokens.toLocaleString()})` : ""} ($${m.totalEstimatedCostUsd.toFixed(4)} est.).`;
 
   const ttft = m.ttftDistribution;
   const ttfc = m.ttfcDistribution;
@@ -688,6 +746,7 @@ export function buildRunHtmlReport(
     detail.cases,
     detail.protocols,
     locale,
+    detail.models,
   );
   const compatHtml = compatTables
     .map(
@@ -960,9 +1019,9 @@ ${FORMAL_REPORT_CSS}
       <div class="cover-seal-wrap">
         ${gaugeSvg}
         <div>
-          <div class="grade-seal-label">${ev ? (zh ? "自定义结论" : "Verdict") : zh ? "综合评级" : "Grade"}</div>
+          <div class="grade-seal-label">${ev ? (evHasRules ? (zh ? "规则达标结论" : "Rule Verdict") : zh ? "自定义结论" : "Verdict") : zh ? "综合评级" : "Grade"}</div>
           <div class="grade-seal-val ${overallTone}" style="font-size:20px">${ev ? escapeReportHtml(ev.verdictLabel) : `${zh ? "评级 " : "Grade "}${escapeReportHtml(s.grade)}`}</div>
-          <div class="grade-seal-sub">${detail.casePassed}/${detail.caseTotal} ${zh ? "项通过" : "passed"}</div>
+          <div class="grade-seal-sub">${ev && evHasRules ? `${evPassedRules}/${evEvaluatedRules} ${zh ? "规则" : "rules"}${baselineScoreNoteZh ? ` · ${zh ? baselineScoreNoteZh : baselineScoreNoteEn}` : ""} · ` : ""}${detail.casePassed}/${detail.caseTotal} ${zh ? "项通过" : "passed"}</div>
         </div>
       </div>
     </div>
@@ -980,10 +1039,11 @@ ${FORMAL_REPORT_CSS}
       <div class="exec-callout ${overallTone}">
         <div class="exec-callout-title">${escapeReportHtml(execTitle)}</div>
         <p>${escapeReportHtml(execDesc)}</p>
+        ${detail.errorMessage ? `<p class="mono" style="margin-top:6px"><b>${zh ? "中止原因：" : "Termination Reason: "}</b>${escapeReportHtml(detail.errorMessage)}</p>` : ""}
       </div>
       ${diagCardsHtml}
       <div class="kpi-grid">
-        <div class="kpi-card"><div class="kpi-k">${zh ? "综合得分 / 通过率" : "Score & Pass Rate"}</div><div class="kpi-v">${testedOverall ? `${ev ? ev.customScore : s.overall}/100` : `${passPct}%`}</div><div class="kpi-sub">${detail.casePassed}/${detail.caseTotal} ${zh ? "项通过" : "passed"} · ${ev ? escapeReportHtml(ev.verdictLabel) : `${zh ? "评级" : "Grade"} ${escapeReportHtml(s.grade)}`}</div></div>
+        <div class="kpi-card"><div class="kpi-k">${evHasRules ? (zh ? "规则达标分 / 基础评分" : "Rule Score & Baseline") : zh ? "综合得分 / 通过率" : "Score & Pass Rate"}</div><div class="kpi-v">${testedOverall ? `${ev ? ev.customScore : s.overall}/100` : `${passPct}%`}</div><div class="kpi-sub">${baselineScoreNoteZh ? `${zh ? baselineScoreNoteZh : baselineScoreNoteEn} · ` : ""}${detail.casePassed}/${detail.caseTotal} ${zh ? "项通过" : "passed"} · ${ev ? escapeReportHtml(ev.verdictLabel) : `${zh ? "评级" : "Grade"} ${escapeReportHtml(s.grade)}`}</div></div>
         <div class="kpi-card"><div class="kpi-k">${zh ? "首字延迟 P50 / P95" : "TTFT P50 / P95"}</div><div class="kpi-v">${escapeReportHtml(ttftVal)}</div><div class="kpi-sub">${escapeReportHtml(ttftSub)}</div></div>
         <div class="kpi-card"><div class="kpi-k">${zh ? "KV 缓存命中率" : "KV Cache Hit Rate"}</div><div class="kpi-v">${escapeReportHtml(kvCardVal)}</div><div class="kpi-sub">${escapeReportHtml(kvCardSub)}</div></div>
         <div class="kpi-card"><div class="kpi-k">${zh ? "估算费用与输出速度" : "Est. Spend & Throughput"}</div><div class="kpi-v">$${m.totalEstimatedCostUsd.toFixed(4)}</div><div class="kpi-sub">${escapeReportHtml(tpsSub)}</div></div>

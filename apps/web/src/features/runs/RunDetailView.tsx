@@ -580,6 +580,9 @@ export function RunDetailView({
         drivers: drivers.length > 0 ? drivers : ["raw"],
         suites: detail.testSetName ? undefined : suites,
         testSetName: detail.testSetName,
+        ...(!detail.testSetName && detail.budgetLimitUsd > 0
+          ? { budget: { maxUsd: detail.budgetLimitUsd } }
+          : {}),
         rubric: detail.rubricId,
         traceMode: detail.traceMode,
       });
@@ -986,6 +989,38 @@ export function RunDetailView({
                   </div>
                 </section>
 
+                {detail.status !== "running" && detail.errorMessage && (
+                  <AlertBanner
+                    variant={
+                      detail.status === "cancelled" ||
+                      detail.status === "aborted_on_restart"
+                        ? "info"
+                        : detail.status === "budget_exceeded"
+                          ? "warn"
+                          : "err"
+                    }
+                  >
+                    <strong>
+                      {detail.status === "budget_exceeded"
+                        ? t("触发预算上限：", "Budget limit reached: ")
+                        : detail.status === "cancelled" ||
+                            detail.status === "aborted_on_restart"
+                          ? t("任务已中止：", "Run cancelled: ")
+                          : t("任务中止原因：", "Termination reason: ")}
+                    </strong>
+                    <span>{detail.errorMessage}</span>
+                    {detail.caseTotal > detail.cases.length && (
+                      <span className="muted">
+                        {" "}
+                        {t(
+                          `（已执行 ${detail.cases.length}/${detail.caseTotal} 项用例，其余 ${detail.caseTotal - detail.cases.length} 项未开始）`,
+                          `(${detail.cases.length}/${detail.caseTotal} cases executed; ${detail.caseTotal - detail.cases.length} not started)`,
+                        )}
+                      </span>
+                    )}
+                  </AlertBanner>
+                )}
+
                 <RunVisualOverview detail={detail} wires={wires} />
                 <FingerprintForensicsSection
                   reports={detail.fingerprintReports}
@@ -1058,6 +1093,7 @@ export function RunDetailView({
                   <CasesDiagnosticsTab
                     key={detail.id}
                     cases={detail.cases}
+                    plannedModels={detail.models}
                     onCopyError={handleCopyError}
                   />
                 )}

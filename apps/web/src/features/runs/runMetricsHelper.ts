@@ -45,6 +45,41 @@ function percentile(sorted: readonly number[], p: number): number {
   return round(sorted[idx]!, 2);
 }
 
+function extractWireItlSamples(wires: readonly WireExchange[]): number[] {
+  const samples: number[] = [];
+  for (const w of wires) {
+    if (
+      w.statusCode === undefined ||
+      w.statusCode < 200 ||
+      w.statusCode >= 300
+    ) {
+      continue;
+    }
+    let seenFirst = false;
+    for (const fr of w.sseFrames ?? []) {
+      if (fr.isComment) continue;
+      if (!seenFirst) {
+        seenFirst = true;
+        continue;
+      }
+      if (Number.isFinite(fr.deltaMs) && fr.deltaMs >= 0) {
+        samples.push(fr.deltaMs);
+      }
+    }
+  }
+  return samples;
+}
+
+function p95Defined(
+  values: readonly (number | undefined)[],
+): number | undefined {
+  const valid = values
+    .filter((v): v is number => v !== undefined && Number.isFinite(v) && v >= 0)
+    .sort((a, b) => a - b);
+  if (valid.length === 0) return undefined;
+  return percentile(valid, 95);
+}
+
 function computeDist(
   values: readonly number[],
 ): LatencyDistribution | undefined {
@@ -165,12 +200,19 @@ export function computeCaseKvSummary(c: CaseResult): CaseKvSummary {
     reasoningTokens > 0 && outputTokens > 0
       ? Math.min(100, round((reasoningTokens / outputTokens) * 100, 1))
       : undefined;
-  const speedupRatio = c.usageAudit?.cacheSpeedupRatio;
-  const cacheSavingsPct =
-    c.usageAudit?.cacheSavingsPct ??
-    (cacheHitRatePct !== undefined
-      ? Math.min(90, round(cacheHitRatePct * 0.9, 1))
-      : undefined);
+  const fakeCache = Boolean(
+    c.usageAudit?.anomalies?.some((a) => /fake|fabricated.*cache/i.test(a)),
+  );
+  const speedupRatio =
+    c.usageAudit?.cacheReadObserved === false || fakeCache
+      ? undefined
+      : c.usageAudit?.cacheSpeedupRatio;
+  const cacheSavingsPct = fakeCache
+    ? 0
+    : (c.usageAudit?.cacheSavingsPct ??
+      (cacheHitRatePct !== undefined
+        ? Math.min(90, round(cacheHitRatePct * 0.9, 1))
+        : undefined));
 
   return {
     effectiveInput: effIn,
@@ -210,7 +252,11 @@ export function resolveCaseWaterfall(
   const maxItlMs = maxDefined(matching.map((w) => w.timings.maxItlMs));
   const itlAvgMs = avgDefined(matching.map((w) => w.timings.avgItlMs));
   const itlP50Ms = avgDefined(matching.map((w) => w.timings.p50ItlMs));
-  const itlP95Ms = maxDefined(matching.map((w) => w.timings.p95ItlMs));
+  const wireItlSamples = extractWireItlSamples(matching);
+  const itlP95Ms =
+    wireItlSamples.length > 0
+      ? p95Defined(wireItlSamples)
+      : p95Defined(matching.map((w) => w.timings.p95ItlMs));
   const stallCount = matching.reduce(
     (sum, w) => sum + (w.sseStats?.stallCount ?? 0),
     0,
@@ -304,6 +350,7 @@ export interface EnrichedRunMetrics {
   avgPrefillTps?: number;
   avgTpotMs?: number;
   itlP95Ms?: number;
+  maxItlMs?: number;
   totalStallCount: number;
   totalStallMs: number;
   totalEstimatedCostUsd: number;
@@ -334,7 +381,7 @@ export function computeEnrichedRunMetrics(
   const prefillTpsList: number[] = [];
   const tpotList: number[] = [];
   const itlP95List: number[] = [];
-  const auditedCacheSavings: number[] = [];
+  const maxItlList: number[] = [];
   const speedups: number[] = [];
   const errorBreakdown: Record<string, number> = {
     ...(detail.errorBreakdown ?? {}),
@@ -344,6 +391,7 @@ export function computeEnrichedRunMetrics(
   let totalStallMs = 0;
   let totalEffIn = 0;
   let totalCacheRead = 0;
+  let verifiedCacheRead = 0;
   let totalCacheCreate = 0;
   let totalReasoning = 0;
   let totalOutFromCases = 0;
@@ -399,24 +447,32 @@ export function computeEnrichedRunMetrics(
     }
     if (wf?.tpotMs !== undefined && wf.tpotMs > 0) tpotList.push(wf.tpotMs);
     if (wf?.itlP95Ms !== undefined) itlP95List.push(wf.itlP95Ms);
+    const caseMaxItl = c.maxItlMs ?? wf?.maxItlMs;
+    if (caseMaxItl !== undefined) maxItlList.push(caseMaxItl);
     totalStallCount += wf?.stallCount ?? 0;
     totalStallMs += wf?.totalStallMs ?? 0;
 
+    const caseFakeCache = Boolean(
+      c.usageAudit?.anomalies?.some((a) => /fake|fabricated.*cache/i.test(a)),
+    );
     totalEffIn += kv.effectiveInput;
     totalCacheRead += kv.cacheRead;
+    if (!caseFakeCache) {
+      verifiedCacheRead += kv.cacheRead;
+    }
     totalCacheCreate += kv.cacheCreate;
     totalReasoning += kv.reasoningTokens;
     totalOutFromCases += kv.outputTokens;
 
-    if (c.usageAudit?.cacheSavingsPct && c.usageAudit.cacheSavingsPct > 0) {
-      auditedCacheSavings.push(c.usageAudit.cacheSavingsPct);
-    }
-    if (c.usageAudit?.cacheSpeedupRatio && c.usageAudit.cacheSpeedupRatio > 0) {
+    if (
+      !caseFakeCache &&
+      c.usageAudit?.cacheReadObserved !== false &&
+      c.usageAudit?.cacheSpeedupRatio &&
+      c.usageAudit.cacheSpeedupRatio > 0
+    ) {
       speedups.push(c.usageAudit.cacheSpeedupRatio);
     }
-    if (
-      c.usageAudit?.anomalies?.some((a) => /fake|fabricated.*cache/i.test(a))
-    ) {
+    if (caseFakeCache) {
       fakeCacheSuspected = true;
     }
 
@@ -464,7 +520,12 @@ export function computeEnrichedRunMetrics(
   const avgPrefillTps =
     detail.economics?.avgPrefillTps ?? avgDefined(prefillTpsList, 2);
   const avgTpotMs = detail.economics?.avgTpotMs ?? avgDefined(tpotList, 2);
-  const itlP95Ms = maxDefined(itlP95List, 2);
+  const frameItlSamples = extractWireItlSamples(wires);
+  const itlP95Ms =
+    frameItlSamples.length > 0
+      ? p95Defined(frameItlSamples)
+      : p95Defined(itlP95List);
+  const maxItlMs = maxDefined(maxItlList, 2);
 
   const totalInputTokens = Math.max(
     detail.economics?.totalInputTokens ?? 0,
@@ -510,15 +571,26 @@ export function computeEnrichedRunMetrics(
     (totalCacheReadTokens > 0 && totalInputTokens > 0
       ? Math.min(100, round((totalCacheReadTokens / totalInputTokens) * 100, 1))
       : undefined);
+  const verifiedHitRatePct =
+    verifiedCacheRead > 0 && totalInputTokens > 0
+      ? Math.min(100, round((verifiedCacheRead / totalInputTokens) * 100, 1))
+      : 0;
+  const computedCacheSavingsPct =
+    verifiedHitRatePct > 0
+      ? Math.min(90, round(verifiedHitRatePct * 0.9, 1))
+      : totalCacheReadTokens > 0
+        ? 0
+        : undefined;
   const cacheSavingsPct =
-    detail.economics?.cacheSavingsPct ??
-    (auditedCacheSavings.length > 0
-      ? avgDefined(auditedCacheSavings, 1)
-      : cacheHitRatePct !== undefined
-        ? Math.min(90, round(cacheHitRatePct * 0.9, 1))
-        : undefined);
+    detail.cases.length > 0 && totalInputTokens > 0
+      ? computedCacheSavingsPct
+      : (detail.economics?.cacheSavingsPct ?? computedCacheSavingsPct);
   const cacheSpeedupRatio =
-    detail.economics?.cacheSpeedupRatio ?? avgDefined(speedups, 2);
+    detail.cases.length > 0
+      ? avgDefined(speedups, 2)
+      : totalCacheReadTokens > 0
+        ? (detail.economics?.cacheSpeedupRatio ?? avgDefined(speedups, 2))
+        : avgDefined(speedups, 2);
   const reasoningSharePct =
     totalReasoningTokens > 0 && totalOutputTokens > 0
       ? Math.min(
@@ -551,6 +623,7 @@ export function computeEnrichedRunMetrics(
     avgPrefillTps,
     avgTpotMs,
     itlP95Ms,
+    maxItlMs,
     totalStallCount,
     totalStallMs: round(totalStallMs, 1),
     totalEstimatedCostUsd,

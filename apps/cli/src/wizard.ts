@@ -112,8 +112,6 @@ export async function runInteractiveWizard(
       concurrency: 3,
       budget: {
         maxUsd: Math.max(0.01, Number(budgetRaw) || 1.0),
-        maxTokens: 500_000,
-        timeoutMs: 300_000,
       },
       longTask: {
         steps: Math.max(1, Number(stepsRaw) || 4),

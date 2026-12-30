@@ -57,7 +57,7 @@ export async function sendRaw(
     fullReq,
     {
       signal: opts?.signal ?? ctx.signal,
-      timeoutMs: opts?.timeoutMs ?? 45_000,
+      timeoutMs: opts?.timeoutMs ?? ctx.timeoutMs ?? 45_000,
     },
   );
   if (opts?.tracker) {

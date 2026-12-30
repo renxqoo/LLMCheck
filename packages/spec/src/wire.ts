@@ -9,6 +9,7 @@ export const WireTimingsSchema = z.object({
   totalMs: z.number().nonnegative(),
   ttfbMs: z.number().nonnegative().optional(),
   ttftMs: z.number().nonnegative().optional(),
+  lastFrameAtMs: z.number().nonnegative().optional(),
   maxItlMs: z.number().nonnegative().optional(),
   avgItlMs: z.number().nonnegative().optional(),
   p50ItlMs: z.number().nonnegative().optional(),

@@ -223,6 +223,9 @@ export function buildOpenAiChatRequest(
   } else if (req.thinking?.enabled === false) {
     body.reasoning_effort = "none";
   }
+  if (req.promptCacheKey) {
+    body.prompt_cache_key = req.promptCacheKey;
+  }
   if (req.extraBody) {
     Object.assign(body, req.extraBody);
   }

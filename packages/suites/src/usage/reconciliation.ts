@@ -44,7 +44,7 @@ export function buildReconciliationCase(
           temperature: ctx.plan.modelParams?.temperature,
           stream: false,
         },
-        { timeoutMs: 45_000 },
+        { timeoutMs: ctx.timeoutMs ?? 45_000 },
       );
 
       const streamResp = await sendRaw(
@@ -55,7 +55,7 @@ export function buildReconciliationCase(
           temperature: ctx.plan.modelParams?.temperature,
           stream: true,
         },
-        { timeoutMs: 45_000 },
+        { timeoutMs: ctx.timeoutMs ?? 45_000 },
       );
 
       const refIn = await resolveReferenceTokenCount(ctx, prompt, {

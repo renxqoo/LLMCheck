@@ -8,8 +8,8 @@ import {
 
 export const RunBudgetSchema = z.object({
   maxUsd: z.number().positive().default(1.0),
-  maxTokens: z.number().int().positive().default(500_000),
-  timeoutMs: z.number().int().positive().default(300_000),
+  maxTokens: z.number().int().positive().optional(),
+  timeoutMs: z.number().int().positive().optional(),
 });
 export type RunBudget = z.infer<typeof RunBudgetSchema>;
 

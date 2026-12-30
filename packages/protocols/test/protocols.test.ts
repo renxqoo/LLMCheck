@@ -19,6 +19,7 @@ import {
   diagnoseResponseIssue,
   estimateCostUsd,
   estimateTokensLocal,
+  getModelPricing,
   parseAnthropicMessagesJson,
   parseAnthropicMessagesSse,
   parseGeminiGenerateJson,
@@ -1143,6 +1144,150 @@ describe("@llmcheck/protocols", () => {
       expect(wsRes.error).toContain("timed out waiting for model response");
     } finally {
       hangWs.stop(true);
+    }
+  });
+
+  test("classifies mid-stream client timeouts separately from gateway header/idle timeouts", () => {
+    const baseWire = {
+      id: "wire_timeout_1",
+      runId: "run_1",
+      caseId: "protocol.openai-chat.streaming@gemini-4-argon",
+      protocol: "openai-chat" as const,
+      traceMode: "compact" as const,
+      method: "POST",
+      urlRedacted: "https://relay.example.com/v1/chat/completions",
+      requestHeaders: {},
+      requestBodyPreview: "",
+      requestBodyTruncated: false,
+      requestByteLength: 200,
+      statusCode: 200,
+      responseHeaders: { "content-type": "text/event-stream" },
+      responseBodyPreview: "",
+      responseBodyTruncated: false,
+      responseByteLength: 1024,
+      timings: {
+        startedAtMs: 0,
+        completedAtMs: 45_003,
+        totalMs: 45_003,
+        chunkCount: 7,
+        ttfbMs: 5156,
+        ttftMs: 5156,
+        maxItlMs: 12_150,
+      },
+      sseStats: {
+        isEventStream: true,
+        frameCount: 2,
+        commentCount: 0,
+        hasDoneSentinel: false,
+        utf8ReplacementCount: 0,
+        invalidJsonFrames: 0,
+        stallCount: 2,
+        totalStallMs: 20_000,
+        abortedByClient: true,
+        abortedMidStream: true,
+      },
+      sseFrames: [
+        {
+          seq: 0,
+          receivedAtMs: 5156,
+          deltaMs: 5156,
+          data: JSON.stringify({
+            choices: [{ delta: { reasoning_content: "Thinking..." } }],
+          }),
+          isComment: false,
+          byteLength: 80,
+        },
+        {
+          seq: 1,
+          receivedAtMs: 40_270,
+          deltaMs: 35_114,
+          data: JSON.stringify({
+            choices: [{ delta: { reasoning_content: "Still thinking..." } }],
+          }),
+          isComment: false,
+          byteLength: 90,
+        },
+      ],
+      createdAt: "2026-12-30T07:15:00Z",
+    };
+
+    // Active HTTP 200 SSE stream aborted by client total timeout while frames were still arriving
+    const activeAbort = diagnoseResponseIssue({
+      protocol: "openai-chat",
+      wire: baseWire,
+      networkError: "Request timeout",
+    });
+    expect(activeAbort?.stage).toBe("stream_mid_body");
+    expect(activeAbort?.category).toBe("CLIENT_BUDGET_OR_ABORT");
+    expect(activeAbort?.owner).toBe("client_config");
+    expect(activeAbort?.evidence.reasoningOnly).toBe(true);
+
+    // Mid-stream stall where stream went completely silent >= 15s before timeout
+    const stalledStream = diagnoseResponseIssue({
+      protocol: "openai-chat",
+      wire: {
+        ...baseWire,
+        sseFrames: [
+          {
+            seq: 0,
+            receivedAtMs: 5000,
+            deltaMs: 5000,
+            data: JSON.stringify({ choices: [{ delta: { content: "Hi" } }] }),
+            isComment: false,
+            byteLength: 60,
+          },
+        ],
+      },
+      networkError: "Request timeout",
+    });
+    expect(stalledStream?.stage).toBe("stream_mid_body");
+    expect(stalledStream?.category).toBe("GATEWAY_IDLE_TIMEOUT");
+    expect(stalledStream?.owner).toBe("relay_gateway");
+
+    // HTTP 200 headers arrived, 0 frames before timeout
+    const noFirstToken = diagnoseResponseIssue({
+      protocol: "openai-chat",
+      wire: {
+        ...baseWire,
+        sseStats: { ...baseWire.sseStats, frameCount: 0 },
+        sseFrames: [],
+      },
+      networkError: "Request timeout",
+    });
+    expect(noFirstToken?.stage).toBe("stream_first_token");
+    expect(noFirstToken?.category).toBe("GATEWAY_IDLE_TIMEOUT");
+
+    // No HTTP headers at all -> original http_headers gateway timeout
+    const preHeaderTimeout = diagnoseResponseIssue({
+      protocol: "openai-chat",
+      networkError: "Request timeout",
+    });
+    expect(preHeaderTimeout?.stage).toBe("http_headers");
+    expect(preHeaderTimeout?.category).toBe("GATEWAY_IDLE_TIMEOUT");
+    expect(preHeaderTimeout?.owner).toBe("relay_gateway");
+  });
+
+  test("matches Gemini 4 element codenames and general Gemini models in pricing catalog", () => {
+    for (const flashModel of [
+      "gemini-3.6-flash",
+      "gemini-4-argon",
+      "gemini-4-helium",
+      "gemini-helium",
+    ]) {
+      const p = getModelPricing(flashModel);
+      expect(p.inputPerMillionUsd).toBe(0.15);
+      expect(p.outputPerMillionUsd).toBe(0.6);
+    }
+    for (const proModel of [
+      "gemini-3-pro",
+      "gemini-4-carbon",
+      "gemini-4-hydrogen",
+      "gemini-4-neon",
+      "gemini-5-next",
+    ]) {
+      const p = getModelPricing(proModel);
+      expect(p.inputPerMillionUsd).toBe(1.25);
+      expect(p.outputPerMillionUsd).toBe(10);
     }
   });
 });

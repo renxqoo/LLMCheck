@@ -16,6 +16,7 @@ import {
   LLMCheckError,
   LLMCheckErrorCodeSchema,
   ReportExportFormatSchema,
+  RunBudgetSchema,
   RunPlanInputSchema,
   RunSummarySchema,
   StandardRubricSchema,
@@ -54,6 +55,22 @@ describe("@llmcheck/spec contracts", () => {
     expect(ALL_PROTOCOLS.length).toBe(4);
     expect(ALL_SUITES.length).toBe(14);
     expect(ALL_SUITES).toContain("long-context");
+
+    const defaultBudget = RunBudgetSchema.parse({});
+    expect(defaultBudget.maxUsd).toBe(1.0);
+    expect(defaultBudget.maxTokens).toBeUndefined();
+    expect(defaultBudget.timeoutMs).toBeUndefined();
+
+    const explicitBudget = RunBudgetSchema.parse({
+      maxUsd: 2.5,
+      maxTokens: 120_000,
+      timeoutMs: 60_000,
+    });
+    expect(explicitBudget).toEqual({
+      maxUsd: 2.5,
+      maxTokens: 120_000,
+      timeoutMs: 60_000,
+    });
   });
 
   test("invalid or unsupported scenario plans are rejected before launch", () => {

@@ -36,10 +36,15 @@ export function formatReportMarkdown(
     `- **${zh ? "报告编号" : "Run ID"}**: \`${detail.id}\``,
     ...(detail.testSetName
       ? [
-          `- **${zh ? "自定义测试集" : "Custom TestSet"}**: \`${detail.testSetName}@v${detail.testSetVersion ?? 1}\`${detail.evaluation ? ` | **${zh ? "达标结论" : "Verdict"}**: **${detail.evaluation.verdictLabel} (${detail.evaluation.customScore}/100)**` : ""}`,
+          `- **${zh ? "自定义测试集" : "Custom TestSet"}**: \`${detail.testSetName}@v${detail.testSetVersion ?? 1}\`${detail.evaluation ? ` | **${zh ? "达标结论" : "Verdict"}**: **${detail.evaluation.verdictLabel} (${detail.evaluation.ruleResults.length > 0 ? (zh ? `规则达标分 ${detail.evaluation.customScore}/100` : `Rule Score ${detail.evaluation.customScore}/100`) : `${detail.evaluation.customScore}/100`})**` : ""}`,
         ]
       : []),
     `- **${zh ? "任务状态" : "Status"}**: \`${reportStatusLabel(detail.status, locale)}\` | **${zh ? "综合评级" : "Grade"}**: **${s.grade} (${s.overall}/100)** | **${zh ? "质量门禁" : "Gate"}**: ${gateText}`,
+    ...(detail.errorMessage
+      ? [
+          `- **${zh ? "中止/异常原因" : "Termination Reason"}**: ${detail.errorMessage.replace(/[\r\n]+/g, " ")}${detail.status !== "completed" && detail.cases.length < detail.caseTotal ? ` (${detail.cases.length}/${detail.caseTotal} ${zh ? "已执行" : "executed"})` : ""}`,
+        ]
+      : []),
     `- **${zh ? "评分标准" : "Standard Rubric"}**: ${rubricLabel} (\`${detail.rubricId}@${detail.rubricVersion}\`) | **${zh ? "抓包模式" : "Trace Mode"}**: ${reportStatusLabel(detail.traceMode, locale)} | **${zh ? "波动用例" : "Flaky Cases"}**: ${detail.caseFlaky}`,
     `- **${zh ? "被测模型" : "Models"}**: ${detail.models.join(", ")}`,
     `- **${zh ? "测试协议" : "Protocols"}**: ${detail.protocols.join(", ")}`,

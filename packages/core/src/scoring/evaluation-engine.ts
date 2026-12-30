@@ -115,9 +115,9 @@ export function extractEvaluationMetrics(params: {
 
   let totalInput = 0;
   let totalCacheRead = 0;
+  let verifiedCacheRead = 0;
   let totalCacheCreate = 0;
   const cacheSpeedups: number[] = [];
-  const cacheSavings: number[] = [];
   const inputDrifts: number[] = [];
   const outputDrifts: number[] = [];
 
@@ -154,23 +154,25 @@ export function extractEvaluationMetrics(params: {
     if (typeof itl === "number") maxItls.push(itl);
     if (c.waterfall?.fakeStreamingDetected) fakeStreamingCount++;
 
+    const fakeCache = Boolean(
+      c.usageAudit?.anomalies?.some((a) => /fake|fabricated.*cache/i.test(a)),
+    );
     if (c.usage) {
       totalInput += effectiveInputTokens(c.usage, c.protocol);
-      totalCacheRead += Math.max(0, c.usage.cacheReadInputTokens ?? 0);
+      const cacheRead = Math.max(0, c.usage.cacheReadInputTokens ?? 0);
+      totalCacheRead += cacheRead;
+      if (!fakeCache) {
+        verifiedCacheRead += cacheRead;
+      }
       totalCacheCreate += Math.max(0, c.usage.cacheCreationInputTokens ?? 0);
     }
     if (
+      !fakeCache &&
+      c.usageAudit?.cacheReadObserved !== false &&
       typeof c.usageAudit?.cacheSpeedupRatio === "number" &&
       c.usageAudit.cacheSpeedupRatio > 0
     ) {
       cacheSpeedups.push(c.usageAudit.cacheSpeedupRatio);
-    }
-    if (
-      typeof c.usageAudit?.cacheSavingsPct === "number" &&
-      Number.isFinite(c.usageAudit.cacheSavingsPct) &&
-      c.usageAudit.cacheSavingsPct >= 0
-    ) {
-      cacheSavings.push(c.usageAudit.cacheSavingsPct);
     }
     if (typeof c.usageAudit?.inputDeltaRatio === "number") {
       inputDrifts.push(Math.abs(c.usageAudit.inputDeltaRatio));
@@ -210,9 +212,18 @@ export function extractEvaluationMetrics(params: {
         ? econ?.cacheHitRatePct
         : undefined;
   const cacheSpeedupRatio =
-    mean(cacheSpeedups) ?? (isGlobal ? econ?.cacheSpeedupRatio : undefined);
+    mean(cacheSpeedups) ??
+    (isGlobal && verifiedCacheRead > 0 ? econ?.cacheSpeedupRatio : undefined);
+  const verifiedHitRatePct =
+    verifiedCacheRead > 0 && totalInput > 0
+      ? Math.min(100, Math.round((verifiedCacheRead / totalInput) * 1000) / 10)
+      : 0;
   const cacheSavingsPct =
-    mean(cacheSavings) ?? (isGlobal ? econ?.cacheSavingsPct : undefined);
+    totalInput > 0
+      ? Math.min(90, Math.round(verifiedHitRatePct * 0.9 * 10) / 10)
+      : isGlobal
+        ? econ?.cacheSavingsPct
+        : undefined;
 
   const hasNonFingerprintScopeFilter = Boolean(
     (scope?.suite && scope.suite !== "fingerprint") ||

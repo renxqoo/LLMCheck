@@ -72,6 +72,7 @@ export interface SuiteExecutionContext {
   readonly sandboxesDir?: string;
   readonly plan: RunPlanInput;
   readonly rubric: StandardRubric;
+  readonly timeoutMs?: number;
   readonly driverRegistry: DriverRegistry;
   readonly fingerprintRegistry: FingerprintProfileRegistry;
   readonly signal: AbortSignal;
@@ -128,6 +129,7 @@ export interface SuiteCaseDefinition {
    * - `undefined`: inherit run-level `modelParams.maxTokens` policy
    */
   readonly maxOutputTokens?: number | null;
+  readonly timeoutMs?: number;
   readonly probeId?: string;
   readonly required?: boolean;
   readonly weight?: number;

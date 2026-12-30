@@ -30,7 +30,7 @@ export function buildStreamingCase(params: {
           temperature: ctx.plan.modelParams?.temperature,
           stream: true,
         },
-        { timeoutMs: 45_000 },
+        { timeoutMs: ctx.timeoutMs ?? 45_000 },
       );
 
       const sv = resp.streamValidation;

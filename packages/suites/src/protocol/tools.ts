@@ -41,7 +41,7 @@ export function buildParallelToolsCase(params: {
           maxTokens: ctx.plan.modelParams?.maxTokens ?? 512,
           temperature: ctx.plan.modelParams?.temperature,
         },
-        { timeoutMs: 45_000 },
+        { timeoutMs: ctx.timeoutMs ?? 45_000 },
       );
 
       const allJsonValid =
@@ -135,7 +135,7 @@ export function buildBuiltInToolsCase(params: {
           maxTokens: 256,
           stream: false,
         },
-        { timeoutMs: 45_000 },
+        { timeoutMs: ctx.timeoutMs ?? 45_000 },
       );
 
       const noServerCrash =
@@ -220,7 +220,7 @@ export function buildToolErrorAndLargePayloadCase(params: {
           maxTokens: 256,
           temperature: ctx.plan.modelParams?.temperature,
         },
-        { timeoutMs: 45_000 },
+        { timeoutMs: ctx.timeoutMs ?? 45_000 },
       );
 
       const tc1 = t1.toolCalls[0];
@@ -292,7 +292,7 @@ export function buildToolErrorAndLargePayloadCase(params: {
           maxTokens: 256,
           temperature: ctx.plan.modelParams?.temperature,
         },
-        { timeoutMs: 45_000 },
+        { timeoutMs: ctx.timeoutMs ?? 45_000 },
       );
       const errorRecoveryOk = t2Err.ok && t2Err.text.includes(fallbackToken);
 

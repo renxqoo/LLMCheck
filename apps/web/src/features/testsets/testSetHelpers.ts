@@ -1369,7 +1369,7 @@ export function createStarterTestSetDraft(
     concurrency: 3,
     flakeRetries: 0,
     traceMode: "compact",
-    budget: { maxUsd: 1.5, maxTokens: 300_000, timeoutMs: 300_000 },
+    budget: { maxUsd: 1.5 },
     modelParams: { maxTokens: 1536 },
     caseTimeoutMs: 60_000,
   };

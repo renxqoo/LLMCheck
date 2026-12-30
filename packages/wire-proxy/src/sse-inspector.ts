@@ -15,6 +15,7 @@ export interface SseInspectorOptions {
 export interface SseInspectionResult {
   readonly stats: WireSseStats;
   readonly frames: WireSseFrame[];
+  readonly lastFrameAtMs?: number;
   readonly maxItlMs?: number;
   readonly avgItlMs?: number;
   readonly p50ItlMs?: number;
@@ -146,6 +147,11 @@ export class SseStreamInspector {
         abortedMidStream: Boolean(options.abortedMidStream),
       },
       frames: this.frames,
+      lastFrameAtMs:
+        this.lastFrameAtMs !== undefined
+          ? Math.round(Math.max(0, this.lastFrameAtMs - this.startedAtMs) * 100) /
+            100
+          : undefined,
       maxItlMs,
       avgItlMs,
       p50ItlMs,

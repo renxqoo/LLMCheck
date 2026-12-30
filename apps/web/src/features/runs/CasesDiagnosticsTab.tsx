@@ -30,9 +30,30 @@ function matchesCaseFilter(status: string, filter: StatusFilterKey): boolean {
   return status === filter;
 }
 
-/** Strips redundant leading "[openai-chat]" or "[gemini-generate/raw]" prefix since Protocol/Driver has its own column. */
-function cleanCaseTitle(title: string, locale: Locale): string {
-  const stripped = title.replace(/^\[[a-z0-9/_-]+\]\s*/i, "").trim();
+const KNOWN_PROTOCOL_PREFIX_RE =
+  /^\[(?:openai-chat|openai-responses|anthropic-messages|gemini-generate)(?:\/[a-z0-9_-]+)?\]\s*/i;
+
+/** Strips redundant leading "[model]" and "[protocol]" / "[protocol/driver]" prefixes since Model and Protocol/Driver are displayed separately, while preserving custom TestSet probe labels. */
+export function cleanCaseTitle(
+  title: string,
+  locale: Locale,
+  model?: string,
+  protocol?: string,
+): string {
+  let stripped = title.trim();
+  if (model) {
+    const modelPrefix = `[${model}]`;
+    if (stripped.toLowerCase().startsWith(modelPrefix.toLowerCase())) {
+      stripped = stripped.slice(modelPrefix.length).trimStart();
+    }
+  }
+  if (protocol) {
+    const escapedProto = protocol.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const protoRe = new RegExp(`^\\[${escapedProto}(?:/[^\\]]+)?\\]\\s*`, "i");
+    stripped = stripped.replace(protoRe, "").trim();
+  } else {
+    stripped = stripped.replace(KNOWN_PROTOCOL_PREFIX_RE, "").trim();
+  }
   return localizeRunText(stripped || title, locale);
 }
 
@@ -75,17 +96,35 @@ function formatThresholdBadge(threshold: string, locale: Locale): string {
 
 interface CasesDiagnosticsTabProps {
   cases: CaseResult[];
+  plannedModels?: readonly string[];
   onCopyError: () => void;
 }
 
 export function CasesDiagnosticsTab({
   cases,
+  plannedModels = [],
   onCopyError,
 }: CasesDiagnosticsTabProps) {
   const { locale, t } = useI18n();
   const [statusFilter, setStatusFilter] = useState<StatusFilterKey>("all");
+  const [modelFilter, setModelFilter] = useState<string>("all");
   const [query, setQuery] = useState("");
   const [showFormulas, setShowFormulas] = useState(false);
+
+  const modelStats = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const model of plannedModels) {
+      if (model && !counts.has(model)) counts.set(model, 0);
+    }
+    for (const c of cases) {
+      counts.set(c.model, (counts.get(c.model) ?? 0) + 1);
+    }
+    return Array.from(counts.entries()).map(([model, count]) => ({
+      model,
+      count,
+    }));
+  }, [cases, plannedModels]);
+  const isMultiModel = modelStats.length > 1;
 
   // Auto-expand up to first 3 failed/warning/flaky cases so issues surface immediately while passing rows stay compact
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => {
@@ -104,16 +143,21 @@ export function CasesDiagnosticsTab({
     return initial;
   });
 
+  const modelScopedCases = useMemo(() => {
+    if (modelFilter === "all") return cases;
+    return cases.filter((c) => c.model === modelFilter);
+  }, [cases, modelFilter]);
+
   const statusCounts = useMemo(() => {
     const counts: Record<StatusFilterKey, number> = {
-      all: cases.length,
+      all: modelScopedCases.length,
       failed: 0,
       warning: 0,
       flaky: 0,
       passed: 0,
       skipped: 0,
     };
-    for (const c of cases) {
+    for (const c of modelScopedCases) {
       if (c.status === "failed" || c.status === "error") {
         counts.failed += 1;
       } else if (c.status === "warning") {
@@ -127,22 +171,25 @@ export function CasesDiagnosticsTab({
       }
     }
     return counts;
-  }, [cases]);
+  }, [modelScopedCases]);
 
   const filteredCases = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return cases.filter((c) => {
+    return modelScopedCases.filter((c) => {
       if (!matchesCaseFilter(c.status, statusFilter)) return false;
       if (!q) return true;
       return (
+        c.model.toLowerCase().includes(q) ||
         c.caseId.toLowerCase().includes(q) ||
         (c.ruleId ?? "").toLowerCase().includes(q) ||
         c.title.toLowerCase().includes(q) ||
         c.protocol.toLowerCase().includes(q) ||
-        cleanCaseTitle(c.title, locale).toLowerCase().includes(q)
+        cleanCaseTitle(c.title, locale, c.model, c.protocol)
+          .toLowerCase()
+          .includes(q)
       );
     });
-  }, [cases, statusFilter, query, locale]);
+  }, [modelScopedCases, statusFilter, query, locale]);
 
   const allExpanded =
     filteredCases.length > 0 &&
@@ -197,6 +244,35 @@ export function CasesDiagnosticsTab({
         )}
       </div>
 
+      {/* Model filter chips when run spans multiple models */}
+      {isMultiModel && (
+        <div
+          className="chip-group mb-sm"
+          role="group"
+          aria-label={t("按模型筛选用例", "Filter cases by model")}
+        >
+          <button
+            type="button"
+            className={`chip ${modelFilter === "all" ? "selected" : ""}`}
+            onClick={() => setModelFilter("all")}
+          >
+            <span>{t("全部模型", "All Models")}</span>
+            <span className="chip-count">{cases.length}</span>
+          </button>
+          {modelStats.map(({ model, count }) => (
+            <button
+              key={model}
+              type="button"
+              className={`chip mono ${modelFilter === model ? "selected" : ""}${count === 0 ? " chip-zero" : ""}`}
+              onClick={() => setModelFilter(model)}
+            >
+              <span>{model}</span>
+              <span className="chip-count">{count}</span>
+            </button>
+          ))}
+        </div>
+      )}
+
       {/* Filter chips + optional search when >= 6 cases */}
       <div className="row-between row-wrap gap-sm mb-md">
         <div className="chip-group m-0">
@@ -223,7 +299,10 @@ export function CasesDiagnosticsTab({
               type="search"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder={t("筛选规则、用例或协议…", "Filter rule or case…")}
+              placeholder={t(
+                "筛选模型、规则、用例或协议…",
+                "Filter model, rule or case…",
+              )}
               aria-label={t("筛选用例", "Filter cases")}
             />
             <span className="input-search-icon">
@@ -246,10 +325,15 @@ export function CasesDiagnosticsTab({
 
         {filteredCases.length === 0 ? (
           <div className="case-empty">
-            {t(
-              "当前筛选条件下暂无用例记录。",
-              "No cases match the selected filter.",
-            )}
+            {modelFilter !== "all" && modelScopedCases.length === 0
+              ? t(
+                  `模型 ${modelFilter} 未执行任何用例（任务可能已提前中止）。`,
+                  `No cases executed for model ${modelFilter} (the run may have stopped early).`,
+                )
+              : t(
+                  "当前筛选条件下暂无用例记录。",
+                  "No cases match the selected filter.",
+                )}
           </div>
         ) : (
           filteredCases.map((c) => {
@@ -260,7 +344,12 @@ export function CasesDiagnosticsTab({
             const fullProtocol = formatProtocolLabel(c.protocol, locale);
             const ttftMs = c.waterfall?.ttftMs ?? c.ttftMs;
             const tone = toneForStatus(c.status);
-            const displayTitle = cleanCaseTitle(c.title, locale);
+            const displayTitle = cleanCaseTitle(
+              c.title,
+              locale,
+              c.model,
+              c.protocol,
+            );
             const passedAsserts = c.assertions.filter((a) => a.passed).length;
             const totalAsserts = c.assertions.length;
             const failedAsserts = totalAsserts - passedAsserts;
@@ -296,6 +385,11 @@ export function CasesDiagnosticsTab({
                         {displayTitle}
                       </div>
                       <div className="case-id-sub mono">
+                        {isMultiModel && (
+                          <span className="case-model-code" title={c.model}>
+                            {c.model}
+                          </span>
+                        )}
                         {c.ruleId && (
                           <span className="case-rule-code">{c.ruleId}</span>
                         )}

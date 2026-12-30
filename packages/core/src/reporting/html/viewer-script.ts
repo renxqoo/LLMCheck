@@ -172,7 +172,12 @@ function renderAll() {
   const d = BUNDLE.detail;
   const s = d.scorecard;
   const testedOverall = s.grade !== "N/A";
-  const tone = !testedOverall ? "warn" : s.overall >= 85 ? "ok" : s.overall >= 65 ? "warn" : "fail";
+  const isEarlyStop = d.status === "failed" || d.status === "budget_exceeded" || d.status === "cancelled" || d.status === "aborted_on_restart";
+  const tone = d.status === "failed"
+    ? "fail"
+    : (d.status === "budget_exceeded" || d.status === "cancelled" || d.status === "aborted_on_restart")
+      ? "warn"
+      : !testedOverall ? "warn" : s.overall >= 85 ? "ok" : s.overall >= 65 ? "warn" : "fail";
   const created = d.createdAt ? new Date(d.createdAt).toLocaleString(LOCALE === "zh" ? "zh-CN" : "en-US") : "—";
   const passPct = d.caseTotal > 0 ? Math.round((d.casePassed / d.caseTotal) * 100) : 0;
 
@@ -222,18 +227,34 @@ function renderAll() {
     .map((x) => x.name);
 
   // Section 1: Executive Summary
-  const execTitle = !testedOverall
-    ? (LOCALE === "zh" ? "本次任务未产生完整评分（已取消或用例被跳过）" : "Run did not produce a complete score (cancelled or skipped)")
-    : s.overall >= 85
-      ? (LOCALE === "zh" ? "验收通过：通道整体表现稳定合规" : "Audit Passed: Endpoint meets quality & compliance bar")
-      : s.overall >= 65
-        ? (LOCALE === "zh" ? "存在风险项：建议排查警告与失败用例后再上线" : "Caution: Resolve warnings and failures before production rollout")
-        : failingDimNames.length > 0
-          ? (LOCALE === "zh" ? "验收不通过：" + failingDimNames.join("、") + "未达标" : "Audit Failed: " + failingDimNames.join(", ") + " below quality bar")
-          : (LOCALE === "zh" ? "验收不通过：存在未通过的关键用例或门禁项" : "Audit Failed: Quality gate or critical case failed");
+  const execTitle = d.status === "budget_exceeded"
+    ? (LOCALE === "zh" ? "预算熔断：任务达到上限后提前中止" : "Budget Limit Reached: Run stopped before completion")
+    : (d.status === "cancelled" || d.status === "aborted_on_restart")
+      ? (LOCALE === "zh" ? "任务已中途取消：仅完成部分检测" : "Run Cancelled: Only partial checks completed")
+      : d.status === "failed"
+        ? (LOCALE === "zh" ? "任务异常中止：部分或全部检测未完成" : "Run Terminated Early: Audit did not finish cleanly")
+        : !testedOverall
+          ? (LOCALE === "zh" ? "本次任务未产生完整评分（已取消或用例被跳过）" : "Run did not produce a complete score (cancelled or skipped)")
+          : s.overall >= 85
+            ? (LOCALE === "zh" ? "验收通过：通道整体表现稳定合规" : "Audit Passed: Endpoint meets quality & compliance bar")
+            : s.overall >= 65
+              ? (LOCALE === "zh" ? "存在风险项：建议排查警告与失败用例后再上线" : "Caution: Resolve warnings and failures before production rollout")
+              : failingDimNames.length > 0
+                ? (LOCALE === "zh" ? "验收不通过：" + failingDimNames.join("、") + "未达标" : "Audit Failed: " + failingDimNames.join(", ") + " below quality bar")
+                : (LOCALE === "zh" ? "验收不通过：存在未通过的关键用例或门禁项" : "Audit Failed: Quality gate or critical case failed");
+  const executedCount = Array.isArray(d.cases) ? d.cases.length : d.caseTotal;
+  const execPrefixZh = isEarlyStop && executedCount < d.caseTotal
+    ? "计划 " + d.caseTotal + " 项、实际执行 " + executedCount + " 项用例"
+    : "共执行 " + d.caseTotal + " 项用例";
+  const execPrefixEn = isEarlyStop && executedCount < d.caseTotal
+    ? "Executed " + executedCount + "/" + d.caseTotal + " planned case(s)"
+    : "Executed " + d.caseTotal + " case(s)";
   const execDesc = LOCALE === "zh"
-    ? "共执行 " + d.caseTotal + " 项用例（通过 " + d.casePassed + " 项、警告 " + d.caseWarned + " 项、失败 " + d.caseFailed + " 项、波动 " + d.caseFlaky + " 项），累计消耗 " + (d.totalInputTokens + d.totalOutputTokens).toLocaleString() + " token，估算费用 $" + d.estimatedCostUsd.toFixed(4) + "。"
-    : "Executed " + d.caseTotal + " case(s) (" + d.casePassed + " passed, " + d.caseWarned + " warned, " + d.caseFailed + " failed, " + d.caseFlaky + " flaky) across " + (d.totalInputTokens + d.totalOutputTokens).toLocaleString() + " tokens ($" + d.estimatedCostUsd.toFixed(4) + " est.).";
+    ? execPrefixZh + "（通过 " + d.casePassed + " 项、警告 " + d.caseWarned + " 项、失败 " + d.caseFailed + " 项、波动 " + d.caseFlaky + " 项），累计消耗 " + (d.totalInputTokens + d.totalOutputTokens).toLocaleString() + " token，估算费用 $" + d.estimatedCostUsd.toFixed(4) + "。"
+    : execPrefixEn + " (" + d.casePassed + " passed, " + d.caseWarned + " warned, " + d.caseFailed + " failed, " + d.caseFlaky + " flaky) across " + (d.totalInputTokens + d.totalOutputTokens).toLocaleString() + " tokens ($" + d.estimatedCostUsd.toFixed(4) + " est.).";
+  const errorLineHtml = d.errorMessage
+    ? '<p class="mono" style="margin-top:6px"><b>' + (LOCALE === "zh" ? "中止原因：" : "Termination Reason: ") + '</b>' + esc(d.errorMessage) + '</p>'
+    : '';
 
   const ttftVal = d.ttftDistribution && d.ttftDistribution.count > 0
     ? (d.ttftDistribution.p50Ms ?? "—") + " / " + (d.ttftDistribution.p95Ms ?? "—") + "ms"
@@ -249,7 +270,7 @@ function renderAll() {
 
   document.getElementById("sec-exec").innerHTML =
     '<div class="sec-head"><h2 class="sec-title"><span class="sec-num">01</span>' + esc(t.secExec) + '</h2></div>' +
-    '<div class="exec-callout ' + tone + '"><div class="exec-callout-title">' + esc(execTitle) + '</div><p>' + esc(execDesc) + '</p></div>' +
+    '<div class="exec-callout ' + tone + '"><div class="exec-callout-title">' + esc(execTitle) + '</div><p>' + esc(execDesc) + '</p>' + errorLineHtml + '</div>' +
     '<div class="kpi-grid">' +
       '<div class="kpi-card"><div class="kpi-k">' + esc(t.kpiOverall) + '</div><div class="kpi-v">' + (testedOverall ? esc(s.overall) + '/100' : '—') + '</div><div class="kpi-sub">' + esc(d.casePassed) + '/' + esc(d.caseTotal) + ' ' + esc(t.passedOf) + '</div></div>' +
       '<div class="kpi-card"><div class="kpi-k">' + esc(t.kpiLatency) + '</div><div class="kpi-v">' + esc(ttftVal) + '</div><div class="kpi-sub">' + (d.ttftDistribution?.count ? 'n=' + d.ttftDistribution.count + ' · P99 ' + (d.ttftDistribution.p99Ms ?? '—') + 'ms' : '—') + '</div></div>' +
@@ -291,7 +312,7 @@ function renderAll() {
     }).join("");
     evalHtml =
       '<div class="sub-panel" style="margin-top:14px">' +
-        '<div class="dim-row" style="margin-bottom:8px"><div><b>' + (LOCALE === "zh" ? "自定义测试集评估结论" : "Custom TestSet Evaluation") + '</b> <span class="pill mono">' + esc(ev.testSetName || d.testSetName || "") + (ev.testSetVersion ? ' v' + esc(ev.testSetVersion) : '') + '</span></div><div><span class="pill ' + evTone + '">' + esc(ev.verdictLabel || ev.verdict) + '</span> <b class="mono" style="margin-left:8px">' + esc(ev.customScore) + '/100</b></div></div>' +
+        '<div class="dim-row" style="margin-bottom:8px"><div><b>' + (LOCALE === "zh" ? "自定义测试集评估结论" : "Custom TestSet Evaluation") + '</b> <span class="pill mono">' + esc(ev.testSetName || d.testSetName || "") + (ev.testSetVersion ? ' v' + esc(ev.testSetVersion) : '') + '</span></div><div><span class="pill ' + evTone + '">' + esc(ev.verdictLabel || ev.verdict) + '</span> <b class="mono" style="margin-left:8px">' + ((ev.ruleResults || []).length > 0 ? (LOCALE === "zh" ? "规则达标分 " : "Rule Score ") : "") + esc(ev.customScore) + '/100</b></div></div>' +
         '<p class="muted" style="margin:0 0 10px">' + esc(ev.summary || "") + '</p>' +
         (evRows ? '<div class="table-wrap"><table><thead><tr><th>' + (LOCALE === "zh" ? "规则" : "Rule") + '</th><th>' + (LOCALE === "zh" ? "实测值" : "Observed") + '</th><th>' + (LOCALE === "zh" ? "目标" : "Target") + '</th><th>' + (LOCALE === "zh" ? "状态" : "Status") + '</th><th>' + (LOCALE === "zh" ? "说明" : "Message") + '</th></tr></thead><tbody>' + evRows + '</tbody></table></div>' : '') +
       '</div>';

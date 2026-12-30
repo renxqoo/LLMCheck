@@ -120,10 +120,16 @@ export function formatRunHuman(data: unknown): string {
   const budgetLimit = asNumber(s.budgetLimitUsd) ?? 0;
   const gatePassed = asBoolean(s.gatePassed);
 
+  const errorMsg =
+    typeof s.errorMessage === "string" && s.errorMessage.trim()
+      ? s.errorMessage.replace(/[\r\n]+/g, " ")
+      : undefined;
+
   const lines = [
     `LLMCheck Audit — ${asString(s.targetName, "unknown")} (${asString(s.id, "unknown")})`,
     "================================================================",
     `Status : ${asString(s.status, "unknown").toUpperCase()}   Grade: ${asString(sc.grade, "N/A")} (${asNumber(sc.overall) ?? 0}/100)   Gate: ${gatePassed ? "PASS" : "FAIL"}`,
+    ...(errorMsg ? [`Error  : ${errorMsg}`] : []),
     `Rubric : ${asString(s.rubricId, "relay-production")}@${asString(s.rubricVersion, "1.0.0")}   Trace: ${asString(s.traceMode, "compact")}`,
     `Cost   : $${estimatedCost.toFixed(4)} / $${budgetLimit.toFixed(2)}   Tokens: ${asNumber(s.totalInputTokens) ?? 0} in / ${asNumber(s.totalOutputTokens) ?? 0} out`,
     `Cases  : ${asNumber(s.casePassed) ?? 0} passed, ${asNumber(s.caseFlaky) ?? 0} flaky, ${asNumber(s.caseWarned) ?? 0} warned, ${asNumber(s.caseFailed) ?? 0} failed (total ${asNumber(s.caseTotal) ?? 0})`,

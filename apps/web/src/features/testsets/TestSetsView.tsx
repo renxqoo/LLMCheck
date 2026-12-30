@@ -1969,10 +1969,8 @@ export function TestSetsView({
                                   defaults: {
                                     ...prev.definition.defaults,
                                     budget: {
-                                      ...(prev.definition.defaults.budget ?? {
-                                        maxTokens: 300_000,
-                                        timeoutMs: 300_000,
-                                      }),
+                                      ...(prev.definition.defaults.budget ??
+                                        {}),
                                       maxUsd: Math.max(
                                         0.01,
                                         Number(e.target.value) || 1.5,

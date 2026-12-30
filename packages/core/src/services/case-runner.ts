@@ -260,6 +260,38 @@ function maxDefined(
   return round2(Math.max(...valid));
 }
 
+function p95Defined(
+  values: readonly (number | undefined)[],
+): number | undefined {
+  const valid = values
+    .filter((v): v is number => v !== undefined && Number.isFinite(v) && v >= 0)
+    .sort((a, b) => a - b);
+  if (valid.length === 0) return undefined;
+  const idx = Math.min(
+    valid.length - 1,
+    Math.max(0, Math.ceil(0.95 * valid.length) - 1),
+  );
+  return round2(valid[idx]!);
+}
+
+function extractWireItlSamples(wires: readonly WireExchange[]): number[] {
+  const samples: number[] = [];
+  for (const w of wires) {
+    let seenFirst = false;
+    for (const fr of w.sseFrames ?? []) {
+      if (fr.isComment) continue;
+      if (!seenFirst) {
+        seenFirst = true;
+        continue;
+      }
+      if (Number.isFinite(fr.deltaMs) && fr.deltaMs >= 0) {
+        samples.push(fr.deltaMs);
+      }
+    }
+  }
+  return samples;
+}
+
 /**
  * Synthesizes an aggregated LatencyWaterfall from captured HTTP 2xx wire exchanges
  * for multi-request suites (e.g. `long-task`, `fingerprint`) that do not return a
@@ -284,7 +316,11 @@ function synthesizeWaterfallFromWires(
   const maxItlMs = maxDefined(okWires.map((w) => w.timings.maxItlMs));
   const itlAvgMs = avgDefined(okWires.map((w) => w.timings.avgItlMs));
   const itlP50Ms = avgDefined(okWires.map((w) => w.timings.p50ItlMs));
-  const itlP95Ms = maxDefined(okWires.map((w) => w.timings.p95ItlMs));
+  const wireItlSamples = extractWireItlSamples(okWires);
+  const itlP95Ms =
+    wireItlSamples.length > 0
+      ? p95Defined(wireItlSamples)
+      : p95Defined(okWires.map((w) => w.timings.p95ItlMs));
   const stallCount = okWires.reduce(
     (sum, w) => sum + (w.sseStats?.stallCount ?? 0),
     0,
@@ -532,6 +568,7 @@ export async function executeSingleCase(
   const dynamicKnownSecrets: string[] = [...knownSecrets];
   let attempts = 0;
   let hadPriorFailure = false;
+  let currentAttemptWireStart = 0;
 
   const resolveJudgeEndpoint = async (
     ref: AiJudgeRef,
@@ -640,6 +677,7 @@ export async function executeSingleCase(
       const attemptStarted = performance.now();
       const charge = budgetGuard.beginAttempt(def.model, def.protocol);
       const wiresBeforeAttempt = caseWires.length;
+      currentAttemptWireStart = wiresBeforeAttempt;
       if (
         def.suiteId === "long-task" &&
         (def.driver === "codex-sdk" || def.driver === "claude-agent-sdk")
@@ -666,6 +704,7 @@ export async function executeSingleCase(
           sandboxesDir,
           plan: input,
           rubric,
+          timeoutMs: def.timeoutMs,
           driverRegistry,
           fingerprintRegistry,
           signal: abortController.signal,
@@ -899,15 +938,62 @@ export async function executeSingleCase(
       : err instanceof LLMCheckError
         ? err.code
         : "CASE_EXECUTION_ERROR";
-    const lastWire = caseWires[caseWires.length - 1];
+    const isHealthyCompletedWire = (w: WireExchange): boolean =>
+      !w.error &&
+      w.statusCode !== undefined &&
+      w.statusCode >= 200 &&
+      w.statusCode < 300 &&
+      !w.sseStats?.abortedByClient &&
+      !w.sseStats?.abortedMidStream &&
+      (!w.sseStats?.isEventStream || w.sseStats.hasDoneSentinel);
+
+    const beforeWaitCount = caseWires.length;
+    const prevLatest =
+      beforeWaitCount > currentAttemptWireStart
+        ? caseWires[beforeWaitCount - 1]
+        : undefined;
+    if (
+      !interruptedByRunAbort &&
+      (beforeWaitCount <= currentAttemptWireStart ||
+        (prevLatest !== undefined && isHealthyCompletedWire(prevLatest)))
+    ) {
+      try {
+        await once(captured, "wire", { signal: AbortSignal.timeout(300) });
+      } catch {
+        // No proxy wire finalized within 300ms (e.g. error occurred before sending a request)
+      }
+    }
+    const candidateWire =
+      caseWires.length > currentAttemptWireStart
+        ? caseWires[caseWires.length - 1]
+        : undefined;
+    const failingWire =
+      candidateWire &&
+      (!isHealthyCompletedWire(candidateWire) ||
+        caseWires.length > beforeWaitCount)
+        ? candidateWire
+        : undefined;
     const resolvedRuleId = findCatalogRuleForCase(def.caseId)?.ruleId;
     const diag = !interruptedByRunAbort
       ? diagnoseResponseIssue({
           protocol: def.protocol,
-          wire: lastWire,
+          wire: failingWire,
           networkError: message,
         })
       : undefined;
+    const partialWaterfall =
+      !interruptedByRunAbort &&
+      failingWire?.statusCode !== undefined &&
+      failingWire.statusCode >= 200 &&
+      failingWire.statusCode < 300 &&
+      (failingWire.sseStats?.frameCount ?? failingWire.sseFrames.length) > 0
+        ? synthesizeWaterfallFromWires(
+            [failingWire],
+            failingWire.timings.totalMs,
+            extractUsageFromWires([failingWire]),
+            def.protocol,
+          )
+        : undefined;
 
     return redactUnknownValue(
       {
@@ -925,6 +1011,12 @@ export async function executeSingleCase(
         attempts: Math.max(1, attempts),
         ruleId: resolvedRuleId,
         durationMs,
+        ...(partialWaterfall
+          ? {
+              waterfall: partialWaterfall,
+              maxItlMs: partialWaterfall.maxItlMs,
+            }
+          : {}),
         assertions: [
           {
             id: "execution",
@@ -932,7 +1024,7 @@ export async function executeSingleCase(
             name: "Case execution completed",
             passed: interruptedByRunAbort,
             severity: interruptedByRunAbort ? "info" : "error",
-            reproCurl: lastWire?.reproCurl,
+            reproCurl: failingWire?.reproCurl,
             message: interruptedByRunAbort
               ? `Interrupted (${code}): ${message}`
               : message,
@@ -942,8 +1034,8 @@ export async function executeSingleCase(
           ? [
               {
                 ...diag,
-                linkedWireId: lastWire?.id,
-                reproCurl: lastWire?.reproCurl,
+                linkedWireId: failingWire?.id,
+                reproCurl: failingWire?.reproCurl,
               },
             ]
           : [],
@@ -954,7 +1046,7 @@ export async function executeSingleCase(
           ...(def.tags && def.tags.length > 0 ? { tags: [...def.tags] } : {}),
         },
         wireIds: caseWireIds,
-        reproCurl: lastWire?.reproCurl,
+        reproCurl: failingWire?.reproCurl,
         error: { code, message },
         createdAt: new Date().toISOString(),
       },

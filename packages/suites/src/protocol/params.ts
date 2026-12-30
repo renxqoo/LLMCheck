@@ -340,7 +340,7 @@ export function buildNativeAdvancedFeaturesCase(params: {
           maxTokens: ctx.plan.modelParams?.maxTokens ?? 512,
           temperature: ctx.plan.modelParams?.temperature,
         },
-        { timeoutMs: 45_000 },
+        { timeoutMs: ctx.timeoutMs ?? 45_000 },
       );
 
       const gzipStreamOk = Boolean(
