@@ -117,6 +117,8 @@ export function extractEvaluationMetrics(params: {
   let totalCacheRead = 0;
   let verifiedCacheRead = 0;
   let totalCacheCreate = 0;
+  let hasFakeCacheAnomaly = false;
+  let hasUsageAudit = false;
   const cacheSpeedups: number[] = [];
   const inputDrifts: number[] = [];
   const outputDrifts: number[] = [];
@@ -157,6 +159,8 @@ export function extractEvaluationMetrics(params: {
     const fakeCache = Boolean(
       c.usageAudit?.anomalies?.some((a) => /fake|fabricated.*cache/i.test(a)),
     );
+    if (c.usageAudit) hasUsageAudit = true;
+    if (fakeCache) hasFakeCacheAnomaly = true;
     if (c.usage) {
       totalInput += effectiveInputTokens(c.usage, c.protocol);
       const cacheRead = Math.max(0, c.usage.cacheReadInputTokens ?? 0);
@@ -205,19 +209,21 @@ export function extractEvaluationMetrics(params: {
   const isGlobal = !hasActiveScope(scope);
   const econ = isGlobal ? params.summaryMetrics?.economics : undefined;
 
+  const verifiedHitRatePct =
+    verifiedCacheRead > 0 && totalInput > 0
+      ? Math.min(100, Math.round((verifiedCacheRead / totalInput) * 1000) / 10)
+      : 0;
   const cacheHitRatePct =
     totalInput > 0
-      ? Math.min(100, Math.round((totalCacheRead / totalInput) * 1000) / 10)
+      ? verifiedHitRatePct
       : isGlobal
         ? econ?.cacheHitRatePct
         : undefined;
   const cacheSpeedupRatio =
     mean(cacheSpeedups) ??
-    (isGlobal && verifiedCacheRead > 0 ? econ?.cacheSpeedupRatio : undefined);
-  const verifiedHitRatePct =
-    verifiedCacheRead > 0 && totalInput > 0
-      ? Math.min(100, Math.round((verifiedCacheRead / totalInput) * 1000) / 10)
-      : 0;
+    (isGlobal && verifiedCacheRead > 0 && !hasFakeCacheAnomaly && !hasUsageAudit
+      ? econ?.cacheSpeedupRatio
+      : undefined);
   const cacheSavingsPct =
     totalInput > 0
       ? Math.min(90, Math.round(verifiedHitRatePct * 0.9 * 10) / 10)
@@ -503,7 +509,13 @@ export function evaluateTestSetStandard(params: {
       const w = hasPositiveWeight ? r.weight : 1;
       weightedTotal += w;
       if (r.status === "pass") weightedEarned += w * 100;
-      else if (r.status === "warn") weightedEarned += w * 60;
+      else if (
+        r.status === "warn" &&
+        r.observedValue !== undefined &&
+        r.observedValue !== null
+      ) {
+        weightedEarned += w * 60;
+      }
     }
     customScore =
       weightedTotal > 0 ? Math.round(weightedEarned / weightedTotal) : 100;

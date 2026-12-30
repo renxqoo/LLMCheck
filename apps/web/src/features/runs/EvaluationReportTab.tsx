@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from "react";
-import type { EvaluationReport } from "@llmcheck/spec";
+import type { EvaluationReport, Scorecard } from "@llmcheck/spec";
 import {
   dedupeAssertionMessage,
   formatStatus,
@@ -33,6 +33,7 @@ import {
 
 interface EvaluationReportTabProps {
   evaluation: EvaluationReport;
+  scorecard?: Scorecard;
 }
 
 function toneForRuleStatus(
@@ -52,7 +53,10 @@ function toneForVerdict(
   return "err";
 }
 
-export function EvaluationReportTab({ evaluation }: EvaluationReportTabProps) {
+export function EvaluationReportTab({
+  evaluation,
+  scorecard,
+}: EvaluationReportTabProps) {
   const { locale, t } = useI18n();
   const [metricCategory, setMetricCategory] = useState<
     "all" | MetricSnapshotCategory
@@ -111,18 +115,26 @@ export function EvaluationReportTab({ evaluation }: EvaluationReportTabProps) {
         <div className="row gap-md text-sm">
           <div>
             <span className="muted">
-              {evaluation.ruleResults.length > 0
+              {evaluation.ruleResults.some(
+                (r) => r.status !== "skipped" && r.severity !== "info",
+              )
                 ? t("规则达标分", "Rule Score")
                 : t("自定义得分", "Score")}
               :{" "}
             </span>
             <strong className="mono">{evaluation.customScore}/100</strong>
           </div>
-          {typeof evaluation.metrics["scorecard.overall"] === "number" && (
+          {((scorecard && scorecard.grade !== "N/A") ||
+            (!scorecard &&
+              typeof evaluation.metrics["scorecard.overall"] === "number" &&
+              evaluation.metrics["scorecard.overall"] > 0)) && (
             <div>
-              <span className="muted">{t("基础评分卡", "Baseline")}: </span>
+              <span className="muted">{t("基础评分卡", "Scorecard")}: </span>
               <strong className="mono">
-                {evaluation.metrics["scorecard.overall"]}/100
+                {scorecard
+                  ? scorecard.overall
+                  : evaluation.metrics["scorecard.overall"]}
+                /100
               </strong>
             </div>
           )}

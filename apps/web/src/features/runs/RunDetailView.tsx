@@ -1086,7 +1086,10 @@ export function RunDetailView({
                 </div>
 
                 {section === "evaluation" && detail.evaluation && (
-                  <EvaluationReportTab evaluation={detail.evaluation} />
+                  <EvaluationReportTab
+                    evaluation={detail.evaluation}
+                    scorecard={detail.scorecard}
+                  />
                 )}
 
                 {section === "cases" && (

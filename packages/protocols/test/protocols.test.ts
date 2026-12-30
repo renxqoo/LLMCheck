@@ -599,6 +599,187 @@ describe("@llmcheck/protocols", () => {
     });
     expect(fakeWf.fakeStreamingDetected).toBe(true);
 
+    // Single reasoning-summary frame + tiny 3-char visible answer ("S24") must NOT trigger fake streaming
+    const reasoningShortAnswerWf = computeLatencyWaterfall({
+      protocol: "openai-chat",
+      ttfbMs: 5925,
+      ttftMs: 5926,
+      totalMs: 7485,
+      usage: { inputTokens: 6041, outputTokens: 60, reasoningTokens: 58 },
+      frames: [
+        {
+          seq: 0,
+          receivedAtMs: 5926,
+          deltaMs: 5926,
+          byteLength: 120,
+          data: JSON.stringify({
+            choices: [{ delta: { content: "", role: "assistant" } }],
+          }),
+          isComment: false,
+        },
+        {
+          seq: 1,
+          receivedAtMs: 7165,
+          deltaMs: 1239,
+          byteLength: 320,
+          data: JSON.stringify({
+            choices: [
+              {
+                delta: {
+                  reasoning_content:
+                    "**Identified rule twenty-five**\nRetrieved subsystem S24 from rule twenty-five because the text explicitly defines it as the component enforcing deterministic wire logging and strict validation.",
+                },
+              },
+            ],
+          }),
+          isComment: false,
+        },
+        {
+          seq: 2,
+          receivedAtMs: 7165,
+          deltaMs: 0,
+          byteLength: 90,
+          data: JSON.stringify({
+            choices: [{ delta: { content: "S24" } }],
+          }),
+          isComment: false,
+        },
+      ],
+      outputTextLength: 196,
+    });
+    expect(reasoningShortAnswerWf.fakeStreamingDetected).toBe(false);
+
+    // Reasoning-only single-frame chunk (0 visible chars) must NOT trigger fake streaming
+    const reasoningOnlyChunkWf = computeLatencyWaterfall({
+      protocol: "openai-chat",
+      ttfbMs: 1900,
+      ttftMs: 1900,
+      totalMs: 2000,
+      usage: { inputTokens: 100, outputTokens: 60, reasoningTokens: 60 },
+      frames: [
+        {
+          seq: 0,
+          receivedAtMs: 1900,
+          deltaMs: 1900,
+          byteLength: 300,
+          data: JSON.stringify({
+            choices: [{ delta: { reasoning_content: "T".repeat(250) } }],
+          }),
+          isComment: false,
+        },
+      ],
+      outputTextLength: 250,
+    });
+    expect(reasoningOnlyChunkWf.fakeStreamingDetected).toBe(false);
+
+    // Gemini mixed chunk (long thought + 3-char visible answer) must NOT trigger fake streaming
+    const geminiMixedShortWf = computeLatencyWaterfall({
+      protocol: "gemini-generate",
+      ttfbMs: 1900,
+      ttftMs: 1900,
+      totalMs: 2000,
+      usage: { inputTokens: 100, outputTokens: 50, reasoningTokens: 48 },
+      frames: [
+        {
+          seq: 0,
+          receivedAtMs: 1900,
+          deltaMs: 1900,
+          byteLength: 300,
+          data: JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    { thought: true, text: "R".repeat(200) },
+                    { text: "S24" },
+                  ],
+                },
+              },
+            ],
+          }),
+          isComment: false,
+        },
+      ],
+      outputTextLength: 203,
+    });
+    expect(geminiMixedShortWf.fakeStreamingDetected).toBe(false);
+
+    // True buffered thinking model (1 reasoning frame + 1 buffered 200-char visible frame near totalMs) MUST still trigger fake streaming
+    const bufferedThinkingWf = computeLatencyWaterfall({
+      protocol: "openai-chat",
+      ttfbMs: 4900,
+      ttftMs: 4900,
+      totalMs: 5000,
+      usage: { inputTokens: 100, outputTokens: 120, reasoningTokens: 40 },
+      frames: [
+        {
+          seq: 0,
+          receivedAtMs: 4900,
+          deltaMs: 4900,
+          byteLength: 200,
+          data: JSON.stringify({
+            choices: [{ delta: { reasoning_content: "T".repeat(150) } }],
+          }),
+          isComment: false,
+        },
+        {
+          seq: 1,
+          receivedAtMs: 4920,
+          deltaMs: 20,
+          byteLength: 260,
+          data: JSON.stringify({
+            choices: [{ delta: { content: "A".repeat(200) } }],
+          }),
+          isComment: false,
+        },
+      ],
+      outputTextLength: 350,
+    });
+    expect(bufferedThinkingWf.fakeStreamingDetected).toBe(true);
+
+    // Multi-frame reasoning stream (3+ frames) + 1 visible frame near totalMs is NOT buffered fake streaming
+    const streamedThinkingWf = computeLatencyWaterfall({
+      protocol: "openai-chat",
+      ttfbMs: 4500,
+      ttftMs: 4500,
+      totalMs: 5000,
+      usage: { inputTokens: 100, outputTokens: 120, reasoningTokens: 40 },
+      frames: [
+        {
+          seq: 0,
+          receivedAtMs: 4500,
+          deltaMs: 4500,
+          byteLength: 80,
+          data: JSON.stringify({
+            choices: [{ delta: { reasoning_content: "step 1" } }],
+          }),
+          isComment: false,
+        },
+        {
+          seq: 1,
+          receivedAtMs: 4700,
+          deltaMs: 200,
+          byteLength: 80,
+          data: JSON.stringify({
+            choices: [{ delta: { reasoning_content: "step 2" } }],
+          }),
+          isComment: false,
+        },
+        {
+          seq: 2,
+          receivedAtMs: 4950,
+          deltaMs: 250,
+          byteLength: 240,
+          data: JSON.stringify({
+            choices: [{ delta: { content: "A".repeat(150) } }],
+          }),
+          isComment: false,
+        },
+      ],
+      outputTextLength: 162,
+    });
+    expect(streamedThinkingWf.fakeStreamingDetected).toBe(false);
+
     const dist = computeLatencyDistribution([10, 20, 30, 40, 100]);
     expect(dist.minMs).toBe(10);
     expect(dist.p50Ms).toBe(30);
@@ -1227,6 +1408,7 @@ describe("@llmcheck/protocols", () => {
       protocol: "openai-chat",
       wire: {
         ...baseWire,
+        sseStats: { ...baseWire.sseStats, frameCount: 1 },
         sseFrames: [
           {
             seq: 0,
@@ -1257,6 +1439,34 @@ describe("@llmcheck/protocols", () => {
     expect(noFirstToken?.stage).toBe("stream_first_token");
     expect(noFirstToken?.category).toBe("GATEWAY_IDLE_TIMEOUT");
 
+    // Compact 500-frame truncated active stream with uncapped timings.lastFrameAtMs stays CLIENT_BUDGET_OR_ABORT
+    const compactTruncated = diagnoseResponseIssue({
+      protocol: "openai-chat",
+      wire: {
+        ...baseWire,
+        timings: { ...baseWire.timings, lastFrameAtMs: 43_500 },
+        sseStats: { ...baseWire.sseStats, frameCount: 800 },
+        // Only early frame stored (simulating 500-frame compact cap)
+        sseFrames: [
+          {
+            seq: 0,
+            receivedAtMs: 5156,
+            deltaMs: 5156,
+            data: JSON.stringify({
+              choices: [{ delta: { reasoning_content: "Early thought..." } }],
+            }),
+            isComment: false,
+            byteLength: 80,
+          },
+        ],
+      },
+      networkError: "Request timeout",
+    });
+    expect(compactTruncated?.stage).toBe("stream_mid_body");
+    expect(compactTruncated?.category).toBe("CLIENT_BUDGET_OR_ABORT");
+    expect(compactTruncated?.owner).toBe("client_config");
+    expect(compactTruncated?.evidence.reasoningOnly).toBe(false);
+
     // No HTTP headers at all -> original http_headers gateway timeout
     const preHeaderTimeout = diagnoseResponseIssue({
       protocol: "openai-chat",
@@ -1273,6 +1483,7 @@ describe("@llmcheck/protocols", () => {
       "gemini-4-argon",
       "gemini-4-helium",
       "gemini-helium",
+      "google/gemini-4-argon",
     ]) {
       const p = getModelPricing(flashModel);
       expect(p.inputPerMillionUsd).toBe(0.15);
@@ -1284,6 +1495,8 @@ describe("@llmcheck/protocols", () => {
       "gemini-4-hydrogen",
       "gemini-4-neon",
       "gemini-5-next",
+      "google/gemini-5-next",
+      "models/gemini-exp-1206",
     ]) {
       const p = getModelPricing(proModel);
       expect(p.inputPerMillionUsd).toBe(1.25);

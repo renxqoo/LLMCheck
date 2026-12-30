@@ -36,10 +36,10 @@ export function formatReportMarkdown(
     `- **${zh ? "报告编号" : "Run ID"}**: \`${detail.id}\``,
     ...(detail.testSetName
       ? [
-          `- **${zh ? "自定义测试集" : "Custom TestSet"}**: \`${detail.testSetName}@v${detail.testSetVersion ?? 1}\`${detail.evaluation ? ` | **${zh ? "达标结论" : "Verdict"}**: **${detail.evaluation.verdictLabel} (${detail.evaluation.ruleResults.length > 0 ? (zh ? `规则达标分 ${detail.evaluation.customScore}/100` : `Rule Score ${detail.evaluation.customScore}/100`) : `${detail.evaluation.customScore}/100`})**` : ""}`,
+          `- **${zh ? "自定义测试集" : "Custom TestSet"}**: \`${detail.testSetName}@v${detail.testSetVersion ?? 1}\`${detail.evaluation ? ` | **${zh ? "达标结论" : "Verdict"}**: **${detail.evaluation.verdictLabel} (${detail.evaluation.ruleResults.some((r) => r.status !== "skipped" && r.severity !== "info") ? (zh ? `规则达标分 ${detail.evaluation.customScore}/100` : `Rule Score ${detail.evaluation.customScore}/100`) : `${detail.evaluation.customScore}/100`})**` : ""}`,
         ]
       : []),
-    `- **${zh ? "任务状态" : "Status"}**: \`${reportStatusLabel(detail.status, locale)}\` | **${zh ? "综合评级" : "Grade"}**: **${s.grade} (${s.overall}/100)** | **${zh ? "质量门禁" : "Gate"}**: ${gateText}`,
+    `- **${zh ? "任务状态" : "Status"}**: \`${reportStatusLabel(detail.status, locale)}\` | **${zh ? "基础评分卡 / 评级" : "Scorecard / Grade"}**: **${s.grade} (${s.overall}/100)** | **${zh ? "质量门禁" : "Gate"}**: ${gateText}`,
     ...(detail.errorMessage
       ? [
           `- **${zh ? "中止/异常原因" : "Termination Reason"}**: ${detail.errorMessage.replace(/[\r\n]+/g, " ")}${detail.status !== "completed" && detail.cases.length < detail.caseTotal ? ` (${detail.cases.length}/${detail.caseTotal} ${zh ? "已执行" : "executed"})` : ""}`,
@@ -75,10 +75,13 @@ export function formatReportMarkdown(
 
   if (detail.evaluation && detail.evaluation.ruleResults.length > 0) {
     const ev = detail.evaluation;
+    const hasEvaluatedRules = ev.ruleResults.some(
+      (r) => r.status !== "skipped" && r.severity !== "info",
+    );
     lines.push(
       zh ? "## 自定义测试集判定规则明细" : "## Custom TestSet Evaluation Rules",
       "",
-      `- **${zh ? "结论" : "Verdict"}**: **${ev.verdictLabel}** (${ev.customScore}/100) — ${ev.summary}`,
+      `- **${zh ? "结论" : "Verdict"}**: **${ev.verdictLabel}** (${hasEvaluatedRules ? (zh ? `规则达标分 ${ev.customScore}/100` : `Rule Score ${ev.customScore}/100`) : `${ev.customScore}/100`}) — ${ev.summary}`,
       ...(ev.baselineName
         ? [`- **${zh ? "对比基线" : "Baseline"}**: \`${ev.baselineName}\``]
         : []),
@@ -163,10 +166,13 @@ export function formatReportMarkdown(
           ? `- **成本与吞吐**：有效输出单价 \\$${e.effectiveUsdPer1MOutput ?? "-"}/百万 token | 输出速度 ${e.avgDecodeTps ?? e.avgE2eTps ?? "-"} token/秒 | Prefill ${e.avgPrefillTps ?? "-"} | TPOT ${e.avgTpotMs ?? "-"}ms | 性价比 ${e.tpsPerUsd ?? "-"} TPS/\\$`
           : `- **Economics**: Effective \\$${e.effectiveUsdPer1MOutput ?? "-"}/1M output tok | Avg Decode TPS=${e.avgDecodeTps ?? e.avgE2eTps ?? "-"} | Prefill=${e.avgPrefillTps ?? "-"} | TPOT=${e.avgTpotMs ?? "-"}ms | TPS/\\$=${e.tpsPerUsd ?? "-"}`,
       );
+      const hasFakeCache = detail.cases.some((c) =>
+        c.usageAudit?.anomalies?.some((a) => /fake|fabricated.*cache/i.test(a)),
+      );
       lines.push(
         zh
-          ? `- **KV 缓存效率**：命中率 ${e.cacheHitRatePct !== undefined ? `${e.cacheHitRatePct}%` : "0%"} | 缓存命中读 ${(e.totalCacheReadTokens ?? 0).toLocaleString()} | 缓存写入 ${(e.totalCacheCreationTokens ?? 0).toLocaleString()} | 估算缓存节省 ${e.cacheSavingsPct ?? 0}%${e.cacheSpeedupRatio ? ` | 冷热加速 ${e.cacheSpeedupRatio}x` : ""}`
-          : `- **KV Cache**: Hit Rate=${e.cacheHitRatePct !== undefined ? `${e.cacheHitRatePct}%` : "0%"} | Cache Read=${(e.totalCacheReadTokens ?? 0).toLocaleString()} | Cache Write=${(e.totalCacheCreationTokens ?? 0).toLocaleString()} | Cache Savings=${e.cacheSavingsPct ?? 0}%${e.cacheSpeedupRatio ? ` | Speedup=${e.cacheSpeedupRatio}x` : ""}`,
+          ? `- **KV 缓存效率**：有效命中率 ${e.cacheHitRatePct !== undefined ? `${e.cacheHitRatePct}%` : "0%"}${hasFakeCache ? "（含疑似伪缓存）" : ""} | 缓存上报读 ${(e.totalCacheReadTokens ?? 0).toLocaleString()} | 缓存写入 ${(e.totalCacheCreationTokens ?? 0).toLocaleString()} | 估算缓存节省 ${e.cacheSavingsPct ?? 0}%${e.cacheSpeedupRatio ? ` | 冷热加速 ${e.cacheSpeedupRatio}x` : ""}`
+          : `- **KV Cache**: Effective Hit Rate=${e.cacheHitRatePct !== undefined ? `${e.cacheHitRatePct}%` : "0%"}${hasFakeCache ? " (suspected fake cache)" : ""} | Reported Cache Read=${(e.totalCacheReadTokens ?? 0).toLocaleString()} | Cache Write=${(e.totalCacheCreationTokens ?? 0).toLocaleString()} | Cache Savings=${e.cacheSavingsPct ?? 0}%${e.cacheSpeedupRatio ? ` | Speedup=${e.cacheSpeedupRatio}x` : ""}`,
       );
     }
     lines.push("");

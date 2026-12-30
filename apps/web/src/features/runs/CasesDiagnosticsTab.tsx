@@ -453,8 +453,15 @@ export function CasesDiagnosticsTab({
                         </div>
                         <div className="case-tok-sub">
                           {kv.cacheRead > 0 ? (
-                            <span className="kv-hit-inline">
-                              KV {kv.cacheHitRatePct ?? 0}%
+                            <span
+                              className={`kv-hit-inline${kv.fakeCacheSuspected ? " is-fake" : ""}`}
+                            >
+                              {kv.fakeCacheSuspected
+                                ? t(
+                                    `伪KV ${kv.cacheHitRatePct ?? 0}%`,
+                                    `Fake KV ${kv.cacheHitRatePct ?? 0}%`,
+                                  )
+                                : `KV ${kv.cacheHitRatePct ?? 0}%`}
                             </span>
                           ) : kv.reasoningTokens > 0 ? (
                             <span>
@@ -543,8 +550,13 @@ export function CasesDiagnosticsTab({
                           </span>
                         )}
                         {kv.cacheRead > 0 && (
-                          <span className="kv-hit-inline mono">
-                            · {t("KV 缓存读", "KV read")}{" "}
+                          <span
+                            className={`kv-hit-inline mono${kv.fakeCacheSuspected ? " is-fake" : ""}`}
+                          >
+                            ·{" "}
+                            {kv.fakeCacheSuspected
+                              ? t("疑似伪缓存读", "Fake KV read")
+                              : t("KV 缓存读", "KV read")}{" "}
                             {kv.cacheRead.toLocaleString()} (
                             {kv.cacheHitRatePct ?? 0}%)
                           </span>

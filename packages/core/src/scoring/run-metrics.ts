@@ -146,13 +146,6 @@ export function computeRunSummaryMetrics(
     budgetSnap.totalInputTokens - judgeInputTokens,
   );
   const totalInput = Math.max(totalEffectiveInput, candidateBudgetInput);
-  const cacheHitRatePct =
-    totalCacheReadTokens > 0 && totalInput > 0
-      ? Math.min(
-          100,
-          Math.round((totalCacheReadTokens / totalInput) * 1000) / 10,
-        )
-      : undefined;
   const verifiedHitRatePct =
     verifiedCacheReadTokens > 0 && totalInput > 0
       ? Math.min(
@@ -160,6 +153,12 @@ export function computeRunSummaryMetrics(
           Math.round((verifiedCacheReadTokens / totalInput) * 1000) / 10,
         )
       : 0;
+  const cacheHitRatePct =
+    verifiedCacheReadTokens > 0 && totalInput > 0
+      ? verifiedHitRatePct
+      : totalCacheReadTokens > 0 && totalInput > 0
+        ? 0
+        : undefined;
   const cacheSavingsPct =
     verifiedHitRatePct > 0
       ? Math.min(90, Math.round(verifiedHitRatePct * 0.9 * 10) / 10)

@@ -202,11 +202,20 @@ export function RunSummaryStrip({
           }
           value={kvValue}
           tone={
-            m.cacheHitRatePct !== undefined && m.cacheHitRatePct >= 20
-              ? "ok"
-              : undefined
+            m.fakeCacheSuspected
+              ? "err"
+              : m.cacheHitRatePct !== undefined && m.cacheHitRatePct >= 20
+                ? "ok"
+                : undefined
           }
-          sub={kvSub}
+          sub={
+            m.fakeCacheSuspected
+              ? t(
+                  `疑似伪缓存 · 省 ${m.cacheSavingsPct ?? 0}% · 报读 ${m.totalCacheReadTokens.toLocaleString()}`,
+                  `Suspected fake · Save ${m.cacheSavingsPct ?? 0}% · read ${m.totalCacheReadTokens.toLocaleString()}`,
+                )
+              : kvSub
+          }
         />
         <HealthTile
           label={<MetricTerm term="TPS" label={tpsLabel} />}

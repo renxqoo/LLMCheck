@@ -638,6 +638,7 @@ function classifyGeminiStreamFrame(
   let hasReasoning = false;
   let hasVisible = false;
   let outputChars = 0;
+  let visibleChars = 0;
   for (const rawPart of parts) {
     const part = asRecord(rawPart);
     if (!part) continue;
@@ -653,10 +654,17 @@ function classifyGeminiStreamFrame(
       part.functionCall
     ) {
       hasVisible = true;
-      outputChars += typeof part.text === "string" ? part.text.length : 10;
+      const len = typeof part.text === "string" ? part.text.length : 10;
+      outputChars += len;
+      visibleChars += len;
     }
   }
-  return { hasReasoning, hasVisible, outputChars };
+  return {
+    hasReasoning,
+    hasVisible,
+    outputChars,
+    ...(hasReasoning && hasVisible ? { visibleChars } : {}),
+  };
 }
 
 function parseGeminiWireUsage(

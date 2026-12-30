@@ -1616,15 +1616,23 @@ test("prompt_cache injects unique session nonce, catches fabricated Turn-1 cache
       };
       const sys = body.messages.find((m) => m.role === "system")?.content ?? "";
       seenSystemPrefixes.push(sys.slice(0, 80));
-      const turn = (turnCountByModel.get(body.model) ?? 0) + 1;
-      turnCountByModel.set(body.model, turn);
+      const sessionKey = `${body.model}::${sys.slice(0, 80)}`;
+      const turn = (turnCountByModel.get(sessionKey) ?? 0) + 1;
+      turnCountByModel.set(sessionKey, turn);
 
-      // Simulate 3 models in one run:
+      // Simulate 4 models in one run:
       // 1) fake-turn1: claims 4200 cached tokens on brand-new cold Turn 1 (even with faster Turn 2)
-      // 2) genuine: cold Turn 1 (0 cached, 40ms), warm Turn 2/3 (4200 cached, 5ms)
-      // 3) nocache: 0 cached on all 3 turns
+      // 2) fake-turn1-err: claims 4200 cached tokens on Turn 1, then Turn 2/3 return HTTP 500
+      // 3) genuine: cold Turn 1 (0 cached, 40ms), warm Turn 2/3 (4200 cached, 5ms)
+      // 4) nocache: 0 cached on all 3 turns
+      if (body.model === "fake-turn1-err" && turn > 1) {
+        return Response.json(
+          { error: { message: "upstream 500" } },
+          { status: 500 },
+        );
+      }
       let cachedTokens = 0;
-      if (body.model === "fake-turn1") {
+      if (body.model === "fake-turn1" || body.model === "fake-turn1-err") {
         cachedTokens = 4200;
         await Bun.sleep(turn === 1 ? 45 : 8);
       } else if (body.model === "genuine") {
@@ -1703,7 +1711,7 @@ test("prompt_cache injects unique session nonce, catches fabricated Turn-1 cache
       RunPlanInputSchema.parse({
         baseUrl: `http://127.0.0.1:${server.port}`,
         apiKey: "sk-test",
-        models: ["fake-turn1", "genuine", "nocache"],
+        models: ["fake-turn1", "fake-turn1-err", "genuine", "nocache"],
         testSetName: ts.name,
       }),
     );
@@ -1711,9 +1719,9 @@ test("prompt_cache injects unique session nonce, catches fabricated Turn-1 cache
     const detail = engine.getRun(handle.runId)!;
 
     // Each model received a unique [SESSION ...] prefix that stayed identical across its 3 turns
-    expect(seenSystemPrefixes).toHaveLength(9);
+    expect(seenSystemPrefixes).toHaveLength(12);
     const pFake = seenSystemPrefixes.slice(0, 3);
-    const pGenuine = seenSystemPrefixes.slice(3, 6);
+    const pGenuine = seenSystemPrefixes.slice(6, 9);
     expect(pFake[0]).toMatch(
       /SYSTEM SPECIFICATION ARCHIVE \[SESSION [a-f0-9]{16}\]:/,
     );
@@ -1722,6 +1730,7 @@ test("prompt_cache injects unique session nonce, catches fabricated Turn-1 cache
     expect(pGenuine[0]).not.toBe(pFake[0]);
 
     const fakeCase = detail.cases.find((c) => c.model === "fake-turn1")!;
+    const fakeErrCase = detail.cases.find((c) => c.model === "fake-turn1-err")!;
     const genuineCase = detail.cases.find((c) => c.model === "genuine")!;
     const noCacheCase = detail.cases.find((c) => c.model === "nocache")!;
 
@@ -1735,17 +1744,154 @@ test("prompt_cache injects unique session nonce, catches fabricated Turn-1 cache
     expect(fakeCase.usageAudit?.cacheSpeedupRatio).toBeUndefined();
     expect(fakeCase.usageAudit?.anomalies.length).toBeGreaterThan(0);
 
+    // fake-turn1-err MUST still catch Turn-1 fabricated cache even when Turn 2/3 fail with 500
+    expect(fakeErrCase.status).toBe("failed");
+    expect(
+      fakeErrCase.assertions.find((a) => a.id === "cache_cold_turn_clean")
+        ?.passed,
+    ).toBe(false);
+    expect(fakeErrCase.usageAudit?.anomalies.length).toBeGreaterThan(0);
+
     // genuine passes cleanly; nocache warns
     expect(genuineCase.status).toBe("passed");
     expect(noCacheCase.status).toBe("warning");
 
-    // Global cacheSavingsPct excludes fake-turn1 (only genuine's 8400 verified cached out of 39600 total input => 21.2% * 0.9 = 19.1%)
-    expect(summary.economics?.cacheSavingsPct).toBe(19.1);
-    expect(detail.evaluation?.metrics["cache.savingsPct"]).toBe(19.1);
+    // Global cacheHitRatePct & cacheSavingsPct exclude both fake-turn1 and fake-turn1-err:
+    // verified cached = 8400, total input = 13200 (fake) + 4400 (fake-err t1) + 13200 (genuine) + 13200 (nocache) = 44000 => 19.1% hit, 19.1% * 0.9 = 17.2% savings
+    expect(summary.economics?.cacheHitRatePct).toBe(19.1);
+    expect(detail.evaluation?.metrics["cache.hitRatePct"]).toBe(19.1);
+    expect(summary.economics?.cacheSavingsPct).toBe(17.2);
+    expect(detail.evaluation?.metrics["cache.savingsPct"]).toBe(17.2);
     expect(
       (summary.economics?.cacheSavingsPct ?? 100) <=
         (summary.economics?.cacheHitRatePct ?? 0),
     ).toBe(true);
+
+    // Pure fake-cache single-model run must yield 0% verified cacheHitRatePct (failing Cache Hit Rate >= 40%)
+    // and missing cache.speedupRatio (warn) must NOT earn free 60% partial credit
+    const fakeOnlyTs = engine.createTestSet(
+      TestSetCreateInputSchema.parse({
+        name: "fake-cache-bar-check",
+        title: "Fake Cache Bar Check",
+        definition: {
+          defaults: {
+            protocols: ["openai-chat"],
+            drivers: ["raw"],
+            concurrency: 1,
+            flakeRetries: 0,
+            caseTimeoutMs: 10_000,
+          },
+          probes: [
+            {
+              id: "prompt-cache",
+              suite: "usage",
+              includeRules: ["LC-USAGE-002"],
+              required: true,
+              weight: 100,
+            },
+          ],
+          standard: {
+            rules: [
+              {
+                id: "r-hit",
+                field: "cache.hitRatePct",
+                op: ">=",
+                target: 40,
+                severity: "hard_fail",
+                missingPolicy: "fail",
+                weight: 50,
+              },
+              {
+                id: "r-speedup",
+                field: "cache.speedupRatio",
+                op: ">=",
+                target: 1.1,
+                severity: "warn",
+                missingPolicy: "warn",
+                weight: 50,
+              },
+            ],
+          },
+        },
+      }),
+    );
+    const fakeOnlyHandle = await engine.startRun(
+      RunPlanInputSchema.parse({
+        baseUrl: `http://127.0.0.1:${server.port}`,
+        apiKey: "sk-test",
+        models: ["fake-turn1"],
+        testSetName: fakeOnlyTs.name,
+      }),
+    );
+    const fakeOnlySummary = await fakeOnlyHandle.done;
+    const fakeOnlyDetail = engine.getRun(fakeOnlyHandle.runId)!;
+    expect(fakeOnlySummary.economics?.cacheHitRatePct).toBe(0);
+    expect(fakeOnlySummary.economics?.cacheSavingsPct).toBe(0);
+    expect(fakeOnlySummary.economics?.totalCacheReadTokens).toBe(12600);
+    expect(fakeOnlyDetail.evaluation?.metrics["cache.hitRatePct"]).toBe(0);
+    expect(
+      fakeOnlyDetail.evaluation?.ruleResults.find((r) => r.ruleId === "r-hit")
+        ?.status,
+    ).toBe("fail");
+    expect(
+      fakeOnlyDetail.evaluation?.ruleResults.find(
+        (r) => r.ruleId === "r-speedup",
+      )?.status,
+    ).toBe("warn");
+    // Missing warn metric earns 0 pts (not 60% partial credit), so 0/2 passed -> 0/100
+    expect(fakeOnlyDetail.evaluation?.customScore).toBe(0);
+
+    // Observed (non-missing) warn rule below target still earns 60% partial credit
+    const observedWarnTs = engine.createTestSet(
+      TestSetCreateInputSchema.parse({
+        name: "observed-warn-partial-credit",
+        title: "Observed Warn Partial Credit",
+        definition: {
+          defaults: {
+            protocols: ["openai-chat"],
+            drivers: ["raw"],
+            concurrency: 1,
+            flakeRetries: 0,
+            caseTimeoutMs: 10_000,
+          },
+          probes: [
+            {
+              id: "prompt-cache",
+              suite: "usage",
+              includeRules: ["LC-USAGE-002"],
+              required: false,
+              weight: 100,
+            },
+          ],
+          standard: {
+            rules: [
+              {
+                id: "r-hit-warn",
+                field: "cache.hitRatePct",
+                op: ">=",
+                target: 99,
+                severity: "warn",
+                missingPolicy: "warn",
+                weight: 100,
+              },
+            ],
+          },
+        },
+      }),
+    );
+    const obsWarnHandle = await engine.startRun(
+      RunPlanInputSchema.parse({
+        baseUrl: `http://127.0.0.1:${server.port}`,
+        apiKey: "sk-test",
+        models: ["genuine"],
+        testSetName: observedWarnTs.name,
+      }),
+    );
+    await obsWarnHandle.done;
+    const obsWarnDetail = engine.getRun(obsWarnHandle.runId)!;
+    expect(obsWarnDetail.evaluation?.ruleResults[0]?.status).toBe("warn");
+    expect(obsWarnDetail.evaluation?.ruleResults[0]?.observedValue).toBe(63.6);
+    expect(obsWarnDetail.evaluation?.customScore).toBe(60);
   } finally {
     await engine.dispose();
     server.stop(true);
@@ -1857,6 +2003,115 @@ test("TestSet caseTimeoutMs propagates to built-in streaming probe and classifie
     expect(streamCase.maxItlMs).toBeDefined();
     expect(detail.evaluation?.metrics["stream.maxItlMs"]).toBe(
       streamCase.maxItlMs,
+    );
+  } finally {
+    await engine.dispose();
+    server.stop(true);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("multi-request prompt_cache Turn-2 mid-stream timeout diagnoses Turn-2 wire rather than completed Turn-1 wire", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "llmcheck-multireq-timeout-"));
+  let reqNum = 0;
+
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(req) {
+      const url = new URL(req.url);
+      if (url.pathname !== "/v1/chat/completions") {
+        return new Response("Not found", { status: 404 });
+      }
+      reqNum += 1;
+      if (reqNum === 1) {
+        const sse = [
+          `data: ${JSON.stringify({ id: "t1", object: "chat.completion.chunk", model: "multi-timeout", choices: [{ index: 0, delta: { content: "S9" }, finish_reason: null }] })}`,
+          `data: ${JSON.stringify({ id: "t1", object: "chat.completion.chunk", model: "multi-timeout", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}`,
+          `data: ${JSON.stringify({ id: "t1", object: "chat.completion.chunk", model: "multi-timeout", choices: [], usage: { prompt_tokens: 4400, completion_tokens: 2, total_tokens: 4402 } })}`,
+          "data: [DONE]",
+        ].join("\n\n");
+        return new Response(`${sse}\n\n`, {
+          headers: { "content-type": "text/event-stream" },
+        });
+      }
+      const enc = new TextEncoder();
+      let timer: ReturnType<typeof setInterval> | undefined;
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          const tick = () => {
+            try {
+              controller.enqueue(
+                enc.encode(
+                  `data: ${JSON.stringify({ id: "t2", object: "chat.completion.chunk", model: "multi-timeout", choices: [{ index: 0, delta: { reasoning_content: "thinking " }, finish_reason: null }] })}\n\n`,
+                ),
+              );
+            } catch {
+              if (timer) clearInterval(timer);
+            }
+          };
+          tick();
+          timer = setInterval(tick, 120);
+        },
+        cancel() {
+          if (timer) clearInterval(timer);
+        },
+      });
+      return new Response(stream, {
+        headers: { "content-type": "text/event-stream" },
+      });
+    },
+  });
+
+  const engine = new RelayAuditEngine({
+    storeOptions: { dataDir: dir, dbPath: join(dir, "state.db") },
+  });
+
+  try {
+    const ts = engine.createTestSet(
+      TestSetCreateInputSchema.parse({
+        name: "multireq-timeout-bar",
+        title: "Multi-Req Timeout Bar",
+        definition: {
+          defaults: {
+            protocols: ["openai-chat"],
+            drivers: ["raw"],
+            concurrency: 1,
+            flakeRetries: 0,
+            caseTimeoutMs: 700,
+          },
+          probes: [
+            {
+              id: "prompt-cache",
+              suite: "usage",
+              includeRules: ["LC-USAGE-002"],
+              required: true,
+              weight: 100,
+            },
+          ],
+          standard: { rules: [] },
+        },
+      }),
+    );
+
+    const handle = await engine.startRun(
+      RunPlanInputSchema.parse({
+        baseUrl: `http://127.0.0.1:${server.port}`,
+        apiKey: "sk-test",
+        models: ["multi-timeout"],
+        testSetName: ts.name,
+      }),
+    );
+    await handle.done;
+    const detail = engine.getRun(handle.runId)!;
+    const c = detail.cases[0]!;
+    expect(c.status).toBe("error");
+    expect(c.diagnostics[0]?.stage).toBe("stream_mid_body");
+    expect(c.diagnostics[0]?.category).toBe("CLIENT_BUDGET_OR_ABORT");
+    expect(c.diagnostics[0]?.owner).toBe("client_config");
+    expect(c.wireIds.length).toBeGreaterThanOrEqual(2);
+    expect(c.diagnostics[0]?.linkedWireId).toBe(
+      c.wireIds[c.wireIds.length - 1],
     );
   } finally {
     await engine.dispose();

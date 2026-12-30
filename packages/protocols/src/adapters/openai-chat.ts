@@ -594,10 +594,13 @@ function classifyChatStreamFrame(
   const content = typeof delta.content === "string" ? delta.content : "";
   const hasTool =
     Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0;
+  const hasReasoning = reasoning.length > 0;
+  const hasVisible = content.length > 0 || hasTool;
   return {
-    hasReasoning: reasoning.length > 0,
-    hasVisible: content.length > 0 || hasTool,
+    hasReasoning,
+    hasVisible,
     outputChars: reasoning.length + content.length,
+    ...(hasReasoning && hasVisible ? { visibleChars: content.length } : {}),
   };
 }
 

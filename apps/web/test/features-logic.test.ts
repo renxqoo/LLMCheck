@@ -2466,6 +2466,19 @@ describe("TestSets UX helpers: localization, type-aware operators, readiness & v
             weight: 30,
             message: "failed",
           },
+          {
+            ruleId: "r-info-note",
+            label: "info check",
+            field: "cases.total",
+            op: ">=",
+            target: 1,
+            observedValue: 3,
+            passed: true,
+            status: "pass",
+            severity: "info",
+            weight: 0,
+            message: "passed info",
+          },
         ],
         summary: "不达标（拦截） (0/100) · 0/2 rules passed",
       },
@@ -2598,16 +2611,134 @@ describe("TestSets UX helpers: localization, type-aware operators, readiness & v
         sseFrames: frameDeltas,
         createdAt: "2026-12-30T07:15:00Z",
       },
+      // AI judge wire must be excluded from audited model ITL P95
+      {
+        id: "wire_judge_1",
+        runId: mixedDetail.id,
+        caseId: "protocol.openai-chat.streaming@slow::judge",
+        protocol: "openai-chat",
+        traceMode: "compact",
+        method: "POST",
+        urlRedacted: "https://judge.example.com/v1/chat/completions",
+        requestHeaders: {},
+        requestBodyPreview: "",
+        requestBodyTruncated: false,
+        requestByteLength: 100,
+        statusCode: 200,
+        responseHeaders: { "content-type": "text/event-stream" },
+        responseBodyPreview: "",
+        responseBodyTruncated: false,
+        responseByteLength: 200,
+        timings: {
+          startedAtMs: 0,
+          completedAtMs: 30_000,
+          totalMs: 30_000,
+          chunkCount: 3,
+          ttfbMs: 500,
+          ttftMs: 500,
+          p95ItlMs: 19_000,
+          maxItlMs: 19_000,
+        },
+        sseStats: {
+          isEventStream: true,
+          frameCount: 3,
+          commentCount: 0,
+          hasDoneSentinel: true,
+          utf8ReplacementCount: 0,
+          invalidJsonFrames: 0,
+          stallCount: 2,
+          totalStallMs: 29_000,
+          abortedByClient: false,
+          abortedMidStream: false,
+        },
+        sseFrames: [
+          {
+            seq: 0,
+            receivedAtMs: 500,
+            deltaMs: 500,
+            data: JSON.stringify({ choices: [{ delta: { content: "j" } }] }),
+            isComment: false,
+            byteLength: 40,
+          },
+          {
+            seq: 1,
+            receivedAtMs: 19_500,
+            deltaMs: 19_000,
+            data: JSON.stringify({ choices: [{ delta: { content: "k" } }] }),
+            isComment: false,
+            byteLength: 40,
+          },
+          {
+            seq: 2,
+            receivedAtMs: 30_000,
+            deltaMs: 10_500,
+            data: "[DONE]",
+            isComment: false,
+            byteLength: 6,
+          },
+        ],
+        createdAt: "2026-12-30T07:15:05Z",
+      },
     ];
 
     const enrichedMixed = computeEnrichedRunMetrics(mixedDetail, mixedWires);
     expect(enrichedMixed.fakeCacheSuspected).toBe(true);
     // Only genuine's 8000 / 30000 = 26.7% verified hit rate => 26.7 * 0.9 = 24.0% savings (not stale 86.9%)
+    expect(enrichedMixed.cacheHitRatePct).toBe(26.7);
     expect(enrichedMixed.cacheSavingsPct).toBe(24);
     expect(enrichedMixed.cacheSpeedupRatio).toBe(2);
-    // True frame-level P95 across 20 intervals (19×50ms + 1×12150ms) = 50ms, while maxItlMs preserves 12150ms
+    expect(enrichedMixed.protocolBreakdown[0]?.cacheHitRatePct).toBe(26.7);
+    // Per-case KV summary flags fake cache so UI renders red badge instead of green KV pill
+    expect(computeCaseKvSummary(mixedDetail.cases[0]!).fakeCacheSuspected).toBe(
+      false,
+    );
+    expect(computeCaseKvSummary(mixedDetail.cases[1]!).fakeCacheSuspected).toBe(
+      true,
+    );
+    // Pure-fake run recomputes cacheHitRatePct = 0 even when persisted detail.economics holds stale non-zero hitRate
+    const pureFakeDetail: RunDetail = {
+      ...mixedDetail,
+      cases: [mixedDetail.cases[1]!],
+      totalInputTokens: 10_000,
+      economics: {
+        ...mixedDetail.economics!,
+        totalInputTokens: 10_000,
+        totalCacheReadTokens: 8_000,
+        cacheHitRatePct: 80,
+        cacheSavingsPct: 0,
+      },
+    };
+    const enrichedPureFake = computeEnrichedRunMetrics(pureFakeDetail, []);
+    expect(enrichedPureFake.fakeCacheSuspected).toBe(true);
+    expect(enrichedPureFake.cacheHitRatePct).toBe(0);
+    expect(enrichedPureFake.cacheSavingsPct).toBe(0);
+    expect(enrichedPureFake.protocolBreakdown[0]?.cacheHitRatePct).toBe(0);
+    // True frame-level P95 across 20 intervals (19×50ms + 1×12150ms) = 50ms, excluding ::judge wire
     expect(enrichedMixed.itlP95Ms).toBe(50);
     expect(enrichedMixed.maxItlMs).toBe(12_150);
+
+    // Compact 500-frame truncated wire (frameCount > sseFrames.length) must preserve uncapped case/wire p95ItlMs
+    const truncatedMixed = computeEnrichedRunMetrics(mixedDetail, [
+      {
+        ...mixedWires[0]!,
+        sseStats: { ...mixedWires[0]!.sseStats!, frameCount: 600 },
+      },
+    ]);
+    expect(truncatedMixed.itlP95Ms).toBe(12_150);
+
+    // AI Judge input tokens in detail.totalInputTokens must not dilute audited cacheSavingsPct
+    const judgeRunDetail: RunDetail = {
+      ...mixedDetail,
+      totalInputTokens: 60_000, // 30_000 audited + 30_000 judge
+      economics: {
+        ...mixedDetail.economics!,
+        judgeCostUsd: 0.05,
+        totalInputTokens: 30_000,
+      },
+    };
+    expect(
+      computeEnrichedRunMetrics(judgeRunDetail, mixedWires).cacheSavingsPct,
+    ).toBe(24);
 
     const mixedFindings = buildRunDiagnosticHighlights(
       mixedDetail,
@@ -2623,6 +2754,10 @@ describe("TestSets UX helpers: localization, type-aware operators, readiness & v
     });
     expect(mixedHtml).toContain("规则达标分");
     expect(mixedHtml).toContain("基础评分 54/100");
+    // Passing info rule must NOT be counted in 0/2 evaluated rules
     expect(mixedHtml).toContain("0/2 规则");
+    expect(mixedHtml).not.toContain("1/2 规则");
+    // Fake cache pills must render as fail ("疑似伪缓存"), not pass
+    expect(mixedHtml).toContain("疑似伪缓存");
   });
 });

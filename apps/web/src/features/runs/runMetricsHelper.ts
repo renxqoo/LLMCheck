@@ -45,7 +45,9 @@ function percentile(sorted: readonly number[], p: number): number {
   return round(sorted[idx]!, 2);
 }
 
-function extractWireItlSamples(wires: readonly WireExchange[]): number[] {
+function extractCompleteWireItlSamples(
+  wires: readonly WireExchange[],
+): number[] | undefined {
   const samples: number[] = [];
   for (const w of wires) {
     if (
@@ -55,8 +57,13 @@ function extractWireItlSamples(wires: readonly WireExchange[]): number[] {
     ) {
       continue;
     }
+    const frames = w.sseFrames ?? [];
+    if (w.sseStats && w.sseStats.frameCount > frames.length) {
+      // Compact 500-frame truncation dropped later frames; fall back to exact uncapped p95ItlMs
+      return undefined;
+    }
     let seenFirst = false;
-    for (const fr of w.sseFrames ?? []) {
+    for (const fr of frames) {
       if (fr.isComment) continue;
       if (!seenFirst) {
         seenFirst = true;
@@ -184,6 +191,7 @@ export interface CaseKvSummary {
   reasoningSharePct?: number;
   speedupRatio?: number;
   cacheSavingsPct?: number;
+  fakeCacheSuspected: boolean;
 }
 
 export function computeCaseKvSummary(c: CaseResult): CaseKvSummary {
@@ -224,6 +232,7 @@ export function computeCaseKvSummary(c: CaseResult): CaseKvSummary {
     reasoningSharePct,
     speedupRatio,
     cacheSavingsPct,
+    fakeCacheSuspected: fakeCache,
   };
 }
 
@@ -252,11 +261,18 @@ export function resolveCaseWaterfall(
   const maxItlMs = maxDefined(matching.map((w) => w.timings.maxItlMs));
   const itlAvgMs = avgDefined(matching.map((w) => w.timings.avgItlMs));
   const itlP50Ms = avgDefined(matching.map((w) => w.timings.p50ItlMs));
-  const wireItlSamples = extractWireItlSamples(matching);
+  const singleWireP95 =
+    matching.length === 1 ? matching[0]!.timings.p95ItlMs : undefined;
+  const wireItlSamples =
+    singleWireP95 === undefined
+      ? extractCompleteWireItlSamples(matching)
+      : undefined;
   const itlP95Ms =
-    wireItlSamples.length > 0
-      ? p95Defined(wireItlSamples)
-      : p95Defined(matching.map((w) => w.timings.p95ItlMs));
+    singleWireP95 !== undefined
+      ? round(singleWireP95, 2)
+      : wireItlSamples && wireItlSamples.length > 0
+        ? p95Defined(wireItlSamples)
+        : p95Defined(matching.map((w) => w.timings.p95ItlMs));
   const stallCount = matching.reduce(
     (sum, w) => sum + (w.sseStats?.stallCount ?? 0),
     0,
@@ -408,6 +424,7 @@ export function computeEnrichedRunMetrics(
       latencies: number[];
       effIn: number;
       cacheRead: number;
+      verifiedCacheRead: number;
     }
   >();
 
@@ -485,10 +502,14 @@ export function computeEnrichedRunMetrics(
       latencies: [],
       effIn: 0,
       cacheRead: 0,
+      verifiedCacheRead: 0,
     };
     bucket.total += 1;
     bucket.effIn += kv.effectiveInput;
     bucket.cacheRead += kv.cacheRead;
+    if (!caseFakeCache) {
+      bucket.verifiedCacheRead += kv.cacheRead;
+    }
     if (c.status === "passed") {
       bucket.passed += 1;
       bucket.latencies.push(c.durationMs);
@@ -520,18 +541,30 @@ export function computeEnrichedRunMetrics(
   const avgPrefillTps =
     detail.economics?.avgPrefillTps ?? avgDefined(prefillTpsList, 2);
   const avgTpotMs = detail.economics?.avgTpotMs ?? avgDefined(tpotList, 2);
-  const frameItlSamples = extractWireItlSamples(wires);
+  const caseIdSet = new Set(detail.cases.map((c) => c.caseId));
+  const hasRetriedCases = detail.cases.some((c) => (c.attempts ?? 1) > 1);
+  const auditedWires = wires.filter(
+    (w) => !w.caseId.endsWith("::judge") && caseIdSet.has(w.caseId),
+  );
+  const frameItlSamples = !hasRetriedCases
+    ? extractCompleteWireItlSamples(auditedWires)
+    : undefined;
   const itlP95Ms =
-    frameItlSamples.length > 0
+    frameItlSamples && frameItlSamples.length > 0
       ? p95Defined(frameItlSamples)
       : p95Defined(itlP95List);
   const maxItlMs = maxDefined(maxItlList, 2);
 
-  const totalInputTokens = Math.max(
-    detail.economics?.totalInputTokens ?? 0,
-    detail.totalInputTokens,
-    totalEffIn,
+  const hasJudgeCost = Boolean(
+    detail.economics?.judgeCostUsd && detail.economics.judgeCostUsd > 0,
   );
+  const totalInputTokens = hasJudgeCost
+    ? Math.max(detail.economics?.totalInputTokens ?? 0, totalEffIn)
+    : Math.max(
+        detail.economics?.totalInputTokens ?? 0,
+        detail.totalInputTokens,
+        totalEffIn,
+      );
   const totalOutputTokens = Math.max(
     detail.economics?.validOutputTokens ?? 0,
     detail.totalOutputTokens,
@@ -566,15 +599,20 @@ export function computeEnrichedRunMetrics(
       ? round(primaryTps / effectiveUsdPer1MOutput, 2)
       : undefined);
 
-  const cacheHitRatePct =
-    detail.economics?.cacheHitRatePct ??
-    (totalCacheReadTokens > 0 && totalInputTokens > 0
-      ? Math.min(100, round((totalCacheReadTokens / totalInputTokens) * 100, 1))
-      : undefined);
   const verifiedHitRatePct =
     verifiedCacheRead > 0 && totalInputTokens > 0
       ? Math.min(100, round((verifiedCacheRead / totalInputTokens) * 100, 1))
       : 0;
+  const computedCacheHitRatePct =
+    verifiedCacheRead > 0 && totalInputTokens > 0
+      ? verifiedHitRatePct
+      : totalCacheReadTokens > 0 && totalInputTokens > 0
+        ? 0
+        : undefined;
+  const cacheHitRatePct =
+    detail.cases.length > 0 && totalInputTokens > 0
+      ? computedCacheHitRatePct
+      : (detail.economics?.cacheHitRatePct ?? computedCacheHitRatePct);
   const computedCacheSavingsPct =
     verifiedHitRatePct > 0
       ? Math.min(90, round(verifiedHitRatePct * 0.9, 1))
@@ -610,9 +648,11 @@ export function computeEnrichedRunMetrics(
     latencyMs: avgDefined(b.latencies, 1),
     cacheReadTokens: b.cacheRead > 0 ? b.cacheRead : undefined,
     cacheHitRatePct:
-      b.cacheRead > 0 && b.effIn > 0
-        ? Math.min(100, round((b.cacheRead / b.effIn) * 100, 1))
-        : undefined,
+      b.verifiedCacheRead > 0 && b.effIn > 0
+        ? Math.min(100, round((b.verifiedCacheRead / b.effIn) * 100, 1))
+        : b.cacheRead > 0 && b.effIn > 0
+          ? 0
+          : undefined,
   }));
 
   return {

@@ -178,6 +178,18 @@ describe("ProtocolAdapterRegistry & protocol utilities", () => {
         }),
       }),
     ).toEqual({ hasReasoning: false, hasVisible: true, outputChars: 2 });
+    expect(
+      chat.classifyStreamFrame({
+        data: JSON.stringify({
+          choices: [{ delta: { reasoning_content: "hmm", content: "hi" } }],
+        }),
+      }),
+    ).toEqual({
+      hasReasoning: true,
+      hasVisible: true,
+      outputChars: 5,
+      visibleChars: 2,
+    });
 
     const responses = getProtocolAdapter("openai-responses");
     expect(
@@ -233,7 +245,12 @@ describe("ProtocolAdapterRegistry & protocol utilities", () => {
           ],
         }),
       }),
-    ).toEqual({ hasReasoning: true, hasVisible: true, outputChars: 7 });
+    ).toEqual({
+      hasReasoning: true,
+      hasVisible: true,
+      outputChars: 7,
+      visibleChars: 2,
+    });
   });
 
   test("extractUsageFromWires reconciles cumulative SSE frames per request and sums across wires", () => {

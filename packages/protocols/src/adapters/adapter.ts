@@ -36,6 +36,12 @@ export interface StreamFrameClassification {
   readonly hasVisible: boolean;
   readonly outputChars: number;
   /**
+   * Visible-only character count when a single SSE frame carries both
+   * reasoning and visible output. When omitted, callers treat visible chars
+   * as `hasVisible && !hasReasoning ? outputChars : 0`.
+   */
+  readonly visibleChars?: number;
+  /**
    * Set for terminal summary frames (such as Responses `response.output_item.done`
    * function calls) that should only count as visible output when no earlier
    * visible delta frame has been observed.

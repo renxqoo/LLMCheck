@@ -276,13 +276,24 @@ export function buildRunMarkdownReport(
         ]
       : []),
     ...(detail.evaluation
-      ? [
-          `- **${zh ? "自定义判定结论" : "Custom Verdict"}**: **${detail.evaluation.verdictLabel}** (${detail.evaluation.customScore}/100 · ${detail.evaluation.summary})`,
-        ]
+      ? (() => {
+          const evRules = detail.evaluation.ruleResults.filter(
+            (r) => r.status !== "skipped" && r.severity !== "info",
+          );
+          const scoreLabel =
+            evRules.length > 0
+              ? zh
+                ? `规则达标分 ${detail.evaluation.customScore}/100`
+                : `Rule Score ${detail.evaluation.customScore}/100`
+              : `${detail.evaluation.customScore}/100`;
+          return [
+            `- **${zh ? "自定义判定结论" : "Custom Verdict"}**: **${detail.evaluation.verdictLabel}** (${scoreLabel} · ${detail.evaluation.summary})`,
+          ];
+        })()
       : []),
     `- **${zh ? "被测模型" : "Models"}**: ${detail.models.map((mod) => `\`${mod}\``).join(", ")}`,
     `- **${zh ? "接口协议" : "Protocols"}**: ${detail.protocols.map((p) => formatProtocolLabel(p, locale)).join(" / ")}`,
-    `- **${zh ? "综合评级" : "Grade"}**: **${s.grade}** (${s.grade !== "N/A" ? `${s.overall}/100` : zh ? "未评分" : "N/A"})`,
+    `- **${zh ? "基础评分卡 / 评级" : "Scorecard / Grade"}**: **${s.grade}** (${s.grade !== "N/A" ? `${s.overall}/100` : zh ? "未评分" : "N/A"})`,
     `- **${zh ? "用例概况" : "Cases"}**: ${detail.casePassed}/${detail.caseTotal} ${zh ? "通过" : "passed"} (${zh ? "警告" : "warn"} ${detail.caseWarned}, ${zh ? "失败" : "fail"} ${detail.caseFailed}, ${zh ? "波动" : "flaky"} ${detail.caseFlaky})`,
     `- **${zh ? "估算费用" : "Est. Spend"}**: $${m.totalEstimatedCostUsd.toFixed(4)} (${m.totalInputTokens.toLocaleString()} ${zh ? "输入" : "in"} / ${m.totalOutputTokens.toLocaleString()} ${zh ? "输出 token" : "out tokens"}${m.effectiveUsdPer1MOutput !== undefined ? ` · $${m.effectiveUsdPer1MOutput}/1M` : ""})`,
     `- **${zh ? "KV 缓存效率" : "KV Cache"}**: ${m.cacheHitRatePct !== undefined ? `${m.cacheHitRatePct.toFixed(1)}% (${zh ? "命中读" : "read"} ${m.totalCacheReadTokens.toLocaleString()}${m.totalCacheCreationTokens > 0 ? ` / ${zh ? "写入" : "write"} ${m.totalCacheCreationTokens.toLocaleString()}` : ""} · ${zh ? "估算省" : "est. save"} ${m.cacheSavingsPct ?? 0}%${m.cacheSpeedupRatio ? ` · ${zh ? "加速" : "speedup"} ${m.cacheSpeedupRatio}x` : ""})` : zh ? "未检测到缓存命中" : "No cache hits observed"}`,
@@ -478,14 +489,15 @@ export function buildRunHtmlReport(
     .filter((d) => d.dim && d.dim.testedCount > 0 && d.dim.score < 70)
     .map((d) => d.name);
 
-  const evHasRules = Boolean(ev && ev.ruleResults.length > 0);
   const evEvaluatedRules = ev
     ? ev.ruleResults.filter(
         (r) => r.status !== "skipped" && r.severity !== "info",
       ).length
     : 0;
+  const evHasRules = evEvaluatedRules > 0;
   const evPassedRules = ev
-    ? ev.ruleResults.filter((r) => r.status === "pass").length
+    ? ev.ruleResults.filter((r) => r.status === "pass" && r.severity !== "info")
+        .length
     : 0;
   const baselineScoreNoteZh =
     ev && s.grade !== "N/A" ? `基础评分 ${s.overall}/100` : "";
@@ -650,7 +662,7 @@ export function buildRunHtmlReport(
         ? `<div class="sub-panel" style="margin-top:14px">
             <div class="dim-row" style="margin-bottom:8px">
               <h3 style="margin:0">${zh ? "自定义测试集判定报告" : "Custom TestSet Evaluation"} ${detail.evaluation.testSetName ? `<span class="pill mono">${escapeReportHtml(detail.evaluation.testSetName)}@v${detail.evaluation.testSetVersion ?? 1}</span>` : ""}</h3>
-              <div><span class="pill ${pillClass(detail.evaluation.verdict)}">${escapeReportHtml(detail.evaluation.verdictLabel)}</span> <b class="mono" style="margin-left:6px">${detail.evaluation.customScore}/100</b></div>
+              <div><span class="pill ${pillClass(detail.evaluation.verdict)}">${escapeReportHtml(detail.evaluation.verdictLabel)}</span> <b class="mono" style="margin-left:6px">${evHasRules ? (zh ? "规则达标分 " : "Rule Score ") : ""}${detail.evaluation.customScore}/100</b>${baselineScoreNoteZh ? ` <span class="muted mono" style="margin-left:6px">(${zh ? baselineScoreNoteZh : baselineScoreNoteEn})</span>` : ""}</div>
             </div>
             <p class="muted" style="margin:0 0 10px">${escapeReportHtml(detail.evaluation.summary)}</p>
             ${
@@ -772,7 +784,7 @@ export function buildRunHtmlReport(
       <td class="mono">${m.totalInputTokens.toLocaleString()}</td>
       <td class="mono"><b>${m.totalCacheReadTokens.toLocaleString()}</b></td>
       <td class="mono">${m.totalCacheCreationTokens.toLocaleString()}</td>
-      <td class="mono">${m.cacheHitRatePct !== undefined ? `<span class="pill pass">${m.cacheHitRatePct.toFixed(1)}%</span> · ${zh ? "省" : "save"} ${m.cacheSavingsPct ?? 0}%${m.cacheSpeedupRatio ? ` · ${m.cacheSpeedupRatio}x` : ""}` : "—"}</td>
+      <td class="mono">${m.cacheHitRatePct !== undefined ? `<span class="pill ${m.fakeCacheSuspected ? "fail" : "pass"}">${m.cacheHitRatePct.toFixed(1)}%</span>${m.fakeCacheSuspected ? ` · ${zh ? "疑似伪缓存" : "suspected fake"}` : ""} · ${zh ? "省" : "save"} ${m.cacheSavingsPct ?? 0}%${m.cacheSpeedupRatio ? ` · ${m.cacheSpeedupRatio}x` : ""}` : "—"}</td>
       <td class="mono">${m.totalOutputTokens.toLocaleString()}${m.totalReasoningTokens > 0 ? ` (${m.totalReasoningTokens.toLocaleString()} · ${m.reasoningSharePct ?? 0}%)` : ""}</td>
       <td class="mono">${primaryTps ?? "—"} / ${m.avgPrefillTps ?? "—"} / ${m.avgTpotMs !== undefined ? `${m.avgTpotMs}ms` : "—"}</td>
       <td class="mono">${m.effectiveUsdPer1MOutput !== undefined ? `$${m.effectiveUsdPer1MOutput}` : "—"} / ${m.tpsPerUsd ?? "—"}</td>
@@ -791,7 +803,7 @@ export function buildRunHtmlReport(
                 <td class="mono nowrap">${p.ttftMs !== undefined ? `${p.ttftMs}ms` : "—"}</td>
                 <td class="mono nowrap">${p.tps ?? "—"}</td>
                 <td class="mono nowrap">${p.latencyMs !== undefined ? `${p.latencyMs}ms` : "—"}</td>
-                <td class="mono nowrap">${p.cacheHitRatePct !== undefined ? `<span class="pill pass">${p.cacheHitRatePct.toFixed(1)}%</span> (${(p.cacheReadTokens ?? 0).toLocaleString()})` : "—"}</td>
+                <td class="mono nowrap">${p.cacheHitRatePct !== undefined ? `<span class="pill ${p.cacheHitRatePct === 0 && (p.cacheReadTokens ?? 0) > 0 ? "fail" : m.fakeCacheSuspected ? "warn" : "pass"}">${p.cacheHitRatePct.toFixed(1)}%</span> (${p.cacheHitRatePct === 0 && (p.cacheReadTokens ?? 0) > 0 ? (zh ? "疑似伪缓存 · 报读 " : "suspected fake · read ") : ""}${(p.cacheReadTokens ?? 0).toLocaleString()})` : "—"}</td>
               </tr>`,
             )
             .join("")}</tbody></table></div>
@@ -906,9 +918,12 @@ export function buildRunHtmlReport(
   const caseRowsHtml = detail.cases
     .map((c) => {
       const kv = computeCaseKvSummary(c);
+      const caseFakeCache = Boolean(
+        c.usageAudit?.anomalies?.some((a) => /fake|fabricated.*cache/i.test(a)),
+      );
       const kvLine =
         kv.effectiveInput > 0 || kv.outputTokens > 0
-          ? `<div class="muted mono" style="margin-top:4px">${zh ? "输入" : "In"} ${kv.effectiveInput.toLocaleString()} · ${zh ? "输出" : "Out"} ${kv.outputTokens.toLocaleString()}${kv.cacheRead > 0 ? ` · <span class="pill pass">${zh ? "KV 命中" : "KV Hit"} ${kv.cacheRead.toLocaleString()} (${kv.cacheHitRatePct ?? 0}%)</span>` : ""}${kv.reasoningTokens > 0 ? ` · ${zh ? "思考" : "Think"} ${kv.reasoningTokens.toLocaleString()}` : ""}</div>`
+          ? `<div class="muted mono" style="margin-top:4px">${zh ? "输入" : "In"} ${kv.effectiveInput.toLocaleString()} · ${zh ? "输出" : "Out"} ${kv.outputTokens.toLocaleString()}${kv.cacheRead > 0 ? ` · <span class="pill ${caseFakeCache ? "fail" : "pass"}">${caseFakeCache ? (zh ? "疑似伪缓存" : "Fake Cache") : zh ? "KV 命中" : "KV Hit"} ${kv.cacheRead.toLocaleString()} (${kv.cacheHitRatePct ?? 0}%)</span>` : ""}${kv.reasoningTokens > 0 ? ` · ${zh ? "思考" : "Think"} ${kv.reasoningTokens.toLocaleString()}` : ""}</div>`
           : "";
       const assertHtml = c.assertions
         .map((a) => {

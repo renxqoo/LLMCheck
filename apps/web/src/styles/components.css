@@ -1120,6 +1120,10 @@ textarea:disabled {
   font-weight: 600;
 }
 
+.kv-hit-inline.is-fake {
+  color: var(--err-ink);
+}
+
 .case-head-checks {
   padding-left: 8px;
 }
@@ -4147,10 +4151,9 @@ details.fold-panel[open] summary::after {
 
 .exec-metric-sub {
   font-size: 11px;
+  line-height: 1.35;
   color: var(--muted);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  overflow-wrap: anywhere;
 }
 
 @media (max-width: 1180px) {

@@ -274,11 +274,18 @@ function p95Defined(
   return round2(valid[idx]!);
 }
 
-function extractWireItlSamples(wires: readonly WireExchange[]): number[] {
+function extractCompleteWireItlSamples(
+  wires: readonly WireExchange[],
+): number[] | undefined {
   const samples: number[] = [];
   for (const w of wires) {
+    const frames = w.sseFrames ?? [];
+    if (w.sseStats && w.sseStats.frameCount > frames.length) {
+      // Compact 500-frame truncation dropped later frames; preserve exact uncapped timings.p95ItlMs
+      return undefined;
+    }
     let seenFirst = false;
-    for (const fr of w.sseFrames ?? []) {
+    for (const fr of frames) {
       if (fr.isComment) continue;
       if (!seenFirst) {
         seenFirst = true;
@@ -316,11 +323,18 @@ function synthesizeWaterfallFromWires(
   const maxItlMs = maxDefined(okWires.map((w) => w.timings.maxItlMs));
   const itlAvgMs = avgDefined(okWires.map((w) => w.timings.avgItlMs));
   const itlP50Ms = avgDefined(okWires.map((w) => w.timings.p50ItlMs));
-  const wireItlSamples = extractWireItlSamples(okWires);
+  const singleWireP95 =
+    okWires.length === 1 ? okWires[0]!.timings.p95ItlMs : undefined;
+  const wireItlSamples =
+    singleWireP95 === undefined
+      ? extractCompleteWireItlSamples(okWires)
+      : undefined;
   const itlP95Ms =
-    wireItlSamples.length > 0
-      ? p95Defined(wireItlSamples)
-      : p95Defined(okWires.map((w) => w.timings.p95ItlMs));
+    singleWireP95 !== undefined
+      ? round2(singleWireP95)
+      : wireItlSamples && wireItlSamples.length > 0
+        ? p95Defined(wireItlSamples)
+        : p95Defined(okWires.map((w) => w.timings.p95ItlMs));
   const stallCount = okWires.reduce(
     (sum, w) => sum + (w.sseStats?.stallCount ?? 0),
     0,

@@ -224,17 +224,22 @@ export function recordCheck(sample: CheckSample, run: RunDetail): void {
   // KV / Prompt Cache metrics across all executed cases in the run
   let totalEffIn = 0;
   let totalCacheRead = 0;
+  let verifiedCacheRead = 0;
   let totalCacheWrite = 0;
   const speedups: number[] = [];
   for (const c of run.cases) {
-    if (c.usage) {
-      totalEffIn += effectiveInputTokens(c.usage, c.protocol);
-      totalCacheRead += Math.max(0, c.usage.cacheReadInputTokens ?? 0);
-      totalCacheWrite += Math.max(0, c.usage.cacheCreationInputTokens ?? 0);
-    }
     const fakeCache = Boolean(
       c.usageAudit?.anomalies?.some((a) => /fake|fabricated.*cache/i.test(a)),
     );
+    if (c.usage) {
+      const read = Math.max(0, c.usage.cacheReadInputTokens ?? 0);
+      totalEffIn += effectiveInputTokens(c.usage, c.protocol);
+      totalCacheRead += read;
+      if (!fakeCache) {
+        verifiedCacheRead += read;
+      }
+      totalCacheWrite += Math.max(0, c.usage.cacheCreationInputTokens ?? 0);
+    }
     if (
       !fakeCache &&
       c.usageAudit?.cacheReadObserved !== false &&
@@ -248,9 +253,11 @@ export function recordCheck(sample: CheckSample, run: RunDetail): void {
   sample.cacheCreationTokens =
     totalCacheWrite > 0 ? totalCacheWrite : undefined;
   sample.cacheHitRatePct =
-    totalCacheRead > 0 && totalEffIn > 0
-      ? Math.min(100, Math.round((totalCacheRead / totalEffIn) * 1000) / 10)
-      : undefined;
+    verifiedCacheRead > 0 && totalEffIn > 0
+      ? Math.min(100, Math.round((verifiedCacheRead / totalEffIn) * 1000) / 10)
+      : totalCacheRead > 0 && totalEffIn > 0
+        ? 0
+        : undefined;
   sample.cacheSpeedupRatio = mean(speedups);
 
   // Per-protocol breakdown so multi-protocol checks expose protocol-level gaps
@@ -266,10 +273,20 @@ export function recordCheck(sample: CheckSample, run: RunDetail): void {
         const passedList = list.filter((c) => c.status === "passed");
         let pEffIn = 0;
         let pCacheRead = 0;
+        let pVerifiedCacheRead = 0;
         for (const c of list) {
+          const pFakeCache = Boolean(
+            c.usageAudit?.anomalies?.some((a) =>
+              /fake|fabricated.*cache/i.test(a),
+            ),
+          );
           if (c.usage) {
+            const read = Math.max(0, c.usage.cacheReadInputTokens ?? 0);
             pEffIn += effectiveInputTokens(c.usage, c.protocol);
-            pCacheRead += Math.max(0, c.usage.cacheReadInputTokens ?? 0);
+            pCacheRead += read;
+            if (!pFakeCache) {
+              pVerifiedCacheRead += read;
+            }
           }
         }
         return {
@@ -283,9 +300,14 @@ export function recordCheck(sample: CheckSample, run: RunDetail): void {
           latencyMs: mean(passedList.map((c) => c.durationMs)),
           cacheReadTokens: pCacheRead > 0 ? pCacheRead : undefined,
           cacheHitRatePct:
-            pCacheRead > 0 && pEffIn > 0
-              ? Math.min(100, Math.round((pCacheRead / pEffIn) * 1000) / 10)
-              : undefined,
+            pVerifiedCacheRead > 0 && pEffIn > 0
+              ? Math.min(
+                  100,
+                  Math.round((pVerifiedCacheRead / pEffIn) * 1000) / 10,
+                )
+              : pCacheRead > 0 && pEffIn > 0
+                ? 0
+                : undefined,
         };
       },
     );

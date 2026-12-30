@@ -149,8 +149,9 @@ export class SseStreamInspector {
       frames: this.frames,
       lastFrameAtMs:
         this.lastFrameAtMs !== undefined
-          ? Math.round(Math.max(0, this.lastFrameAtMs - this.startedAtMs) * 100) /
-            100
+          ? Math.round(
+              Math.max(0, this.lastFrameAtMs - this.startedAtMs) * 100,
+            ) / 100
           : undefined,
       maxItlMs,
       avgItlMs,

@@ -34,6 +34,7 @@ export function extractStreamStageTimestamps(
   contentFrames: number;
   visibleFrames: number;
   totalOutputChars: number;
+  visibleChars: number;
 } {
   const adapter = getProtocolAdapter(protocol);
   let ttfrMs: number | undefined;
@@ -41,6 +42,7 @@ export function extractStreamStageTimestamps(
   let contentFrames = 0;
   let visibleFrames = 0;
   let totalOutputChars = 0;
+  let visibleChars = 0;
 
   let lastVisibleMs: number | undefined;
   let maxVisibleGapMs: number | undefined;
@@ -84,6 +86,9 @@ export function extractStreamStageTimestamps(
     }
     if (classified.hasVisible) {
       markVisible(frame.receivedAtMs);
+      visibleChars +=
+        classified.visibleChars ??
+        (classified.hasReasoning ? 0 : classified.outputChars);
     }
     if (classified.hasReasoning || classified.hasVisible) {
       contentFrames += 1;
@@ -107,6 +112,7 @@ export function extractStreamStageTimestamps(
     contentFrames,
     visibleFrames,
     totalOutputChars,
+    visibleChars,
     maxEventGapPhase,
     maxVisibleGapMs:
       maxVisibleGapMs === undefined ? undefined : round2(maxVisibleGapMs),
@@ -139,6 +145,7 @@ export function computeLatencyWaterfall(params: {
         contentFrames: 0,
         visibleFrames: 0,
         totalOutputChars: params.outputTextLength,
+        visibleChars: 0,
       };
 
   const totalMs = round2(
@@ -234,11 +241,15 @@ export function computeLatencyWaterfall(params: {
   const avgCharsPerFrame =
     frameCount > 0 ? round2(chars / frameCount) : undefined;
 
-  // Fake streaming detector: relay buffers full non-stream output then flushes in 1-2 giant frames near totalMs
+  // Fake streaming detector: relay buffers a substantial visible response
+  // (>= 120 visible chars) then flushes the whole stream in 1-2 frames near totalMs.
+  // Single-frame reasoning summaries paired with a short answer (e.g. "S9") must not trigger this.
   const fakeStreamingDetected = Boolean(
     params.frames &&
     params.frames.length > 0 &&
-    chars >= 120 &&
+    stage.visibleChars >= 120 &&
+    stage.visibleFrames >= 1 &&
+    stage.visibleFrames <= 2 &&
     stage.contentFrames <= 2 &&
     ttftMs !== undefined &&
     totalMs >= 50 &&

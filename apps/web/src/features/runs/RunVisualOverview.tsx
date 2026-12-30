@@ -604,7 +604,7 @@ export function RunVisualOverview({
                     )}
                     {cachedRead > 0 && (
                       <div
-                        className="sb-seg sb-ok"
+                        className={`sb-seg ${metrics.fakeCacheSuspected ? "sb-err" : "sb-ok"}`}
                         style={{ width: `${(cachedRead / tokenTotal) * 100}%` }}
                       />
                     )}
@@ -637,8 +637,15 @@ export function RunVisualOverview({
                     </span>
                     {cachedRead > 0 && (
                       <span>
-                        <i className="dot-swatch sb-ok" />
-                        {t("KV 缓存", "KV")} {cachedRead.toLocaleString()}
+                        <i
+                          className={`dot-swatch ${metrics.fakeCacheSuspected ? "sb-err" : "sb-ok"}`}
+                        />
+                        {metrics.fakeCacheSuspected
+                          ? (metrics.cacheHitRatePct ?? 0) > 0
+                            ? t("KV 报读(含伪)", "KV (incl. fake)")
+                            : t("疑似伪缓存", "Fake KV")
+                          : t("KV 缓存", "KV")}{" "}
+                        {cachedRead.toLocaleString()}
                       </span>
                     )}
                     {reasoning > 0 && (
@@ -731,19 +738,38 @@ export function RunVisualOverview({
         <div className="exec-metric-cell">
           <div className="exec-metric-head">
             <MetricTerm term="KV" label={t("KV 缓存", "KV Cache")} />
-            {metrics.cacheHitRatePct !== undefined &&
+            {metrics.fakeCacheSuspected ? (
+              <span className="status-dot err" />
+            ) : (
+              metrics.cacheHitRatePct !== undefined &&
               metrics.cacheHitRatePct >= 10 && (
                 <span className="status-dot ok" />
-              )}
+              )
+            )}
           </div>
           <div className="exec-metric-val mono">{kvValue}</div>
-          <div className="exec-metric-sub">
-            {metrics.totalCacheReadTokens > 0
+          <div
+            className="exec-metric-sub"
+            title={
+              metrics.fakeCacheSuspected
+                ? t(
+                    `疑似伪缓存 · 省 ${metrics.cacheSavingsPct ?? 0}% · 报读 ${metrics.totalCacheReadTokens.toLocaleString()}`,
+                    `Suspected fake cache · -${metrics.cacheSavingsPct ?? 0}% · read ${metrics.totalCacheReadTokens.toLocaleString()}`,
+                  )
+                : undefined
+            }
+          >
+            {metrics.fakeCacheSuspected
               ? t(
-                  `读 ${metrics.totalCacheReadTokens.toLocaleString()} · 省 ${metrics.cacheSavingsPct ?? 0}%`,
-                  `Read ${metrics.totalCacheReadTokens.toLocaleString()} · -${metrics.cacheSavingsPct ?? 0}%`,
+                  `疑似伪缓存 · 省 ${metrics.cacheSavingsPct ?? 0}% · 报读 ${metrics.totalCacheReadTokens.toLocaleString()}`,
+                  `Suspected fake · -${metrics.cacheSavingsPct ?? 0}% · read ${metrics.totalCacheReadTokens.toLocaleString()}`,
                 )
-              : t("未触发命中", "No cache hit")}
+              : metrics.totalCacheReadTokens > 0
+                ? t(
+                    `读 ${metrics.totalCacheReadTokens.toLocaleString()} · 省 ${metrics.cacheSavingsPct ?? 0}%`,
+                    `Read ${metrics.totalCacheReadTokens.toLocaleString()} · -${metrics.cacheSavingsPct ?? 0}%`,
+                  )
+                : t("未触发命中", "No cache hit")}
           </div>
         </div>
 
