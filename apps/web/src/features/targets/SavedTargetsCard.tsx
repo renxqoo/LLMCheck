@@ -94,10 +94,10 @@ export function SavedTargetsCard({
       <section className="card">
         <EmptyState
           icon={<Icons.Server size={18} />}
-          title={t("尚未保存任何中转站", "No relays saved yet")}
+          title={t("尚未配置任何渠道", "No channels configured yet")}
           description={t(
-            "添加常用官方或第三方中转站后，可在首页快速体检、渠道 PK 验收与定时巡检中一键复用。",
-            "Save official or third-party relays to reuse them across Quick Checks, Channel PK, and Monitors.",
+            "添加常用官方、AI 网关或中转站渠道后，可在首页快速体检、渠道 PK 验收与定时巡检中一键复用。",
+            "Save official, gateway, or relay channels to reuse them across Quick Checks, Channel PK, and Monitors.",
           )}
           action={
             onAddNew ? (
@@ -107,7 +107,7 @@ export function SavedTargetsCard({
                 onClick={onAddNew}
               >
                 <Icons.Plus size={14} />
-                <span>{t("添加第一个中转站", "Add First Relay")}</span>
+                <span>{t("添加第一个渠道", "Add First Channel")}</span>
               </button>
             ) : undefined
           }

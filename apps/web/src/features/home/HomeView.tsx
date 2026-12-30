@@ -365,7 +365,7 @@ export function HomeView({
         <form onSubmit={(e) => void handleQuickStart(e)}>
           <div className="quick-check-bar">
             <label className="field">
-              <span>{t("选择中转站", "Relay Endpoint")}</span>
+              <span>{t("选择渠道", "Channel Endpoint")}</span>
               <select
                 value={selectedTarget}
                 onChange={(e) => {
@@ -619,8 +619,8 @@ export function HomeView({
             <div>
               <h2 className="card-title">
                 {t(
-                  `我的中转站 (${targets.length})`,
-                  `My Relays (${targets.length})`,
+                  `渠道配置 (${targets.length})`,
+                  `Channels (${targets.length})`,
                 )}
               </h2>
               <p className="card-desc">
@@ -637,18 +637,18 @@ export function HomeView({
             >
               {targets.length > 0
                 ? t("管理全部", "Manage All")
-                : t("+ 添加中转站", "+ Add Relay")}
+                : t("+ 添加渠道", "+ Add Channel")}
             </button>
           </div>
 
           {targets.length === 0 ? (
             <div className="inset-tile mt-sm">
               <div className="fw-semibold">
-                {t("尚未保存常用中转站", "No saved relays yet")}
+                {t("尚未配置常用渠道", "No saved channels yet")}
               </div>
               <p className="muted text-sm mt-xs mb-sm">
                 {t(
-                  "保存常用中转站后（AES-256-GCM 本地加密），可在体检、PK 验收与定时巡检中一键复用。",
+                  "保存常用渠道后（AES-256-GCM 本地加密），可在体检、PK 验收与定时巡检中一键复用。",
                   "Save endpoints with local AES-256-GCM encryption to reuse across audits, PK checks, and monitors.",
                 )}
               </p>
@@ -658,7 +658,7 @@ export function HomeView({
                 onClick={() => onNavigateTab("targets")}
               >
                 <Icons.Plus size={13} />
-                <span>{t("添加第一个中转站", "Add First Relay")}</span>
+                <span>{t("添加第一个渠道", "Add First Channel")}</span>
               </button>
             </div>
           ) : (

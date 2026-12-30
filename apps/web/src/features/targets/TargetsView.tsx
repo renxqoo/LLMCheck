@@ -45,11 +45,11 @@ export function TargetsView({
     <div className="bento-stack">
       <div className="page-header">
         <div>
-          <h1 className="page-title">{t("我的中转站", "My Relays")}</h1>
+          <h1 className="page-title">{t("渠道配置", "Channel Config")}</h1>
           <p className="page-subtitle">
             {t(
-              "集中管理所有中转站与官方端点（AES-256-GCM 本地加密），支持一键测活、原地编辑与查看历史体检状态。",
-              "Manage relay and official endpoints (AES-256-GCM encrypted locally) with 1-click ping, editing, and health stats.",
+              "集中管理所有中转站、AI 网关与官方渠道端点（AES-256-GCM 本地加密），支持一键测活、原地编辑与查看历史体检状态。",
+              "Manage relay, AI gateway, and official channel endpoints (AES-256-GCM encrypted locally) with 1-click ping, editing, and health stats.",
             )}
           </p>
         </div>
@@ -70,7 +70,7 @@ export function TargetsView({
             onClick={openAdd}
           >
             <Icons.Plus size={14} />
-            <span>{t("添加中转站", "Add Relay")}</span>
+            <span>{t("添加渠道", "Add Channel")}</span>
           </button>
         </div>
       </div>

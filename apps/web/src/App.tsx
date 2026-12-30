@@ -310,7 +310,7 @@ export function App() {
       ],
     },
     {
-      label: t("报告与守护", "Reports & Relays"),
+      label: t("报告与守护", "Reports & Channels"),
       items: [
         {
           id: "runs",
@@ -320,7 +320,7 @@ export function App() {
         },
         {
           id: "targets",
-          label: t("我的中转站", "My Relays"),
+          label: t("渠道配置", "Channels"),
           icon: <Icons.Server size={16} />,
           badge: targets.length,
         },

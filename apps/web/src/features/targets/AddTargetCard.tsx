@@ -129,12 +129,12 @@ export function AddTargetCard({
       onSaved(
         isEditing
           ? t(
-              `已更新中转站「${name}」（AES-256-GCM 加密保存）。`,
-              `Updated relay "${name}" with AES-256-GCM encryption.`,
+              `已更新渠道「${name}」（AES-256-GCM 加密保存）。`,
+              `Updated channel "${name}" with AES-256-GCM encryption.`,
             )
           : t(
-              "已使用 AES-256-GCM 加密保存中转站配置。",
-              "Relay saved with AES-256-GCM encryption.",
+              "已使用 AES-256-GCM 加密保存渠道配置。",
+              "Channel saved with AES-256-GCM encryption.",
             ),
       );
     } catch (err) {
@@ -149,10 +149,10 @@ export function AddTargetCard({
           <h2 className="card-title">
             {isEditing
               ? t(
-                  `编辑中转站：${editingTarget!.name}`,
-                  `Edit Relay: ${editingTarget!.name}`,
+                  `编辑渠道：${editingTarget!.name}`,
+                  `Edit Channel: ${editingTarget!.name}`,
                 )
-              : t("添加新的中转站", "Add Relay Endpoint")}
+              : t("添加新渠道", "Add Channel")}
           </h2>
           <p className="card-desc">
             {isEditing
@@ -192,10 +192,11 @@ export function AddTargetCard({
 
       <div className="field-row">
         <label className="field">
-          {t("中转站名称", "Relay Name")}
+          {t("渠道名称", "Channel Name")}
           <input
             type="text"
             className="mono"
+            autoComplete="off"
             placeholder="vendor-alpha"
             value={name}
             disabled={isEditing}
@@ -207,6 +208,7 @@ export function AddTargetCard({
           <input
             type="text"
             className="mono"
+            autoComplete="off"
             placeholder="https://api.vendor.com"
             value={baseUrl}
             onChange={(e) => setBaseUrl(e.target.value)}
@@ -226,6 +228,7 @@ export function AddTargetCard({
         <div className="input-password-wrap">
           <input
             type={showKey ? "text" : "password"}
+            autoComplete="new-password"
             placeholder={
               isEditing
                 ? t(
@@ -341,8 +344,8 @@ export function AddTargetCard({
         >
           <span>
             {isEditing
-              ? t("保存修改", "Update Relay")
-              : t("保存中转站", "Save Relay")}
+              ? t("保存修改", "Update Channel")
+              : t("保存渠道", "Save Channel")}
           </span>
           <Icons.ArrowRight size={14} />
         </button>
