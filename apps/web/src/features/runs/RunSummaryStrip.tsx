@@ -123,7 +123,15 @@ export function RunSummaryStrip({
           ? "warn"
           : "err";
   const outcomeTone: StatusTone =
-    detail.caseFailed > 0 ? "err" : detail.caseWarned > 0 ? "warn" : "ok";
+    detail.status === "running"
+      ? "warn"
+      : detail.caseFailed > 0
+        ? "err"
+        : detail.caseWarned > 0
+          ? "warn"
+          : detail.casePassed > 0
+            ? "ok"
+            : "neutral";
 
   return (
     <section className="card card-compact stack-sm">

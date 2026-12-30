@@ -38,6 +38,10 @@ import {
   formatFriendlyCaseTitle,
 } from "../src/features/runs/runDiagnosisHelper.ts";
 import {
+  classifyTimelineCategory,
+  describeTimelineEvent,
+} from "../src/features/runs/TrajectoriesTimelineTab.tsx";
+import {
   classifyModelFamily,
   getMetricTermMeta,
   toneForStatus,
@@ -867,5 +871,46 @@ describe("toneForStatus, CONTEXT_DEPTHS, utils & router", () => {
     expect(classifyRunFilterBucket({ ...baseRun, status: "cancelled" })).toBe(
       "cancelled",
     );
+
+    // Timeline visual categorization & descriptions
+    expect(classifyTimelineCategory("wire.captured")).toBe("wire");
+    expect(classifyTimelineCategory("step.completed")).toBe("step");
+    expect(classifyTimelineCategory("budget.updated")).toBe("budget");
+    expect(classifyTimelineCategory("case.started")).toBe("case");
+    expect(classifyTimelineCategory("run.started")).toBe("lifecycle");
+
+    const wirePres = describeTimelineEvent(
+      {
+        seq: 26,
+        runId: "r1",
+        timestamp: "2026-12-30T02:11:37.887Z",
+        type: "wire.captured",
+        caseId: "fingerprint.openai-responses.five_layer",
+        wireId: "wire_abc",
+        statusCode: 200,
+        ttftMs: 420,
+        totalMs: 1250,
+      },
+      "zh",
+    );
+    expect(wirePres.category).toBe("wire");
+    expect(wirePres.categoryLabel).toBe("网络抓包");
+    expect(wirePres.wireId).toBe("wire_abc");
+    expect(wirePres.pills.some((p) => p.label === "HTTP 200")).toBe(true);
+
+    const budgetPres = describeTimelineEvent(
+      {
+        seq: 29,
+        runId: "r1",
+        timestamp: "2026-12-30T02:11:41.098Z",
+        type: "budget.updated",
+        estimatedCostUsd: 0.00374,
+        budgetLimitUsd: 1,
+        totalTokens: 406,
+      },
+      "zh",
+    );
+    expect(budgetPres.category).toBe("budget");
+    expect(budgetPres.budgetPct).toBeCloseTo(0.374, 2);
   });
 });

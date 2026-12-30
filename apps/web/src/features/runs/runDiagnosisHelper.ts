@@ -101,6 +101,24 @@ export function buildRunDiagnosticHighlights(
   const findings: DiagnosticFinding[] = [];
   const metrics = computeEnrichedRunMetrics(detail, wires);
 
+  if (detail.status === "running") {
+    const doneCount = detail.casePassed + detail.caseFailed;
+    return [
+      {
+        id: "running-in-progress",
+        tone: "neutral",
+        title:
+          locale === "zh"
+            ? `体检正在进行中（已完成 ${doneCount}/${detail.caseTotal} 项）`
+            : `Audit in progress (${doneCount}/${detail.caseTotal} cases finished)`,
+        detail:
+          locale === "zh"
+            ? "可在下方「轨迹时间线」或「报文抓包」实时查看每一步请求，完成后将自动生成最终诊断结论。"
+            : "Inspect live steps and captured wires below; the final diagnostic verdict appears once complete.",
+      },
+    ];
+  }
+
   // 1. Fake streaming detection (highest-impact relay cheating signal)
   let fakeStreamCases = 0;
   for (const c of detail.cases) {
@@ -221,7 +239,8 @@ export function buildRunDiagnosticHighlights(
 
   if (
     detail.caseFailed === 0 &&
-    detail.caseTotal > 0 &&
+    detail.casePassed > 0 &&
+    detail.casePassed === detail.caseTotal &&
     fakeStreamCases === 0
   ) {
     findings.unshift({
