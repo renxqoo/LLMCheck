@@ -236,7 +236,7 @@ export function buildNegativeSuiteCases(params: {
             messages: [{ role: "user", content: "ping" }],
           },
           '{"model": "broken", "messages": [',
-          { signal: ctx.signal, timeoutMs: 20_000 },
+          { signal: ctx.signal, timeoutMs: ctx.timeoutMs ?? 20_000 },
         );
 
         // 2. Empty messages/input/contents -> must return 400/422 (never 200 or 5xx)

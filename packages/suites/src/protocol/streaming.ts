@@ -255,6 +255,7 @@ export function buildStreamAbortCase(params: {
         },
         1,
         ctx.signal,
+        ctx.timeoutMs,
       );
 
       const proxyWire = await waitForWireWithTimeout(ctx, wiresBefore, 1500);

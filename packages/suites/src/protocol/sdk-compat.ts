@@ -56,6 +56,7 @@ export function buildSdkDeepCompatCase(params: {
         maxTokens: ctx.plan.modelParams?.maxTokens ?? 256,
         temperature: ctx.plan.modelParams?.temperature,
         stream: true,
+        ...(ctx.timeoutMs !== undefined ? { timeoutMs: ctx.timeoutMs } : {}),
       });
       const streamWire = streamResp.ok
         ? await waitForWireWithTimeout(ctx, wiresBeforeStream, 1500)
@@ -83,6 +84,7 @@ export function buildSdkDeepCompatCase(params: {
         tools: [WEATHER_TOOL],
         maxTokens: ctx.plan.modelParams?.maxTokens ?? 256,
         stream: true,
+        ...(ctx.timeoutMs !== undefined ? { timeoutMs: ctx.timeoutMs } : {}),
       });
       tracker.record(toolResp.usage);
       const toolOk =
@@ -105,6 +107,7 @@ export function buildSdkDeepCompatCase(params: {
         responseJsonSchema: AUDIT_PAYLOAD_SCHEMA,
         maxTokens: ctx.plan.modelParams?.maxTokens ?? 256,
         stream: false,
+        ...(ctx.timeoutMs !== undefined ? { timeoutMs: ctx.timeoutMs } : {}),
       });
       tracker.record(schemaResp.usage);
       const parsed = parseJsonObject(stripMarkdownFence(schemaResp.text));

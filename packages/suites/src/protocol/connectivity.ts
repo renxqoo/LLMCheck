@@ -52,6 +52,7 @@ export function buildBasicConnectivityCase(params: {
           serviceTier: ctx.plan.modelParams?.serviceTier,
           extraBody: ctx.plan.modelParams?.extraBody,
           stream: false,
+          ...(ctx.timeoutMs !== undefined ? { timeoutMs: ctx.timeoutMs } : {}),
         },
       );
 
