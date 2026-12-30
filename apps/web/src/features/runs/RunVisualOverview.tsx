@@ -1,7 +1,16 @@
 import React, { useMemo } from "react";
 import type { RunDetail, WireExchange } from "@llmcheck/spec";
-import { formatDurationCompact, useI18n } from "../../shared/i18n/index.tsx";
-import { MetricTerm } from "../../shared/ui/index.ts";
+import {
+  formatDurationCompact,
+  formatRubricName,
+  formatStatus,
+  useI18n,
+} from "../../shared/i18n/index.tsx";
+import { MetricTerm, type StatusTone } from "../../shared/ui/index.ts";
+import {
+  buildRunDiagnosticHighlights,
+  buildRunRecommendation,
+} from "./runDiagnosisHelper.ts";
 import { computeEnrichedRunMetrics } from "./runMetricsHelper.ts";
 
 export interface RadarAxisPoint {
@@ -39,14 +48,14 @@ export function ScoreRingGauge({
   score,
   tested,
   grade,
-  size = 112,
+  size = 96,
 }: {
   score: number;
   tested: boolean;
   grade: string;
   size?: number;
 }) {
-  const strokeWidth = 9;
+  const strokeWidth = 7.5;
   const radius = (size - strokeWidth) / 2;
   const circumference = 2 * Math.PI * radius;
   const pct = tested ? Math.max(0, Math.min(100, score)) : 0;
@@ -97,11 +106,12 @@ export function ScoreRingGauge({
 }
 
 function HexagonRadarChart({ axes }: { axes: readonly RadarAxisPoint[] }) {
-  const size = 236;
-  const cx = size / 2;
-  const cy = size / 2;
-  const maxR = 76;
-  const levels = [25, 50, 75, 100];
+  const vbW = 264;
+  const vbH = 208;
+  const cx = vbW / 2;
+  const cy = vbH / 2;
+  const maxR = 62;
+  const levels = [33, 66, 100];
 
   const pointAt = (index: number, valuePct: number) => {
     const angle = -Math.PI / 2 + (index * 2 * Math.PI) / axes.length;
@@ -112,24 +122,44 @@ function HexagonRadarChart({ axes }: { axes: readonly RadarAxisPoint[] }) {
     };
   };
 
+  const labelPos = (index: number) => {
+    const outer = pointAt(index, 100);
+    if (index === 0) {
+      return { x: cx, y: outer.y - 14, anchor: "middle" as const };
+    }
+    if (index === 3) {
+      return { x: cx, y: outer.y + 16, anchor: "middle" as const };
+    }
+    if (index === 1 || index === 2) {
+      return {
+        x: outer.x + 11,
+        y: outer.y + (index === 1 ? -1 : 3),
+        anchor: "start" as const,
+      };
+    }
+    return {
+      x: outer.x - 11,
+      y: outer.y + (index === 5 ? -1 : 3),
+      anchor: "end" as const,
+    };
+  };
+
   const dataPoints = axes.map((axis, idx) =>
     pointAt(idx, axis.tested ? Math.max(8, axis.score) : 0),
   );
-  const testedCount = axes.filter((a) => a.tested).length;
   const polygonStr = dataPoints
     .map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`)
     .join(" ");
 
   return (
     <svg
-      width={size}
-      height={size}
-      viewBox={`0 0 ${size} ${size}`}
+      width={236}
+      height={186}
+      viewBox={`0 0 ${vbW} ${vbH}`}
       className="radar-svg"
       role="img"
       aria-label="6-dimension scorecard radar"
     >
-      {/* Concentric hexagonal grid rings */}
       {levels.map((lv) => {
         const pts = axes
           .map((_, idx) => {
@@ -141,14 +171,12 @@ function HexagonRadarChart({ axes }: { axes: readonly RadarAxisPoint[] }) {
           <polygon
             key={lv}
             points={pts}
-            fill={lv === 100 ? "var(--console-bg)" : "none"}
+            fill="none"
             stroke="var(--border)"
-            strokeWidth={lv === 100 ? 1.2 : 0.8}
+            strokeWidth={lv === 100 ? 1 : 0.75}
           />
         );
       })}
-
-      {/* Spokes */}
       {axes.map((axis, idx) => {
         const outer = pointAt(idx, 100);
         return (
@@ -159,27 +187,21 @@ function HexagonRadarChart({ axes }: { axes: readonly RadarAxisPoint[] }) {
             x2={outer.x}
             y2={outer.y}
             stroke="var(--border)"
-            strokeWidth={0.8}
-            strokeDasharray={axis.tested ? undefined : "3 3"}
+            strokeWidth={0.75}
+            strokeDasharray={axis.tested ? undefined : "2 3"}
           />
         );
       })}
-
-      {/* Filled data polygon */}
-      {testedCount > 0 && (
-        <polygon
-          points={polygonStr}
-          fill="rgba(17, 19, 24, 0.12)"
-          stroke="var(--ink)"
-          strokeWidth={2}
-          strokeLinejoin="round"
-        />
-      )}
-
-      {/* Vertices & labels */}
+      <polygon
+        points={polygonStr}
+        fill="rgba(17, 19, 24, 0.08)"
+        stroke="var(--ink)"
+        strokeWidth={1.75}
+        strokeLinejoin="round"
+      />
       {axes.map((axis, idx) => {
         const pt = dataPoints[idx]!;
-        const lbl = pointAt(idx, 126);
+        const lbl = labelPos(idx);
         const dotColor = !axis.tested
           ? "var(--border-strong)"
           : axis.score >= 85
@@ -193,7 +215,7 @@ function HexagonRadarChart({ axes }: { axes: readonly RadarAxisPoint[] }) {
               <circle
                 cx={pt.x}
                 cy={pt.y}
-                r={4}
+                r={3.5}
                 fill={dotColor}
                 stroke="var(--surface)"
                 strokeWidth={1.5}
@@ -202,7 +224,7 @@ function HexagonRadarChart({ axes }: { axes: readonly RadarAxisPoint[] }) {
             <text
               x={lbl.x}
               y={lbl.y}
-              textAnchor="middle"
+              textAnchor={lbl.anchor}
               dominantBaseline="middle"
               fontSize="11"
               fontWeight={axis.tested ? "600" : "400"}
@@ -217,6 +239,13 @@ function HexagonRadarChart({ axes }: { axes: readonly RadarAxisPoint[] }) {
   );
 }
 
+/**
+ * Unified, calm executive overview sheet for a Run report.
+ * Replaces stacked duplicate cards with a single hairline-divided instrument panel:
+ * 1. Top row: Radial Score Gauge + Verdict on left | Clean Typographic Findings on right
+ * 2. Middle row: Adaptive Dimension Breakdown (radar only when >=3 dims tested) | Case & Token Mix
+ * 3. Bottom strip: 6 crisp hairline-separated telemetry metrics with tooltips
+ */
 export function RunVisualOverview({
   detail,
   wires = [],
@@ -229,324 +258,506 @@ export function RunVisualOverview({
     () => buildScorecardAxes(detail, locale),
     [detail, locale],
   );
+  const testedAxes = useMemo(() => axes.filter((a) => a.tested), [axes]);
+  const untestedAxes = useMemo(() => axes.filter((a) => !a.tested), [axes]);
+  const showRadar = testedAxes.length >= 3;
+
   const metrics = useMemo(
     () => computeEnrichedRunMetrics(detail, wires),
     [detail, wires],
   );
+  const recommendation = useMemo(
+    () => buildRunRecommendation(detail, locale),
+    [detail, locale],
+  );
+  const findings = useMemo(
+    () => buildRunDiagnosticHighlights(detail, wires, locale),
+    [detail, wires, locale],
+  );
+
+  const ev = detail.evaluation;
+  const testedOverall = ev ? true : detail.scorecard.grade !== "N/A";
+  const heroScore = ev ? ev.customScore : detail.scorecard.overall;
+  const heroGrade = ev
+    ? ev.testSetName
+      ? `${ev.testSetName}@v${ev.testSetVersion ?? 1}`
+      : t("自定义方案", "Custom TestSet")
+    : `${t("评级", "Grade")} ${detail.scorecard.grade}`;
+  const evPassedRules = ev
+    ? ev.ruleResults.filter((r) => r.status === "pass").length
+    : 0;
 
   // Case outcome distribution
-  const caseTotal = Math.max(1, detail.caseTotal);
-  const passed = detail.casePassed;
-  const warned = detail.caseWarned;
-  const flaky = detail.caseFlaky;
-  const failed = detail.caseFailed;
-  const skipped = Math.max(
-    0,
-    detail.caseTotal - passed - warned - flaky - failed,
-  );
+  const caseDenom = Math.max(1, detail.caseTotal);
   const passPct =
-    detail.caseTotal > 0 ? Math.round((passed / detail.caseTotal) * 100) : 0;
+    detail.caseTotal > 0
+      ? Math.round((detail.casePassed / detail.caseTotal) * 100)
+      : 0;
+  const skippedCount = Math.max(
+    0,
+    detail.caseTotal -
+      detail.casePassed -
+      detail.caseWarned -
+      detail.caseFlaky -
+      detail.caseFailed,
+  );
 
   // Token breakdown
   const cachedRead = metrics.totalCacheReadTokens;
   const freshIn = Math.max(0, metrics.totalInputTokens - cachedRead);
   const reasoning = metrics.totalReasoningTokens;
   const visibleOut = Math.max(0, metrics.totalOutputTokens - reasoning);
-  const tokenTotal = Math.max(1, freshIn + cachedRead + visibleOut + reasoning);
-  const hasTokens = freshIn + cachedRead + visibleOut + reasoning > 0;
+  const tokenTotal = freshIn + cachedRead + visibleOut + reasoning;
 
-  // Latency distribution points
+  // Telemetry readouts
   const ttftP50 = metrics.ttftDistribution?.p50Ms;
   const ttftP95 = metrics.ttftDistribution?.p95Ms;
-  const ttftP99 = metrics.ttftDistribution?.p99Ms;
-  const maxLatencyScale = Math.max(1000, ttftP99 ?? ttftP95 ?? ttftP50 ?? 1000);
+  const ttfcP50 = metrics.ttfcDistribution?.p50Ms;
+  const tpsPrimary = metrics.avgDecodeTps ?? metrics.avgE2eTps;
+  const ttftTone: StatusTone | undefined =
+    ttftP50 === undefined
+      ? undefined
+      : ttftP50 <= 3000
+        ? "ok"
+        : ttftP50 <= 8000
+          ? "warn"
+          : "err";
+  const tpsTone: StatusTone | undefined =
+    tpsPrimary === undefined
+      ? undefined
+      : tpsPrimary >= 25
+        ? "ok"
+        : tpsPrimary >= 12
+          ? "warn"
+          : "err";
+  const itlTone: StatusTone | undefined =
+    metrics.itlP95Ms === undefined
+      ? undefined
+      : metrics.itlP95Ms <= 1500
+        ? "ok"
+        : metrics.itlP95Ms <= 3000
+          ? "warn"
+          : "err";
+  const kvValue =
+    metrics.cacheHitRatePct !== undefined
+      ? `${metrics.cacheHitRatePct.toFixed(1)}%`
+      : metrics.totalCacheCreationTokens > 0
+        ? t("仅写入", "Write Only")
+        : "0%";
 
   return (
-    <section className="card card-compact viz-overview-card">
-      <div className="viz-overview-grid">
-        {/* Left: 6-Dimension Radar + Score Bars */}
-        <div className="viz-panel">
-          <div className="row-between gap-sm mb-xs">
-            <strong className="text-sm">
-              {t("6 维健康雷达图", "6-Dimension Health Radar")}
-            </strong>
-            <span className="muted text-xs">
-              {t(
-                `已评 ${axes.filter((a) => a.tested).length}/6 项`,
-                `${axes.filter((a) => a.tested).length}/6 tested`,
-              )}
-            </span>
-          </div>
-          <div className="viz-radar-layout">
-            <HexagonRadarChart axes={axes} />
-            <div className="viz-dim-bars">
-              {axes.map((a) => {
-                const fillColor = !a.tested
-                  ? "var(--bar-1)"
-                  : a.score >= 85
-                    ? "var(--dot-ok)"
-                    : a.score >= 65
-                      ? "var(--dot-warn)"
-                      : "var(--dot-err)";
-                return (
-                  <div key={a.label} className="viz-dim-row">
-                    <div className="row-between gap-xs text-xs">
-                      <span className={a.tested ? "fw-medium" : "muted"}>
-                        {a.label}
-                      </span>
-                      <span className="mono fw-semibold">
-                        {a.tested ? `${a.score}` : "—"}
-                      </span>
-                    </div>
-                    <div className="progress-track progress-track-sm">
-                      <div
-                        className="progress-fill"
-                        style={{
-                          width: a.tested ? `${Math.max(4, a.score)}%` : "0%",
-                          background: fillColor,
-                        }}
-                      />
-                    </div>
-                  </div>
-                );
-              })}
+    <section className="exec-sheet">
+      {/* Band 1: Score Gauge + Clean Typographic Findings */}
+      <div className="exec-band-top">
+        <div className="exec-score-col">
+          <ScoreRingGauge
+            score={heroScore}
+            tested={testedOverall}
+            grade={detail.scorecard.grade}
+            size={92}
+          />
+          <div className="stack-xs min-w-0">
+            <div className="row row-wrap gap-xs">
+              <span className="pill pill-solid text-xs">{heroGrade}</span>
+              <span
+                className={
+                  recommendation.tone === "ok"
+                    ? "badge-alert-ok"
+                    : recommendation.tone === "err"
+                      ? "badge-alert-err"
+                      : recommendation.tone === "warn"
+                        ? "badge-alert-warn"
+                        : "pill text-xs"
+                }
+              >
+                {recommendation.label}
+              </span>
+            </div>
+            <div className="text-xs muted">
+              {ev
+                ? t(
+                    `达标规则 ${evPassedRules}/${ev.ruleResults.length} · 硬门禁失败 ${ev.hardFailures} · 必过失败 ${ev.requiredCasesFailed}`,
+                    `${evPassedRules}/${ev.ruleResults.length} rules passed · ${ev.hardFailures} hard fail · ${ev.requiredCasesFailed} req fail`,
+                  )
+                : t(
+                    `用例通过 ${detail.casePassed}/${detail.caseTotal} · 已评 ${testedAxes.length}/6 维度`,
+                    `${detail.casePassed}/${detail.caseTotal} cases passed · ${testedAxes.length}/6 dims`,
+                  )}
+            </div>
+            <div className="text-xs muted">
+              {ev && detail.scorecard.grade !== "N/A"
+                ? t(
+                    `内置 6 维参考：评级 ${detail.scorecard.grade} (${detail.scorecard.overall}/100) · 用例 ${detail.casePassed}/${detail.caseTotal}`,
+                    `Built-in 6-dim ref: Grade ${detail.scorecard.grade} (${detail.scorecard.overall}/100) · Cases ${detail.casePassed}/${detail.caseTotal}`,
+                  )
+                : `${formatRubricName(detail.rubricId, detail.rubricId, locale)} · ${formatStatus(detail.traceMode, locale)}`}
             </div>
           </div>
         </div>
 
-        {/* Right: Visual Distribution Bars (Cases + Latency Scale + Token Mix) */}
-        <div className="viz-panel viz-bars-stack">
-          {/* 1. Case Outcome Stacked Bar */}
-          <div className="viz-block">
-            <div className="row-between gap-sm mb-xs">
-              <strong className="text-sm">
-                {t("用例通过分布", "Case Outcome Breakdown")}
-              </strong>
-              <span className="mono text-xs fw-semibold">
-                {passPct}% ({passed}/{detail.caseTotal})
-              </span>
-            </div>
-            <div
-              className="stacked-bar"
-              role="img"
-              aria-label={`Pass ${passPct}%`}
-            >
-              {passed > 0 && (
-                <div
-                  className="sb-seg sb-ok"
-                  style={{ width: `${(passed / caseTotal) * 100}%` }}
-                  title={`${t("通过", "Pass")}: ${passed}`}
-                />
-              )}
-              {warned > 0 && (
-                <div
-                  className="sb-seg sb-warn"
-                  style={{ width: `${(warned / caseTotal) * 100}%` }}
-                  title={`${t("警告", "Warn")}: ${warned}`}
-                />
-              )}
-              {flaky > 0 && (
-                <div
-                  className="sb-seg sb-flaky"
-                  style={{ width: `${(flaky / caseTotal) * 100}%` }}
-                  title={`${t("波动", "Flaky")}: ${flaky}`}
-                />
-              )}
-              {failed > 0 && (
-                <div
-                  className="sb-seg sb-err"
-                  style={{ width: `${(failed / caseTotal) * 100}%` }}
-                  title={`${t("失败", "Fail")}: ${failed}`}
-                />
-              )}
-              {skipped > 0 && (
-                <div
-                  className="sb-seg sb-skip"
-                  style={{ width: `${(skipped / caseTotal) * 100}%` }}
-                  title={`${t("跳过/待执行", "Skipped")}: ${skipped}`}
-                />
+        <div className="exec-findings-col">
+          <div className="exec-section-kicker">
+            {t("诊断要点", "Diagnostic Findings")}
+          </div>
+          {findings.length > 0 ? (
+            <ul className="exec-finding-list">
+              {findings.map((f) => (
+                <li key={f.id} className="exec-finding-row">
+                  <span
+                    className={`status-dot ${f.tone} exec-finding-dot`}
+                    aria-hidden="true"
+                  />
+                  <div className="min-w-0">
+                    <span className="fw-semibold text-ink">{f.title}</span>
+                    <span className="muted"> — {f.detail}</span>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <div className="muted text-sm">
+              {t(
+                "本次运行尚未生成可诊断结论，请在下方查看用例或抓包详情。",
+                "No findings yet — inspect cases or wires below.",
               )}
             </div>
-            <div className="viz-legend-row">
-              <span>
-                <i className="dot-swatch sb-ok" />
-                {t(`通过 ${passed}`, `Pass ${passed}`)}
-              </span>
-              {warned > 0 && (
-                <span>
-                  <i className="dot-swatch sb-warn" />
-                  {t(`警告 ${warned}`, `Warn ${warned}`)}
-                </span>
-              )}
-              {flaky > 0 && (
-                <span>
-                  <i className="dot-swatch sb-flaky" />
-                  {t(`波动 ${flaky}`, `Flaky ${flaky}`)}
-                </span>
-              )}
-              {failed > 0 && (
-                <span>
-                  <i className="dot-swatch sb-err" />
-                  {t(`失败 ${failed}`, `Fail ${failed}`)}
-                </span>
-              )}
-              {skipped > 0 && (
-                <span>
-                  <i className="dot-swatch sb-skip" />
-                  {t(`未完成 ${skipped}`, `Skip ${skipped}`)}
-                </span>
-              )}
-            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Band 2: Adaptive Dimensions + Case & Token Composition */}
+      <div className="exec-band-mid">
+        {/* Left: Dimensions (Radar only when >=3 tested; clean focused bars otherwise) */}
+        <div className="exec-mid-col">
+          <div className="row-between gap-sm mb-sm">
+            <span className="exec-section-kicker m-0">
+              {showRadar
+                ? t("维度雷达与评分", "Dimension Radar & Scores")
+                : t("已测维度评分", "Evaluated Dimensions")}
+            </span>
+            <span className="text-xs muted mono">{testedAxes.length} / 6</span>
           </div>
 
-          {/* 2. Latency Percentile Bars (P50 / P95 / P99) */}
-          <div className="viz-block">
-            <div className="row-between gap-sm mb-xs">
-              <strong className="text-sm">
-                <MetricTerm
-                  term="TTFT"
-                  label={t(
-                    "首字延迟分位 (P50 / P95 / P99)",
-                    "TTFT Percentiles",
-                  )}
-                />
-              </strong>
-              <span className="muted text-xs mono">
-                {metrics.avgDecodeTps !== undefined
-                  ? `${metrics.avgDecodeTps} tok/s`
-                  : metrics.avgE2eTps !== undefined
-                    ? `${metrics.avgE2eTps} E2E tok/s`
-                    : "—"}
-              </span>
+          {testedAxes.length === 0 ? (
+            <div className="muted text-xs">
+              {t(
+                "尚未完成可评分维度（任务运行中、已取消或全部用例跳过）。",
+                "No scored dimensions yet.",
+              )}
             </div>
-            {ttftP50 !== undefined ? (
-              <div className="stack-xs">
-                {(
-                  [
-                    ["P50", ttftP50],
-                    ["P95", ttftP95],
-                    ["P99", ttftP99],
-                  ] as const
-                )
-                  .filter(([, v]) => v !== undefined)
-                  .map(([lbl, val]) => {
-                    const w = Math.max(
-                      6,
-                      Math.min(100, (val! / maxLatencyScale) * 100),
-                    );
-                    const color =
-                      val! <= 3000
-                        ? "var(--dot-ok)"
-                        : val! <= 8000
-                          ? "var(--dot-warn)"
-                          : "var(--dot-err)";
-                    return (
-                      <div key={lbl} className="viz-lat-row">
-                        <span
-                          className="mono text-xs muted"
-                          style={{ width: 28 }}
-                        >
-                          {lbl}
-                        </span>
-                        <div className="progress-track progress-track-sm flex-1">
-                          <div
-                            className="progress-fill"
-                            style={{ width: `${w}%`, background: color }}
-                          />
-                        </div>
-                        <span
-                          className="mono text-xs fw-semibold text-right"
-                          style={{ width: 58 }}
-                        >
-                          {formatDurationCompact(val!)}
+          ) : (
+            <div className={showRadar ? "exec-radar-wrap" : "stack-sm"}>
+              {showRadar && <HexagonRadarChart axes={axes} />}
+              <div className="exec-dim-list">
+                {testedAxes.map((a) => {
+                  const barColor =
+                    a.score >= 85
+                      ? "var(--dot-ok)"
+                      : a.score >= 65
+                        ? "var(--dot-warn)"
+                        : "var(--dot-err)";
+                  return (
+                    <div key={a.label} className="exec-dim-item">
+                      <div className="row-between gap-xs text-xs">
+                        <span className="fw-medium">{a.label}</span>
+                        <span className="mono">
+                          <strong>{a.score}</strong>
+                          <span className="muted">
+                            {" "}
+                            · {a.passed}/{a.total}
+                          </span>
                         </span>
                       </div>
-                    );
-                  })}
+                      <div className="exec-thin-track">
+                        <div
+                          className="exec-thin-fill"
+                          style={{
+                            width: `${Math.max(3, a.score)}%`,
+                            background: barColor,
+                          }}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+                {untestedAxes.length > 0 && (
+                  <div className="text-xs text-subtle mt-2xs">
+                    {t("未测维度：", "Not tested: ")}
+                    {untestedAxes.map((a) => a.label).join(" · ")}
+                  </div>
+                )}
               </div>
-            ) : (
-              <div className="muted text-xs">
-                {t("本次运行暂无首字延迟采样", "No TTFT samples in this run")}
-              </div>
-            )}
-          </div>
-
-          {/* 3. Token Composition Stacked Bar */}
-          <div className="viz-block">
-            <div className="row-between gap-sm mb-xs">
-              <strong className="text-sm">
-                <MetricTerm
-                  term="KV"
-                  label={t("Token 构成与缓存占比", "Token & Cache Mix")}
-                />
-              </strong>
-              <span className="mono text-xs">
-                {(
-                  metrics.totalInputTokens + metrics.totalOutputTokens
-                ).toLocaleString()}{" "}
-                tok · ${metrics.totalEstimatedCostUsd.toFixed(4)}
-              </span>
             </div>
-            {hasTokens ? (
-              <>
-                <div className="stacked-bar">
-                  {freshIn > 0 && (
-                    <div
-                      className="sb-seg sb-in"
-                      style={{ width: `${(freshIn / tokenTotal) * 100}%` }}
-                      title={`${t("常规输入", "Fresh Input")}: ${freshIn.toLocaleString()}`}
-                    />
-                  )}
-                  {cachedRead > 0 && (
-                    <div
-                      className="sb-seg sb-ok"
-                      style={{ width: `${(cachedRead / tokenTotal) * 100}%` }}
-                      title={`${t("KV 缓存命中", "KV Cache Read")}: ${cachedRead.toLocaleString()}`}
-                    />
-                  )}
-                  {reasoning > 0 && (
-                    <div
-                      className="sb-seg sb-flaky"
-                      style={{ width: `${(reasoning / tokenTotal) * 100}%` }}
-                      title={`${t("深度思考", "Reasoning")}: ${reasoning.toLocaleString()}`}
-                    />
-                  )}
-                  {visibleOut > 0 && (
-                    <div
-                      className="sb-seg sb-out"
-                      style={{ width: `${(visibleOut / tokenTotal) * 100}%` }}
-                      title={`${t("正文输出", "Visible Output")}: ${visibleOut.toLocaleString()}`}
-                    />
-                  )}
-                </div>
-                <div className="viz-legend-row">
-                  <span>
-                    <i className="dot-swatch sb-in" />
-                    {t("输入", "In")} {freshIn.toLocaleString()}
-                  </span>
-                  {cachedRead > 0 && (
-                    <span>
-                      <i className="dot-swatch sb-ok" />
-                      {t("缓存命中", "KV")} {cachedRead.toLocaleString()}
-                    </span>
-                  )}
-                  {reasoning > 0 && (
-                    <span>
-                      <i className="dot-swatch sb-flaky" />
-                      {t("思考", "Think")} {reasoning.toLocaleString()}
-                    </span>
-                  )}
-                  <span>
-                    <i className="dot-swatch sb-out" />
-                    {t("正文", "Out")} {visibleOut.toLocaleString()}
-                  </span>
-                </div>
-              </>
-            ) : (
-              <div className="muted text-xs">
-                {t("暂无 Token 用量上报", "No token usage reported")}
+          )}
+        </div>
+
+        {/* Right: Quiet Proportional Bars (Case Outcomes + Token Composition) */}
+        <div className="exec-mid-col">
+          <div className="stack-md">
+            <div>
+              <div className="row-between gap-sm mb-xs">
+                <span className="exec-section-kicker m-0">
+                  {t("用例通过率", "Case Outcomes")}
+                </span>
+                <span className="mono text-xs fw-semibold">
+                  {passPct}% · {detail.casePassed}/{detail.caseTotal}
+                </span>
               </div>
-            )}
+              <div className="exec-thin-stacked">
+                {detail.casePassed > 0 && (
+                  <div
+                    className="sb-seg sb-ok"
+                    style={{
+                      width: `${(detail.casePassed / caseDenom) * 100}%`,
+                    }}
+                  />
+                )}
+                {detail.caseWarned > 0 && (
+                  <div
+                    className="sb-seg sb-warn"
+                    style={{
+                      width: `${(detail.caseWarned / caseDenom) * 100}%`,
+                    }}
+                  />
+                )}
+                {detail.caseFlaky > 0 && (
+                  <div
+                    className="sb-seg sb-flaky"
+                    style={{
+                      width: `${(detail.caseFlaky / caseDenom) * 100}%`,
+                    }}
+                  />
+                )}
+                {detail.caseFailed > 0 && (
+                  <div
+                    className="sb-seg sb-err"
+                    style={{
+                      width: `${(detail.caseFailed / caseDenom) * 100}%`,
+                    }}
+                  />
+                )}
+                {skippedCount > 0 && (
+                  <div
+                    className="sb-seg sb-skip"
+                    style={{ width: `${(skippedCount / caseDenom) * 100}%` }}
+                  />
+                )}
+              </div>
+              <div className="viz-legend-row">
+                <span>
+                  <i className="dot-swatch sb-ok" />
+                  {t(`通过 ${detail.casePassed}`, `Pass ${detail.casePassed}`)}
+                </span>
+                {detail.caseFailed > 0 && (
+                  <span>
+                    <i className="dot-swatch sb-err" />
+                    {t(
+                      `失败 ${detail.caseFailed}`,
+                      `Fail ${detail.caseFailed}`,
+                    )}
+                  </span>
+                )}
+                {detail.caseWarned > 0 && (
+                  <span>
+                    <i className="dot-swatch sb-warn" />
+                    {t(
+                      `警告 ${detail.caseWarned}`,
+                      `Warn ${detail.caseWarned}`,
+                    )}
+                  </span>
+                )}
+                {detail.caseFlaky > 0 && (
+                  <span>
+                    <i className="dot-swatch sb-flaky" />
+                    {t(`波动 ${detail.caseFlaky}`, `Flaky ${detail.caseFlaky}`)}
+                  </span>
+                )}
+                {skippedCount > 0 && (
+                  <span>
+                    <i className="dot-swatch sb-skip" />
+                    {t(`跳过 ${skippedCount}`, `Skip ${skippedCount}`)}
+                  </span>
+                )}
+              </div>
+            </div>
+
+            <div>
+              <div className="row-between gap-sm mb-xs">
+                <span className="exec-section-kicker m-0">
+                  {t("Token 与缓存构成", "Tokens & Cache Mix")}
+                </span>
+                <span className="mono text-xs muted">
+                  {tokenTotal.toLocaleString()} tok
+                </span>
+              </div>
+              {tokenTotal > 0 ? (
+                <>
+                  <div className="exec-thin-stacked">
+                    {freshIn > 0 && (
+                      <div
+                        className="sb-seg"
+                        style={{
+                          width: `${(freshIn / tokenTotal) * 100}%`,
+                          background: "var(--bar-2)",
+                        }}
+                      />
+                    )}
+                    {cachedRead > 0 && (
+                      <div
+                        className="sb-seg sb-ok"
+                        style={{ width: `${(cachedRead / tokenTotal) * 100}%` }}
+                      />
+                    )}
+                    {reasoning > 0 && (
+                      <div
+                        className="sb-seg"
+                        style={{
+                          width: `${(reasoning / tokenTotal) * 100}%`,
+                          background: "var(--bar-4)",
+                        }}
+                      />
+                    )}
+                    {visibleOut > 0 && (
+                      <div
+                        className="sb-seg"
+                        style={{
+                          width: `${(visibleOut / tokenTotal) * 100}%`,
+                          background: "var(--ink)",
+                        }}
+                      />
+                    )}
+                  </div>
+                  <div className="viz-legend-row">
+                    <span>
+                      <i
+                        className="dot-swatch"
+                        style={{ background: "var(--bar-2)" }}
+                      />
+                      {t("输入", "In")} {freshIn.toLocaleString()}
+                    </span>
+                    {cachedRead > 0 && (
+                      <span>
+                        <i className="dot-swatch sb-ok" />
+                        {t("KV 缓存", "KV")} {cachedRead.toLocaleString()}
+                      </span>
+                    )}
+                    {reasoning > 0 && (
+                      <span>
+                        <i
+                          className="dot-swatch"
+                          style={{ background: "var(--bar-4)" }}
+                        />
+                        {t("思考", "Think")} {reasoning.toLocaleString()}
+                      </span>
+                    )}
+                    <span>
+                      <i
+                        className="dot-swatch"
+                        style={{ background: "var(--ink)" }}
+                      />
+                      {t("正文", "Out")} {visibleOut.toLocaleString()}
+                    </span>
+                  </div>
+                </>
+              ) : (
+                <div className="muted text-xs">
+                  {t("暂无 Token 上报", "No token usage")}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Band 3: Hairline 5-Metric Instrument Strip (zero duplicate cards!) */}
+      <div className="exec-metric-strip">
+        <div className="exec-metric-cell">
+          <div className="exec-metric-head">
+            <MetricTerm term="TTFT" label={t("首字延迟", "TTFT P50")} />
+            {ttftTone && <span className={`status-dot ${ttftTone}`} />}
+          </div>
+          <div className="exec-metric-val mono">
+            {ttftP50 !== undefined ? formatDurationCompact(ttftP50) : "—"}
+          </div>
+          <div className="exec-metric-sub mono">
+            {ttftP95 !== undefined
+              ? `P95 ${formatDurationCompact(ttftP95)}${ttfcP50 !== undefined ? ` · TTFC ${formatDurationCompact(ttfcP50)}` : ""}`
+              : t("无首字采样", "No samples")}
+          </div>
+        </div>
+
+        <div className="exec-metric-cell">
+          <div className="exec-metric-head">
+            <MetricTerm term="TPS" label={t("解码速度", "Decode TPS")} />
+            {tpsTone && <span className={`status-dot ${tpsTone}`} />}
+          </div>
+          <div className="exec-metric-val mono">
+            {tpsPrimary !== undefined ? `${tpsPrimary} tok/s` : "—"}
+          </div>
+          <div className="exec-metric-sub mono">
+            {metrics.avgTpotMs !== undefined
+              ? `TPOT ${Math.round(metrics.avgTpotMs)}ms/tok`
+              : metrics.avgE2eTps !== undefined
+                ? `E2E ${metrics.avgE2eTps} tok/s`
+                : "—"}
+          </div>
+        </div>
+
+        <div className="exec-metric-cell">
+          <div className="exec-metric-head">
+            <MetricTerm term="ITL" label={t("流式抖动", "Stream Jitter")} />
+            {itlTone && <span className={`status-dot ${itlTone}`} />}
+          </div>
+          <div className="exec-metric-val mono">
+            {metrics.itlP95Ms !== undefined
+              ? formatDurationCompact(metrics.itlP95Ms)
+              : "—"}
+          </div>
+          <div className="exec-metric-sub">
+            {metrics.totalStallCount > 0
+              ? t(
+                  `卡顿 ${metrics.totalStallCount} 次 (${formatDurationCompact(metrics.totalStallMs)})`,
+                  `${metrics.totalStallCount} stalls (${formatDurationCompact(metrics.totalStallMs)})`,
+                )
+              : metrics.avgPrefillTps !== undefined
+                ? t(
+                    `预填充 ${metrics.avgPrefillTps} tok/s`,
+                    `Prefill ${metrics.avgPrefillTps} tok/s`,
+                  )
+                : t("无卡顿", "Smooth")}
+          </div>
+        </div>
+
+        <div className="exec-metric-cell">
+          <div className="exec-metric-head">
+            <MetricTerm term="KV" label={t("KV 缓存", "KV Cache")} />
+            {metrics.cacheHitRatePct !== undefined &&
+              metrics.cacheHitRatePct >= 10 && (
+                <span className="status-dot ok" />
+              )}
+          </div>
+          <div className="exec-metric-val mono">{kvValue}</div>
+          <div className="exec-metric-sub">
+            {metrics.totalCacheReadTokens > 0
+              ? t(
+                  `读 ${metrics.totalCacheReadTokens.toLocaleString()} · 省 ${metrics.cacheSavingsPct ?? 0}%`,
+                  `Read ${metrics.totalCacheReadTokens.toLocaleString()} · -${metrics.cacheSavingsPct ?? 0}%`,
+                )
+              : t("未触发命中", "No cache hit")}
+          </div>
+        </div>
+
+        <div className="exec-metric-cell">
+          <div className="exec-metric-head">
+            <MetricTerm term="COST" label={t("估算费用", "Est. Spend")} />
+          </div>
+          <div className="exec-metric-val mono">
+            ${metrics.totalEstimatedCostUsd.toFixed(4)}
+          </div>
+          <div className="exec-metric-sub mono">
+            {metrics.effectiveUsdPer1MOutput !== undefined
+              ? `$${metrics.effectiveUsdPer1MOutput}/1M${metrics.tpsPerUsd ? ` · ${metrics.tpsPerUsd} TPS/$` : ""}`
+              : `${metrics.totalInputTokens.toLocaleString()} / ${metrics.totalOutputTokens.toLocaleString()}`}
           </div>
         </div>
       </div>

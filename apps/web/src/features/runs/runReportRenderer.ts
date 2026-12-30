@@ -75,14 +75,24 @@ function buildInlineGaugeSvg(
 function buildInlineRadarSvg(
   dims: ReadonlyArray<{ name: string; score: number; tested: boolean }>,
 ): string {
-  const size = 220;
-  const cx = 110;
-  const cy = 110;
-  const maxR = 72;
+  const vbW = 264;
+  const vbH = 208;
+  const cx = vbW / 2;
+  const cy = vbH / 2;
+  const maxR = 62;
   const pt = (idx: number, val: number) => {
     const a = -Math.PI / 2 + (idx * 2 * Math.PI) / dims.length;
     const rad = (Math.max(0, Math.min(100, val)) / 100) * maxR;
     return [cx + rad * Math.cos(a), cy + rad * Math.sin(a)] as const;
+  };
+  const labelPos = (idx: number) => {
+    const [ox, oy] = pt(idx, 100);
+    if (idx === 0) return [cx, oy - 14, "middle"] as const;
+    if (idx === 3) return [cx, oy + 16, "middle"] as const;
+    if (idx === 1 || idx === 2) {
+      return [ox + 11, oy + (idx === 1 ? -1 : 3), "start"] as const;
+    }
+    return [ox - 11, oy + (idx === 5 ? -1 : 3), "end"] as const;
   };
   const rings = [25, 50, 75, 100]
     .map((lv) => {
@@ -109,12 +119,12 @@ function buildInlineRadarSvg(
     .join(" ");
   const poly =
     testedCount > 0
-      ? `<polygon points="${dataPts}" fill="rgba(37,99,235,0.14)" stroke="#0f172a" stroke-width="1.8" stroke-linejoin="round"/>`
+      ? `<polygon points="${dataPts}" fill="rgba(15,23,42,0.08)" stroke="#0f172a" stroke-width="1.8" stroke-linejoin="round"/>`
       : "";
   const dotsAndLabels = dims
     .map((d, i) => {
       const [dx, dy] = pt(i, d.tested ? Math.max(8, d.score) : 0);
-      const [lx, ly] = pt(i, 126);
+      const [lx, ly, anchor] = labelPos(i);
       const fill = !d.tested
         ? "#94a3b8"
         : d.score >= 85
@@ -122,10 +132,10 @@ function buildInlineRadarSvg(
           : d.score >= 65
             ? "#f59e0b"
             : "#ef4444";
-      return `${d.tested ? `<circle cx="${dx.toFixed(1)}" cy="${dy.toFixed(1)}" r="3.6" fill="${fill}" stroke="#fff" stroke-width="1.2"/>` : ""}<text x="${lx.toFixed(1)}" y="${ly.toFixed(1)}" text-anchor="middle" dominant-baseline="middle" font-size="10.5" font-weight="${d.tested ? "600" : "400"}" fill="${d.tested ? "#0f172a" : "#94a3b8"}">${escapeReportHtml(d.name)}</text>`;
+      return `${d.tested ? `<circle cx="${dx.toFixed(1)}" cy="${dy.toFixed(1)}" r="3.6" fill="${fill}" stroke="#fff" stroke-width="1.2"/>` : ""}<text x="${lx.toFixed(1)}" y="${ly.toFixed(1)}" text-anchor="${anchor}" dominant-baseline="middle" font-size="11" font-weight="${d.tested ? "600" : "400"}" fill="${d.tested ? "#0f172a" : "#94a3b8"}">${escapeReportHtml(d.name)}</text>`;
     })
     .join("");
-  return `<svg width="${size}" height="${size}" viewBox="0 0 ${size} ${size}" style="display:block;margin:0 auto">${rings}${spokes}${poly}${dotsAndLabels}</svg>`;
+  return `<svg width="240" height="190" viewBox="0 0 ${vbW} ${vbH}" style="display:block;margin:0 auto">${rings}${spokes}${poly}${dotsAndLabels}</svg>`;
 }
 
 interface CompatibilityTable {
@@ -527,8 +537,9 @@ export function buildRunHtmlReport(
       detail.caseFlaky -
       detail.caseFailed,
   );
-  const radarVisualBlock = `<div class="viz-report-grid">
-    <div>${radarSvg}</div>
+  const showExportRadar = testedDims.length >= 3;
+  const radarVisualBlock = `<div class="viz-report-grid"${showExportRadar ? "" : ' style="grid-template-columns:1fr"'}>
+    ${showExportRadar ? `<div>${radarSvg}</div>` : ""}
     <div>
       <div class="dim-row" style="margin-bottom:6px"><b>${zh ? "用例结果分布" : "Case Outcomes"}</b><span class="mono">${passPct}% (${detail.casePassed}/${detail.caseTotal})</span></div>
       <div class="stacked-bar">
@@ -899,12 +910,12 @@ export function buildRunHtmlReport(
   );
   const diagCardsHtml =
     diagnosticFindings.length > 0
-      ? `<div class="diag-list">${diagnosticFindings
+      ? `<ul class="diag-list">${diagnosticFindings
           .map(
             (f) =>
-              `<div class="diag-card ${f.tone}"><b>${escapeReportHtml(f.title)}：</b>${escapeReportHtml(f.detail)}</div>`,
+              `<li class="diag-row"><span class="diag-dot ${f.tone}"></span><div><b>${escapeReportHtml(f.title)}</b><span class="diag-detail"> — ${escapeReportHtml(f.detail)}</span></div></li>`,
           )
-          .join("")}</div>`
+          .join("")}</ul>`
       : "";
   const bodyClasses = [embedded ? "embedded" : "", `tpl-${template}`]
     .filter(Boolean)
@@ -972,7 +983,7 @@ ${FORMAL_REPORT_CSS}
       </div>
       ${diagCardsHtml}
       <div class="kpi-grid">
-        <div class="kpi-card"><div class="kpi-k">${zh ? "综合得分 / 通过率" : "Score & Pass Rate"}</div><div class="kpi-v">${testedOverall ? `${s.overall}/100` : `${passPct}%`}</div><div class="kpi-sub">${detail.casePassed}/${detail.caseTotal} ${zh ? "项通过" : "passed"} · ${zh ? "评级" : "Grade"} ${escapeReportHtml(s.grade)}</div></div>
+        <div class="kpi-card"><div class="kpi-k">${zh ? "综合得分 / 通过率" : "Score & Pass Rate"}</div><div class="kpi-v">${testedOverall ? `${ev ? ev.customScore : s.overall}/100` : `${passPct}%`}</div><div class="kpi-sub">${detail.casePassed}/${detail.caseTotal} ${zh ? "项通过" : "passed"} · ${ev ? escapeReportHtml(ev.verdictLabel) : `${zh ? "评级" : "Grade"} ${escapeReportHtml(s.grade)}`}</div></div>
         <div class="kpi-card"><div class="kpi-k">${zh ? "首字延迟 P50 / P95" : "TTFT P50 / P95"}</div><div class="kpi-v">${escapeReportHtml(ttftVal)}</div><div class="kpi-sub">${escapeReportHtml(ttftSub)}</div></div>
         <div class="kpi-card"><div class="kpi-k">${zh ? "KV 缓存命中率" : "KV Cache Hit Rate"}</div><div class="kpi-v">${escapeReportHtml(kvCardVal)}</div><div class="kpi-sub">${escapeReportHtml(kvCardSub)}</div></div>
         <div class="kpi-card"><div class="kpi-k">${zh ? "估算费用与输出速度" : "Est. Spend & Throughput"}</div><div class="kpi-v">$${m.totalEstimatedCostUsd.toFixed(4)}</div><div class="kpi-sub">${escapeReportHtml(tpsSub)}</div></div>

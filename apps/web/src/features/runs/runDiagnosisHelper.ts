@@ -261,6 +261,46 @@ export function buildRunDiagnosticHighlights(
     });
   }
 
+  if (
+    findings.length === 0 &&
+    (detail.status === "failed" ||
+      detail.status === "budget_exceeded" ||
+      detail.status === "cancelled" ||
+      detail.status === "aborted_on_restart" ||
+      (detail.caseTotal > 0 && detail.casePassed === 0))
+  ) {
+    const firstIssueCase = detail.cases.find((c) => c.status !== "passed");
+    const reasonText =
+      firstIssueCase?.error?.message ||
+      firstIssueCase?.assertions.find((a) => !a.passed)?.message ||
+      firstIssueCase?.assertions[0]?.message;
+    findings.push({
+      id: "run-incomplete",
+      tone:
+        detail.status === "cancelled" || detail.status === "aborted_on_restart"
+          ? "neutral"
+          : "err",
+      title:
+        detail.status === "budget_exceeded"
+          ? locale === "zh"
+            ? "达到预算上限后自动停止"
+            : "Stopped at budget cap"
+          : detail.status === "cancelled" ||
+              detail.status === "aborted_on_restart"
+            ? locale === "zh"
+              ? "本次体检已中途取消"
+              : "Audit was cancelled before completion"
+            : locale === "zh"
+              ? `本次体检未产生有效通过用例（0/${detail.caseTotal}）`
+              : `No cases passed (0/${detail.caseTotal})`,
+      detail:
+        reasonText ||
+        (locale === "zh"
+          ? "请在下方「用例诊断」或「报文抓包」查看具体中断与超时原因。"
+          : "Inspect Cases Diagnostics or Wire Inspector below for the exact error."),
+    });
+  }
+
   return findings.slice(0, 3);
 }
 
