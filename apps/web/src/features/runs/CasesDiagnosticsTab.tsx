@@ -8,12 +8,9 @@ import {
   formatStatus,
   localizeRunText,
   useI18n,
+  type Locale,
 } from "../../shared/i18n/index.tsx";
-import {
-  CopyButton,
-  StatusPill,
-  toneForStatus,
-} from "../../shared/ui/index.ts";
+import { CopyButton, Icons, toneForStatus } from "../../shared/ui/index.ts";
 import { computeCaseKvSummary } from "./runMetricsHelper.ts";
 
 const STATUS_FILTERS = [
@@ -33,6 +30,49 @@ function matchesCaseFilter(status: string, filter: StatusFilterKey): boolean {
   return status === filter;
 }
 
+/** Strips redundant leading "[openai-chat]" or "[gemini-generate/raw]" prefix since Protocol/Driver has its own column. */
+function cleanCaseTitle(title: string, locale: Locale): string {
+  const stripped = title.replace(/^\[[a-z0-9/_-]+\]\s*/i, "").trim();
+  return localizeRunText(stripped || title, locale);
+}
+
+/** Picks the single most informative one-line takeaway for a collapsed row. */
+function buildRowTakeaway(c: CaseResult, locale: Locale): string {
+  const failed = c.assertions.find((a) => !a.passed);
+  if (failed) {
+    const name = localizeRunText(failed.name, locale);
+    const msg = dedupeAssertionMessage(
+      name,
+      localizeRunText(failed.message, locale),
+    );
+    return msg ? `${name}：${msg}` : name;
+  }
+  if (c.error?.message) {
+    return localizeRunText(c.error.message, locale);
+  }
+  if (c.assertions.length === 0) return "—";
+
+  // Prefer high-signal passing assertions (real streaming, model reply, HTTP status)
+  const preferred =
+    c.assertions.find((a) => /incremental streaming/i.test(a.name)) ??
+    c.assertions.find((a) => /non-empty model output/i.test(a.name)) ??
+    c.assertions.find((a) => /authenticity verdict/i.test(a.name)) ??
+    c.assertions.find((a) => /schema|tool/i.test(a.name)) ??
+    c.assertions[0]!;
+  const name = localizeRunText(preferred.name, locale);
+  const msg = dedupeAssertionMessage(
+    name,
+    localizeRunText(preferred.message, locale),
+  );
+  return msg || name;
+}
+
+function formatThresholdBadge(threshold: string, locale: Locale): string {
+  if (locale !== "zh") return threshold;
+  if (threshold === "incremental chunks") return "真流式增量";
+  return threshold.replace("<=", "≤").replace(">=", "≥");
+}
+
 interface CasesDiagnosticsTabProps {
   cases: CaseResult[];
   onCopyError: () => void;
@@ -44,6 +84,25 @@ export function CasesDiagnosticsTab({
 }: CasesDiagnosticsTabProps) {
   const { locale, t } = useI18n();
   const [statusFilter, setStatusFilter] = useState<StatusFilterKey>("all");
+  const [query, setQuery] = useState("");
+  const [showFormulas, setShowFormulas] = useState(false);
+
+  // Auto-expand up to first 3 failed/warning/flaky cases so issues surface immediately while passing rows stay compact
+  const [expandedIds, setExpandedIds] = useState<Set<string>>(() => {
+    const initial = new Set<string>();
+    for (const c of cases) {
+      if (
+        c.status === "failed" ||
+        c.status === "error" ||
+        c.status === "warning" ||
+        c.status === "flaky"
+      ) {
+        initial.add(c.id);
+        if (initial.size >= 3) break;
+      }
+    }
+    return initial;
+  });
 
   const statusCounts = useMemo(() => {
     const counts: Record<StatusFilterKey, number> = {
@@ -70,10 +129,41 @@ export function CasesDiagnosticsTab({
     return counts;
   }, [cases]);
 
-  const filteredCases = useMemo(
-    () => cases.filter((c) => matchesCaseFilter(c.status, statusFilter)),
-    [cases, statusFilter],
-  );
+  const filteredCases = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return cases.filter((c) => {
+      if (!matchesCaseFilter(c.status, statusFilter)) return false;
+      if (!q) return true;
+      return (
+        c.caseId.toLowerCase().includes(q) ||
+        (c.ruleId ?? "").toLowerCase().includes(q) ||
+        c.title.toLowerCase().includes(q) ||
+        c.protocol.toLowerCase().includes(q) ||
+        cleanCaseTitle(c.title, locale).toLowerCase().includes(q)
+      );
+    });
+  }, [cases, statusFilter, query, locale]);
+
+  const allExpanded =
+    filteredCases.length > 0 &&
+    filteredCases.every((c) => expandedIds.has(c.id));
+
+  const toggleRow = (id: string) => {
+    setExpandedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const toggleExpandAll = () => {
+    if (allExpanded) {
+      setExpandedIds(new Set());
+    } else {
+      setExpandedIds(new Set(filteredCases.map((c) => c.id)));
+    }
+  };
 
   return (
     <section className="card">
@@ -84,243 +174,406 @@ export function CasesDiagnosticsTab({
           </h2>
           <p className="card-desc">
             {t(
-              "按结果筛选，查看判定公式阈值并一键复制脱敏复现 curl。",
-              "Filter by outcome, inspect formula thresholds, and copy 1-click redacted curl repros.",
+              "异常项默认展开，点击任意行查看逐条校验细节，支持一键复制脱敏复现 curl。",
+              "Issues auto-expand; click any row to inspect structured assertions and copy redacted curl repros.",
             )}
           </p>
         </div>
-      </div>
-
-      <div className="chip-group mt-0 mb-md">
-        {STATUS_FILTERS.map((st) => {
-          const count = statusCounts[st];
-          const isZero = st !== "all" && count === 0;
-          return (
+        {filteredCases.length > 0 && (
+          <div className="row gap-xs">
             <button
-              key={st}
               type="button"
-              className={`chip ${statusFilter === st ? "selected" : ""}${isZero ? " chip-zero" : ""}`}
-              onClick={() => setStatusFilter(st)}
+              className="btn btn-sm"
+              onClick={toggleExpandAll}
             >
-              <span>{formatStatus(st, locale)}</span>
-              <span className="chip-count">{count}</span>
+              {allExpanded
+                ? t("全部收起", "Collapse All")
+                : t(
+                    `全部展开 (${filteredCases.length})`,
+                    `Expand All (${filteredCases.length})`,
+                  )}
             </button>
-          );
-        })}
+          </div>
+        )}
       </div>
 
-      <div className="table-wrap">
-        <table className="table cases-table">
-          <thead>
-            <tr>
-              <th className="case-col-id">{t("规则 / 用例", "Rule / Case")}</th>
-              <th className="case-col-protocol">
-                {t("协议 / 驱动", "Protocol / Driver")}
-              </th>
-              <th className="case-col-status">{t("状态", "Status")}</th>
-              <th className="case-col-duration">{t("耗时", "Duration")}</th>
-              <th className="case-col-diag">
-                {t("断言与根因诊断", "Assertions & Diagnostics")}
-              </th>
-            </tr>
-          </thead>
-          <tbody>
-            {filteredCases.length === 0 ? (
-              <tr>
-                <td colSpan={5} className="table-empty-cell">
-                  {t(
-                    "当前筛选条件下暂无用例记录。",
-                    "No cases match the selected filter.",
-                  )}
-                </td>
-              </tr>
-            ) : (
-              filteredCases.map((c) => {
-                const kv = computeCaseKvSummary(c);
-                const hasTokens = kv.effectiveInput > 0 || kv.outputTokens > 0;
-                const attempts = c.attempts ?? 1;
-                const fullProtocol = formatProtocolLabel(c.protocol, locale);
-                const ttftMs = c.waterfall?.ttftMs ?? c.ttftMs;
-                return (
-                  <tr key={c.id}>
-                    <td className="case-col-id">
-                      <div className="case-id">
-                        {c.ruleId ? `[${c.ruleId}] ` : ""}
-                        {c.caseId}
+      {/* Filter chips + optional search when >= 6 cases */}
+      <div className="row-between row-wrap gap-sm mb-md">
+        <div className="chip-group m-0">
+          {STATUS_FILTERS.map((st) => {
+            const count = statusCounts[st];
+            const isZero = st !== "all" && count === 0;
+            return (
+              <button
+                key={st}
+                type="button"
+                className={`chip ${statusFilter === st ? "selected" : ""}${isZero ? " chip-zero" : ""}`}
+                onClick={() => setStatusFilter(st)}
+              >
+                <span>{formatStatus(st, locale)}</span>
+                <span className="chip-count">{count}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        {cases.length >= 6 && (
+          <div className="input-search-wrap" style={{ width: 220 }}>
+            <input
+              type="search"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder={t("筛选规则、用例或协议…", "Filter rule or case…")}
+              aria-label={t("筛选用例", "Filter cases")}
+            />
+            <span className="input-search-icon">
+              <Icons.Search size={13} />
+            </span>
+          </div>
+        )}
+      </div>
+
+      {/* Hairline-divided scannable case list */}
+      <div className="case-matrix">
+        <div className="case-row-grid case-head-row" aria-hidden="true">
+          <span>{t("检测项 / 规则", "Check / Rule")}</span>
+          <span>{t("协议", "Protocol")}</span>
+          <span className="text-right">{t("耗时 / 首字", "Latency")}</span>
+          <span className="text-right">{t("Token", "Tokens")}</span>
+          <span className="case-head-checks">{t("校验结果", "Checks")}</span>
+          <span className="text-right">{t("操作", "Action")}</span>
+        </div>
+
+        {filteredCases.length === 0 ? (
+          <div className="case-empty">
+            {t(
+              "当前筛选条件下暂无用例记录。",
+              "No cases match the selected filter.",
+            )}
+          </div>
+        ) : (
+          filteredCases.map((c) => {
+            const isOpen = expandedIds.has(c.id);
+            const kv = computeCaseKvSummary(c);
+            const hasTokens = kv.effectiveInput > 0 || kv.outputTokens > 0;
+            const attempts = c.attempts ?? 1;
+            const fullProtocol = formatProtocolLabel(c.protocol, locale);
+            const ttftMs = c.waterfall?.ttftMs ?? c.ttftMs;
+            const tone = toneForStatus(c.status);
+            const displayTitle = cleanCaseTitle(c.title, locale);
+            const passedAsserts = c.assertions.filter((a) => a.passed).length;
+            const totalAsserts = c.assertions.length;
+            const failedAsserts = totalAsserts - passedAsserts;
+            const takeaway = buildRowTakeaway(c, locale);
+            const hasFormulas = c.assertions.some((a) => Boolean(a.formula));
+            const diagCount = (c.diagnostics ?? []).length;
+
+            return (
+              <div
+                key={c.id}
+                className={`case-item${isOpen ? " is-open" : ""}${tone === "err" ? " is-err" : ""}`}
+              >
+                <div className="case-row-grid case-row-main">
+                  {/* Col 1: Clickable expand button + title + rule/caseId */}
+                  <button
+                    type="button"
+                    className="case-expand-trigger"
+                    aria-expanded={isOpen}
+                    onClick={() => toggleRow(c.id)}
+                  >
+                    <span
+                      className={`case-chevron${isOpen ? " open" : ""}`}
+                      aria-hidden="true"
+                    >
+                      <Icons.ChevronRight size={14} />
+                    </span>
+                    <span
+                      className={`status-dot ${tone} case-row-dot`}
+                      title={formatStatus(c.status, locale)}
+                    />
+                    <div className="case-name-block">
+                      <div className="case-display-title" title={displayTitle}>
+                        {displayTitle}
                       </div>
-                      <div className="muted case-title">
-                        {localizeRunText(c.title, locale)}
-                      </div>
-                      {hasTokens && (
-                        <div className="case-token-strip mono">
-                          <span>
-                            {t("输入", "In")}{" "}
-                            {kv.effectiveInput.toLocaleString()}
-                          </span>
-                          <span>·</span>
-                          <span>
-                            {t("输出", "Out")}{" "}
-                            {kv.outputTokens.toLocaleString()}
-                          </span>
-                          {kv.cacheRead > 0 && (
-                            <>
-                              <span>·</span>
-                              <span className="kv-hit-badge">
-                                {t("KV 命中", "KV Hit")}{" "}
-                                {kv.cacheRead.toLocaleString()} (
-                                {kv.cacheHitRatePct ?? 0}%)
-                              </span>
-                            </>
-                          )}
-                          {kv.cacheCreate > 0 && (
-                            <>
-                              <span>·</span>
-                              <span>
-                                {t("缓存写", "Cache Write")}{" "}
-                                {kv.cacheCreate.toLocaleString()}
-                              </span>
-                            </>
-                          )}
-                          {kv.reasoningTokens > 0 && (
-                            <>
-                              <span>·</span>
-                              <span>
-                                {t("思考", "Think")}{" "}
-                                {kv.reasoningTokens.toLocaleString()}
-                              </span>
-                            </>
-                          )}
-                          {kv.speedupRatio && (
-                            <>
-                              <span>·</span>
-                              <span>
-                                {t("缓存加速", "Speedup")} {kv.speedupRatio}x
-                              </span>
-                            </>
-                          )}
-                        </div>
-                      )}
-                      {Array.isArray(c.metrics?.reasoningTokensByTurn) && (
-                        <div className="muted mt-2xs">
-                          {t("每轮思考 Token：", "Reasoning tokens/turn: ")}
-                          {c.metrics.reasoningTokensByTurn
-                            .map((n) => n ?? t("未上报", "unreported"))
-                            .join(" / ")}
-                        </div>
-                      )}
-                      {c.reproCurl && (
-                        <CopyButton
-                          text={c.reproCurl}
-                          label={t("复制脱敏 curl", "Copy Redacted curl")}
-                          copiedLabel={t("已复制 curl", "Copied curl")}
-                          className="btn btn-secondary btn-sm mt-sm"
-                          iconSize={12}
-                          onError={onCopyError}
-                        />
-                      )}
-                    </td>
-                    <td className="case-col-protocol">
-                      <div className="case-protocol-name" title={fullProtocol}>
-                        {formatProtocolCompact(c.protocol, locale)}
-                      </div>
-                      <div className="case-meta-sub">
-                        <span className="case-driver-tag">{c.driver}</span>
-                        <span
-                          className={`case-attempt-tag${attempts > 1 ? " retry" : ""}`}
-                          title={t(
-                            `共执行 ${attempts} 次尝试`,
-                            `${attempts} attempt(s)`,
-                          )}
-                        >
-                          {t(`第 ${attempts} 次`, `att ${attempts}`)}
+                      <div className="case-id-sub mono">
+                        {c.ruleId && (
+                          <span className="case-rule-code">{c.ruleId}</span>
+                        )}
+                        <span className="truncate" title={c.caseId}>
+                          {c.caseId}
                         </span>
                       </div>
-                    </td>
-                    <td className="case-col-status">
-                      <StatusPill
-                        label={formatStatus(c.status, locale)}
-                        tone={toneForStatus(c.status)}
-                      />
-                    </td>
-                    <td
-                      className="case-col-duration mono"
-                      title={`${Math.round(c.durationMs).toLocaleString()} ms`}
+                    </div>
+                  </button>
+
+                  {/* Col 2: Protocol & driver */}
+                  <button
+                    type="button"
+                    className="case-cell-btn"
+                    tabIndex={-1}
+                    onClick={() => toggleRow(c.id)}
+                  >
+                    <div className="case-protocol-name" title={fullProtocol}>
+                      {formatProtocolCompact(c.protocol, locale)}
+                    </div>
+                    <div className="case-meta-sub">
+                      <span className="case-driver-tag">{c.driver}</span>
+                      {attempts > 1 && (
+                        <span className="case-attempt-tag retry">
+                          {t(`第 ${attempts} 次`, `att ${attempts}`)}
+                        </span>
+                      )}
+                    </div>
+                  </button>
+
+                  {/* Col 3: Duration & TTFT */}
+                  <button
+                    type="button"
+                    className="case-cell-btn text-right mono"
+                    tabIndex={-1}
+                    title={`${Math.round(c.durationMs).toLocaleString()} ms`}
+                    onClick={() => toggleRow(c.id)}
+                  >
+                    <div className="case-duration-primary">
+                      {formatDurationCompact(c.durationMs)}
+                    </div>
+                    <div className="case-duration-sub">
+                      {ttftMs !== undefined && Number.isFinite(ttftMs)
+                        ? `TTFT ${formatDurationCompact(ttftMs)}`
+                        : "—"}
+                    </div>
+                  </button>
+
+                  {/* Col 4: Tokens & KV / Reasoning */}
+                  <button
+                    type="button"
+                    className="case-cell-btn text-right mono"
+                    tabIndex={-1}
+                    onClick={() => toggleRow(c.id)}
+                  >
+                    {hasTokens ? (
+                      <>
+                        <div className="case-tok-primary">
+                          {kv.effectiveInput.toLocaleString()} →{" "}
+                          {kv.outputTokens.toLocaleString()}
+                        </div>
+                        <div className="case-tok-sub">
+                          {kv.cacheRead > 0 ? (
+                            <span className="kv-hit-inline">
+                              KV {kv.cacheHitRatePct ?? 0}%
+                            </span>
+                          ) : kv.reasoningTokens > 0 ? (
+                            <span>
+                              {t("思考", "Think")}{" "}
+                              {kv.reasoningTokens.toLocaleString()}
+                            </span>
+                          ) : (
+                            <span>{t("入/出", "in/out")}</span>
+                          )}
+                        </div>
+                      </>
+                    ) : (
+                      <span className="muted">—</span>
+                    )}
+                  </button>
+
+                  {/* Col 5: Check summary & 1-line takeaway */}
+                  <button
+                    type="button"
+                    className="case-cell-btn case-summary-cell"
+                    tabIndex={-1}
+                    onClick={() => toggleRow(c.id)}
+                  >
+                    <div className="case-check-head">
+                      <span className={`case-check-badge tone-${tone}`}>
+                        {totalAsserts > 0
+                          ? failedAsserts > 0
+                            ? t(
+                                `${passedAsserts}/${totalAsserts} · ${failedAsserts} 项异常`,
+                                `${passedAsserts}/${totalAsserts} · ${failedAsserts} failed`,
+                              )
+                            : t(
+                                `${passedAsserts}/${totalAsserts} 通过`,
+                                `${passedAsserts}/${totalAsserts} passed`,
+                              )
+                          : formatStatus(c.status, locale)}
+                      </span>
+                      {diagCount > 0 && (
+                        <span className="case-diag-pill">
+                          {t(`${diagCount} 项根因`, `${diagCount} root cause`)}
+                        </span>
+                      )}
+                    </div>
+                    <div
+                      className={`case-takeaway${failedAsserts > 0 ? " is-err" : ""}`}
+                      title={takeaway}
                     >
-                      <div className="case-duration-primary">
-                        {formatDurationCompact(c.durationMs)}
+                      {takeaway}
+                    </div>
+                  </button>
+
+                  {/* Col 6: Compact curl copy */}
+                  <div className="case-action-cell">
+                    {c.reproCurl ? (
+                      <CopyButton
+                        text={c.reproCurl}
+                        label="curl"
+                        copiedLabel={t("已复制", "Copied")}
+                        className="btn btn-sm case-curl-btn"
+                        iconSize={12}
+                        onError={onCopyError}
+                      />
+                    ) : (
+                      <span className="muted text-xs">—</span>
+                    )}
+                  </div>
+                </div>
+
+                {/* Expanded Structured Inspection Drawer */}
+                {isOpen && (
+                  <div className="case-drawer">
+                    <div className="case-drawer-bar">
+                      <div className="row row-wrap gap-sm text-xs muted">
+                        <strong className="text-ink">
+                          {t("校验项明细", "Assertion Checklist")}
+                        </strong>
+                        <span>
+                          {t(
+                            `通过 ${passedAsserts}/${totalAsserts}`,
+                            `${passedAsserts}/${totalAsserts} passed`,
+                          )}
+                        </span>
+                        {c.waterfall?.decodeTps !== undefined && (
+                          <span className="mono">
+                            · {c.waterfall.decodeTps} tok/s
+                          </span>
+                        )}
+                        {kv.cacheRead > 0 && (
+                          <span className="kv-hit-inline mono">
+                            · {t("KV 缓存读", "KV read")}{" "}
+                            {kv.cacheRead.toLocaleString()} (
+                            {kv.cacheHitRatePct ?? 0}%)
+                          </span>
+                        )}
+                        {kv.cacheCreate > 0 && (
+                          <span className="mono">
+                            · {t("缓存写", "Cache write")}{" "}
+                            {kv.cacheCreate.toLocaleString()}
+                          </span>
+                        )}
+                        {kv.reasoningTokens > 0 && (
+                          <span className="mono">
+                            · {t("思考", "Think")}{" "}
+                            {kv.reasoningTokens.toLocaleString()}
+                          </span>
+                        )}
+                        {kv.speedupRatio && (
+                          <span className="mono">
+                            · {t("加速", "Speedup")} {kv.speedupRatio}x
+                          </span>
+                        )}
                       </div>
-                      {ttftMs !== undefined && Number.isFinite(ttftMs) && (
-                        <div
-                          className="case-duration-sub"
-                          title={`TTFT ${Math.round(ttftMs).toLocaleString()} ms`}
+                      {hasFormulas && (
+                        <button
+                          type="button"
+                          className="case-formula-toggle"
+                          onClick={() => setShowFormulas((v) => !v)}
                         >
-                          TTFT {formatDurationCompact(ttftMs)}
-                        </div>
+                          {showFormulas
+                            ? t("隐藏判定公式", "Hide formulas")
+                            : t("显示判定公式", "Show formulas")}
+                        </button>
                       )}
-                    </td>
-                    <td className="case-col-diag">
-                      {c.assertions.length > 0 && (
-                        <div className="case-assertion-list">
-                          {c.assertions.map((a) => {
-                            const nameText = localizeRunText(a.name, locale);
-                            const msgText = dedupeAssertionMessage(
-                              nameText,
-                              localizeRunText(a.message, locale),
-                            );
-                            return (
-                              <div key={a.id} className="case-assertion-item">
-                                <span
-                                  className={`status-dot ${a.passed ? "ok" : "err"}`}
-                                />
-                                <div className="case-assertion-body">
-                                  <strong>{nameText}</strong>
-                                  {msgText && (
-                                    <>
-                                      {": "}
-                                      <span className="muted">{msgText}</span>
-                                    </>
-                                  )}
-                                  {a.formula && (
-                                    <span className="muted mono">
-                                      {" "}
-                                      [{a.formula} | {a.threshold}]
-                                    </span>
-                                  )}
-                                </div>
+                    </div>
+
+                    {c.assertions.length > 0 && (
+                      <div className="case-assert-panel">
+                        {c.assertions.map((a) => {
+                          const nameText = localizeRunText(a.name, locale);
+                          const msgText = dedupeAssertionMessage(
+                            nameText,
+                            localizeRunText(a.message, locale),
+                          );
+                          return (
+                            <div
+                              key={a.id}
+                              className={`case-assert-row${a.passed ? "" : " is-fail"}`}
+                            >
+                              <span
+                                className={`case-assert-icon ${a.passed ? "ok" : "err"}`}
+                                aria-hidden="true"
+                              >
+                                {a.passed ? (
+                                  <Icons.Check size={12} />
+                                ) : (
+                                  <Icons.X size={12} />
+                                )}
+                              </span>
+                              <div className="case-assert-name">{nameText}</div>
+                              <div className="case-assert-msg">
+                                <div>{msgText || "—"}</div>
+                                {showFormulas && a.formula && (
+                                  <div className="case-assert-formula mono">
+                                    {a.formula}
+                                  </div>
+                                )}
                               </div>
-                            );
-                          })}
-                        </div>
-                      )}
-                      {(c.diagnostics ?? []).map((dg, i) => (
-                        <div
-                          key={`${c.id}-${dg.stage}-${dg.category}-${i}`}
-                          className="diag-box"
-                        >
-                          <div className="mono">
-                            <strong>
-                              [{dg.stage} / {dg.category}]
-                            </strong>{" "}
-                            {t("归属：", "Owner: ")}
-                            <code>{dg.owner}</code>
+                              <div className="case-assert-thresh">
+                                {a.threshold ? (
+                                  <span
+                                    className="case-thresh-pill mono"
+                                    title={a.formula || a.threshold}
+                                  >
+                                    {formatThresholdBadge(a.threshold, locale)}
+                                  </span>
+                                ) : null}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {(c.diagnostics ?? []).length > 0 && (
+                      <div className="case-diag-stack">
+                        {(c.diagnostics ?? []).map((dg, i) => (
+                          <div
+                            key={`${c.id}-${dg.stage}-${dg.category}-${i}`}
+                            className="case-diag-card"
+                          >
+                            <div className="row-between row-wrap gap-xs mb-2xs">
+                              <span className="mono text-xs fw-semibold">
+                                {dg.stage} / {dg.category}
+                              </span>
+                              <span className="pill text-xs mono">
+                                {t("归属：", "Owner: ")}
+                                {dg.owner}
+                              </span>
+                            </div>
+                            <div className="text-sm">{dg.why}</div>
+                            <div className="text-xs muted mt-2xs">
+                              {t("修复建议：", "Fix: ")}
+                              {dg.remediation}
+                            </div>
                           </div>
-                          <div>
-                            {t("原因：", "Why: ")}
-                            {dg.why}
-                          </div>
-                          <div className="muted">
-                            {t("修复建议：", "Fix: ")}
-                            {dg.remediation}
-                          </div>
-                        </div>
-                      ))}
-                    </td>
-                  </tr>
-                );
-              })
-            )}
-          </tbody>
-        </table>
+                        ))}
+                      </div>
+                    )}
+
+                    {Array.isArray(c.metrics?.reasoningTokensByTurn) && (
+                      <div className="muted text-xs mono mt-xs">
+                        {t("每轮思考 Token：", "Reasoning tokens/turn: ")}
+                        {c.metrics.reasoningTokensByTurn
+                          .map((n) => n ?? t("未上报", "unreported"))
+                          .join(" / ")}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })
+        )}
       </div>
     </section>
   );
