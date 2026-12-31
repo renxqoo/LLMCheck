@@ -16,6 +16,7 @@ import {
   permutationTestJsd,
   round4,
   smoothedJsd,
+  smoothedJsdCeiling,
 } from "../stats.ts";
 import type { FingerprintLayerContext } from "./context.ts";
 
@@ -94,15 +95,26 @@ export async function runSingleTokenLayer(
       samples.push(token);
       totalSamples += 1;
 
-      // Gate SPRT early-stopping on valid collected samples (not failed loop iterations)
+      // Gate SPRT early-stopping on valid collected samples (not failed loop iterations),
+      // scaling h0/h1 AND sigma jointly by cellCeiling so LLR stays scale-invariant across (n, K).
       if (samples.length >= baseSamples) {
         if (!sprtEnabled || !refDist) break;
+        const activeKeys = new Set([
+          ...Object.keys(counts),
+          ...Object.keys(refDist),
+        ]);
+        const cellCeiling = smoothedJsdCeiling(
+          samples.length,
+          activeKeys.size,
+          0.5,
+        );
         const cellSmoothed = smoothedJsd(counts, refDist, 0.5);
         const sprt = evaluateSprt({
           observedJsd: cellSmoothed,
           sampleCount: samples.length,
-          h0Mean: 0.14,
-          h1Mean: 0.45,
+          h0Mean: 0.14 * cellCeiling,
+          h1Mean: 0.45 * cellCeiling,
+          sigma: 0.28 * cellCeiling,
         });
         lastSprtDecision = sprt.decision;
         if (sprt.decision !== "continue") break;
@@ -116,18 +128,47 @@ export async function runSingleTokenLayer(
 
   const allProfiles = options.registry.list();
   const modelScores = new Map<string, number>();
+  const computeProfileNormalizedSmoothedJsd = (
+    refCells: Record<string, CellDistribution>,
+  ): { meanNormJsd: number; meanSmoothedJsd: number; compared: number } => {
+    let normSum = 0;
+    let rawSmoothedSum = 0;
+    let count = 0;
+    for (const [cellId, refDist] of Object.entries(refCells)) {
+      const counts = countsByCell[cellId];
+      const samples = rawSamplesByCell[cellId];
+      if (!counts || !samples || samples.length === 0) continue;
+      if (Object.keys(refDist).length === 0) continue;
+      const activeKeys = new Set([
+        ...Object.keys(counts),
+        ...Object.keys(refDist),
+      ]);
+      const sJsd = smoothedJsd(counts, refDist, 0.5);
+      const ceil = smoothedJsdCeiling(samples.length, activeKeys.size, 0.5);
+      rawSmoothedSum += sJsd;
+      normSum += Math.min(1, sJsd / ceil);
+      count += 1;
+    }
+    return {
+      meanNormJsd: count > 0 ? round4(normSum / count) : 1,
+      meanSmoothedJsd: count > 0 ? round4(rawSmoothedSum / count) : 1,
+      compared: count,
+    };
+  };
+
   const singleTokenCandidates: ModelMatchCandidate[] = allProfiles
     .map((profile) => {
-      const { meanJsd } = averageCellJsd(
-        observedCells,
+      // Rank candidates using ceiling-normalized Dirichlet-smoothed JSD so profiles with
+      // different support sizes K (e.g. K=4 built-ins vs K=20 calibrated) are directly comparable.
+      const { meanNormJsd } = computeProfileNormalizedSmoothedJsd(
         profile.singleTokenCells,
       );
-      const sim = jsdToSimilarity(meanJsd);
+      const sim = jsdToSimilarity(meanNormJsd);
       modelScores.set(profile.modelId, sim);
       return {
         modelId: profile.modelId,
         family: profile.family,
-        jsdDistance: meanJsd,
+        jsdDistance: meanNormJsd,
         similarity: sim,
         engineScores: { singleToken: sim },
       };
@@ -170,7 +211,9 @@ export async function runSingleTokenLayer(
   }
 
   let smoothedSum = 0;
+  let ceilingSum = 0;
   let comparedSmoothed = 0;
+  let comparedSamples = 0;
   const seedBase = options.seed ?? 0x424242;
   let splitHalfJsd: number | undefined;
   let splitHalfPValue: number | undefined;
@@ -184,9 +227,15 @@ export async function runSingleTokenLayer(
     if (!refDist || Object.keys(refDist).length === 0 || samples.length === 0) {
       continue;
     }
+    const activeKeys = new Set([
+      ...Object.keys(counts),
+      ...Object.keys(refDist),
+    ]);
     const sJsd = smoothedJsd(counts, refDist, 0.5);
     smoothedSum += sJsd;
+    ceilingSum += smoothedJsdCeiling(samples.length, activeKeys.size, 0.5);
     comparedSmoothed += 1;
+    comparedSamples += samples.length;
     bootInputs.push({ samples, refDist });
 
     // Compute split-half permutation check once (reused by L4 to avoid duplicate Monte Carlo)
@@ -235,39 +284,58 @@ export async function runSingleTokenLayer(
     bootstrapCi95 = [aggReplicates[lo]!, aggReplicates[hi]!];
   }
 
-  const claimedJsd = claimedMatch?.jsdDistance ?? 1;
+  const rawClaimedJsd = averageCellJsd(
+    observedCells,
+    claimedProfile.singleTokenCells,
+  ).meanJsd;
   const meanSmoothedJsd =
-    comparedSmoothed > 0 ? round4(smoothedSum / comparedSmoothed) : claimedJsd;
+    comparedSmoothed > 0
+      ? round4(smoothedSum / comparedSmoothed)
+      : rawClaimedJsd;
+  const meanCeiling = comparedSmoothed > 0 ? ceilingSum / comparedSmoothed : 1;
+  const claimedNormJsd =
+    claimedMatch?.jsdDistance ??
+    round4(Math.min(1, meanSmoothedJsd / meanCeiling));
 
-  const overallSprt = evaluateSprt({
-    observedJsd: meanSmoothedJsd,
-    sampleCount: totalSamples,
-    h0Mean: 0.14,
-    h1Mean: 0.45,
-  });
-  const effectiveSprt = sprtEnabled ? overallSprt.decision : lastSprtDecision;
+  // Evaluate overall SPRT strictly on samples from compared baseline cells (never uncompared cells),
+  // scaling h0/h1 AND sigma jointly by `meanCeiling` so LLR is invariant to finite-sample smoothing
+  // compression, and return `undefined` when SPRT is explicitly disabled.
+  const overallSprt =
+    sprtEnabled && comparedSamples > 0
+      ? evaluateSprt({
+          observedJsd: meanSmoothedJsd,
+          sampleCount: comparedSamples,
+          h0Mean: 0.14 * meanCeiling,
+          h1Mean: 0.45 * meanCeiling,
+          sigma: 0.28 * meanCeiling,
+        })
+      : undefined;
+  const effectiveSprt = sprtEnabled
+    ? (overallSprt?.decision ?? lastSprtDecision)
+    : undefined;
 
-  const bestJsd = bestMatch?.jsdDistance ?? 1;
+  const bestNormJsd = bestMatch?.jsdDistance ?? 1;
   const maxJsdWarn = options.maxJsdSameModel ?? 0.35;
+  const failThreshold = Math.max(0.55, maxJsdWarn + 0.15);
   const otherMuchCloser =
     bestMatch !== undefined &&
     bestMatch.modelId !== claimedProfile.modelId &&
-    claimedJsd - bestJsd >= 0.14 &&
-    claimedJsd > maxJsdWarn;
+    claimedNormJsd - bestNormJsd >= 0.14 &&
+    claimedNormJsd > maxJsdWarn;
 
   let status: FingerprintLayerEvidence["status"] = "pass";
-  let confidence = Math.min(0.92, 0.6 + totalSamples / 80);
-  let summary = `Single-token distribution aligns with "${claimedProfile.modelId}" (rawJSD=${claimedJsd}, smoothedJSD=${meanSmoothedJsd}, CI95=[${bootstrapCi95?.[0] ?? 0},${bootstrapCi95?.[1] ?? 0}], sim=${claimedMatch?.similarity ?? 0})`;
+  let confidence = Math.min(0.92, 0.6 + comparedSamples / 80);
+  let summary = `Single-token distribution aligns with "${claimedProfile.modelId}" (smoothedJSD=${meanSmoothedJsd}, normJSD=${claimedNormJsd}, rawJSD=${rawClaimedJsd}, CI95=[${bootstrapCi95?.[0] ?? 0},${bootstrapCi95?.[1] ?? 0}], sim=${claimedMatch?.similarity ?? 0})`;
 
-  if (otherMuchCloser || claimedJsd > Math.max(0.55, maxJsdWarn + 0.15)) {
+  if (otherMuchCloser || claimedNormJsd > failThreshold) {
     flags.push("behavioral_substitution_detected");
     status = "fail";
-    confidence = Math.min(0.95, 0.55 + totalSamples / 100);
-    summary = `Single-token distribution diverges from "${claimedProfile.modelId}" (rawJSD=${claimedJsd}, smoothedJSD=${meanSmoothedJsd}); closest match is "${bestMatch?.modelId}" (JSD=${bestJsd})`;
-  } else if (claimedJsd > maxJsdWarn) {
+    confidence = Math.min(0.95, 0.55 + comparedSamples / 100);
+    summary = `Single-token distribution diverges from "${claimedProfile.modelId}" (smoothedJSD=${meanSmoothedJsd}, normJSD=${claimedNormJsd}, rawJSD=${rawClaimedJsd}); closest match is "${bestMatch?.modelId}" (normJSD=${bestNormJsd})`;
+  } else if (claimedNormJsd > maxJsdWarn) {
     status = "warn";
     confidence = 0.65;
-    summary = `Moderate distribution drift vs "${claimedProfile.modelId}" (rawJSD=${claimedJsd}, smoothedJSD=${meanSmoothedJsd}) — possible quantization or sampling variance`;
+    summary = `Moderate distribution drift vs "${claimedProfile.modelId}" (smoothedJSD=${meanSmoothedJsd}, normJSD=${claimedNormJsd}, rawJSD=${rawClaimedJsd}) — possible quantization or sampling variance`;
   }
 
   return {
@@ -279,11 +347,13 @@ export async function runSingleTokenLayer(
       summary,
       details: {
         totalSamples,
-        claimedJsd,
+        comparedSamples,
+        claimedJsd: meanSmoothedJsd,
+        meanRawJsd: rawClaimedJsd,
         meanSmoothedJsd,
         bootstrapCi95,
         splitHalfPValue,
-        sprtDecision: effectiveSprt,
+        ...(effectiveSprt !== undefined ? { sprtDecision: effectiveSprt } : {}),
         bestMatch,
         observedCells,
       },
@@ -293,7 +363,7 @@ export async function runSingleTokenLayer(
     rawSamplesByCell,
     modelScores,
     singleTokenCandidates,
-    meanRawJsd: claimedJsd,
+    meanRawJsd: rawClaimedJsd,
     meanSmoothedJsd,
     bootstrapCi95,
     splitHalfJsd,

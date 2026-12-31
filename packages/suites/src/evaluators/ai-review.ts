@@ -234,7 +234,11 @@ export async function runAiReview(params: {
         makeRequest(currentMaxTokens, retryHint),
       );
       if (resp.usage) {
-        accumulatedUsage = mergeUsage(accumulatedUsage, resp.usage);
+        accumulatedUsage = mergeUsage(
+          accumulatedUsage,
+          resp.usage,
+          endpoint.protocol,
+        );
         ctx.recordJudgeUsage?.(
           endpoint.model,
           resp.usage,

@@ -42,8 +42,17 @@ export function buildStreamingCase(params: {
       const maxStallAllowed = ctx.rubric.thresholds.maxStallMs;
       const clientGap = resp.waterfall?.maxItlMs;
       const visibleGap = resp.waterfall?.maxVisibleGapMs;
-      const maxGap = Math.max(maxItl ?? 0, clientGap ?? 0, visibleGap ?? 0);
       const phase = resp.waterfall?.maxEventGapPhase;
+      // When the largest SSE gap happened purely BEFORE the first visible output token
+      // (prefill wait after control frames) or AFTER the last visible output token (tail
+      // wait before [DONE]/message_stop) and visible output gaps were measured, evaluate
+      // mid-stream smoothness on visibleGap instead of misclassifying control-frame waits.
+      const nonMidStreamGap =
+        (phase === "before_output" || phase === "after_output") &&
+        visibleGap !== undefined;
+      const maxGap = nonMidStreamGap
+        ? visibleGap
+        : Math.max(maxItl ?? 0, clientGap ?? 0, visibleGap ?? 0);
       const phaseLabel =
         phase &&
         {
@@ -206,7 +215,7 @@ export function buildStreamingCase(params: {
         ttftMs: resp.ok
           ? (resp.waterfall?.ttftMs ?? lastWire?.timings.ttftMs ?? resp.ttftMs)
           : undefined,
-        maxItlMs: maxItl,
+        maxItlMs: nonMidStreamGap ? visibleGap : maxItl,
         tps: resp.ok ? resp.waterfall?.decodeTps : undefined,
         usage: resp.usage,
         waterfall: resp.waterfall,

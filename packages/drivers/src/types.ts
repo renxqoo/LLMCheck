@@ -63,6 +63,7 @@ export interface DriverExecutionContext {
   readonly authScheme?: AuthScheme;
   readonly model: string;
   readonly sandboxesDir?: string;
+  readonly stallThresholdMs?: number;
   readonly signal: AbortSignal;
   readonly onStep?: (step: AgentStepRecord) => void;
 }

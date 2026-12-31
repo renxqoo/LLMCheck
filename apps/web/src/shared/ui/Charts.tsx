@@ -368,12 +368,15 @@ export function LatencyPercentileBar({
   const minMs = distribution.minMs ?? distribution.p50Ms ?? 0;
   const p50Ms = distribution.p50Ms ?? distribution.avgMs ?? minMs;
   const p95Ms = distribution.p95Ms ?? distribution.maxMs ?? p50Ms;
-  const maxMs = Math.max(distribution.maxMs ?? p95Ms, thresholdMs ?? 0, 1);
+  const observedMaxMs = Math.max(distribution.maxMs ?? p95Ms, p95Ms);
+  const scaleMaxMs = Math.max(observedMaxMs, thresholdMs ?? 0, 1);
 
-  const toPct = (v: number) => Math.max(0, Math.min(100, (v / maxMs) * 100));
+  const toPct = (v: number) =>
+    Math.max(0, Math.min(100, (v / scaleMaxMs) * 100));
   const minPct = toPct(minMs);
   const p50Pct = toPct(p50Ms);
   const p95Pct = toPct(p95Ms);
+  const maxPct = toPct(observedMaxMs);
   const threshPct = thresholdMs !== undefined ? toPct(thresholdMs) : undefined;
 
   return (
@@ -405,14 +408,17 @@ export function LatencyPercentileBar({
             {formatDurationCompact(p95Ms)}
           </strong>
         </span>
-        <span>Max {formatDurationCompact(distribution.maxMs ?? maxMs)}</span>
+        <span>Max {formatDurationCompact(observedMaxMs)}</span>
       </div>
 
       <div className="pct-track">
-        {/* Min to Max whisker */}
+        {/* Min to observed Max whisker (never stretched to SLA thresholdMs) */}
         <div
           className="pct-whisker"
-          style={{ left: `${minPct}%`, width: `${Math.max(1, 100 - minPct)}%` }}
+          style={{
+            left: `${minPct}%`,
+            width: `${Math.max(1, maxPct - minPct)}%`,
+          }}
         />
         {/* Min to P95 core range */}
         <div
@@ -434,11 +440,11 @@ export function LatencyPercentileBar({
           style={{ left: `${p95Pct}%` }}
           title={`P95: ${formatDurationCompact(p95Ms)}`}
         />
-        {/* Optional SLA threshold line */}
-        {threshPct !== undefined && threshPct > 2 && threshPct < 98 && (
+        {/* Optional SLA threshold line (rendered even when threshold equals scaleMaxMs at 100%) */}
+        {threshPct !== undefined && threshPct > 2 && threshPct <= 100 && (
           <div
             className="pct-threshold"
-            style={{ left: `${threshPct}%` }}
+            style={{ left: `${Math.min(99.5, threshPct)}%` }}
             title={
               locale === "zh"
                 ? `评分红线: ${formatDurationCompact(thresholdMs!)}`

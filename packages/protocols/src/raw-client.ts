@@ -54,6 +54,7 @@ function headersToRecord(headers: Headers): Record<string, string> {
 export interface RawClientOptions {
   readonly signal?: AbortSignal;
   readonly timeoutMs?: number;
+  readonly stallThresholdMs?: number;
 }
 
 export async function executeRawProtocolRequest(
@@ -91,6 +92,9 @@ export async function executeRawProtocolRequest(
         startedAtMs,
         uncapped: true,
         redact: false,
+        ...(options.stallThresholdMs !== undefined
+          ? { stallThresholdMs: options.stallThresholdMs }
+          : {}),
       });
       const reader = response.body.getReader();
       let firstChunkMs: number | undefined;
@@ -153,6 +157,8 @@ export async function executeRawProtocolRequest(
           outputTextLength:
             parsedSse.text.length + (parsedSse.thinkingText?.length ?? 0),
         });
+        // Use true first-token timestamp from classified SSE frames rather than raw first chunk
+        parsedSse.ttftMs = parsedSse.waterfall.ttftMs;
       } else {
         parsedSse.ttftMs = undefined;
       }
@@ -167,7 +173,9 @@ export async function executeRawProtocolRequest(
     const completedAtMs = performance.now();
     const ttfbMs = Math.max(0, firstByteMs - startedAtMs);
     const timings = {
-      ttftMs: response.ok ? ttfbMs : undefined,
+      // Non-streaming HTTP JSON responses buffer full completion before headers;
+      // record TTFB + totalMs only and never fabricate streaming TTFT.
+      ttftMs: undefined,
       totalMs: Math.max(0, completedAtMs - startedAtMs),
     };
 

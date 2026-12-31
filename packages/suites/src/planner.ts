@@ -518,6 +518,7 @@ export function buildPlannedRun(
   const defs = buildSuiteCases(plan);
   const fallbackModels = new Set<string>();
   let estimatedJudgeUsd = 0;
+  let estimatedJudgeTokens = 0;
   let appliedMultiplier: number | undefined;
 
   const cases: PlannedCase[] = defs.map((d) => {
@@ -574,9 +575,7 @@ export function buildPlannedRun(
         judgeTarget?.protocols?.[0] ??
         (isSeparateTarget ? "openai-chat" : d.protocol);
       const judgePricing: PricingContext | undefined = isSeparateTarget
-        ? judgeTarget?.pricing
-          ? { target: judgeTarget.pricing }
-          : undefined
+        ? { target: judgeTarget?.pricing }
         : effectivePricing;
       const judgeBreakdown = estimateCostBreakdown(
         judgeModel,
@@ -588,6 +587,8 @@ export function buildPlannedRun(
         judgePricing,
       );
       estimatedJudgeUsd += judgeBreakdown.costUsd;
+      estimatedJudgeTokens +=
+        d.estimatedJudge.inputTokens + d.estimatedJudge.outputTokens;
       if (judgeBreakdown.source === "fallback" && judgeBreakdown.costUsd > 0) {
         fallbackModels.add(judgeModel);
       }
@@ -607,10 +608,8 @@ export function buildPlannedRun(
     };
   });
 
-  const estimatedTotalTokens = cases.reduce(
-    (acc, c) => acc + c.estimatedTokens,
-    0,
-  );
+  const estimatedTotalTokens =
+    cases.reduce((acc, c) => acc + c.estimatedTokens, 0) + estimatedJudgeTokens;
   const roundedJudgeUsd = Math.round(estimatedJudgeUsd * 1_000_000) / 1_000_000;
   const estimatedTotalUsd =
     Math.round(

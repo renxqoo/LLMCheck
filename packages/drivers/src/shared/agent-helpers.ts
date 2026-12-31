@@ -1,8 +1,11 @@
 import {
+  effectiveInputTokens,
+  effectiveOutputTokens,
   LLMCheckError,
   type CaseTrajectoryArtifact,
   type DriverId,
   type LongTaskTemplate,
+  type ProtocolId,
   type UsageMetrics,
 } from "@llmcheck/spec";
 import {
@@ -240,8 +243,12 @@ export function extractEventUsage(raw: unknown): UsageMetrics {
   };
 }
 
-export function sumUsage(acc: UsageMetrics, add: UsageMetrics): UsageMetrics {
-  const merged = mergeUsage(acc, add);
+export function sumUsage(
+  acc: UsageMetrics,
+  add: UsageMetrics,
+  protocol?: ProtocolId,
+): UsageMetrics {
+  const merged = mergeUsage(acc, add, protocol);
   if (
     (merged.inputTokens ?? 0) === 0 &&
     (merged.outputTokens ?? 0) === 0 &&
@@ -259,20 +266,28 @@ export function sumUsage(acc: UsageMetrics, add: UsageMetrics): UsageMetrics {
  * Assistant events carry per-turn usage. Result events are cumulative,
  * including terminal failures. Emit only the portion not seen on prior turns.
  */
-export function agentMeter(label: string) {
+export function agentMeter(label: string, protocol?: ProtocolId) {
   let total: UsageMetrics = {};
   return (event: Record<string, unknown>): UsageMetrics => {
     const message = event.message as Record<string, unknown> | undefined;
     const usage = extractEventUsage(message?.usage ?? event.usage);
     if (event.type === "result") {
+      // When prior assistant events omitted `totalTokens`, derive prior total from
+      // effective input + output so subtracting cumulative result.totalTokens does not
+      // trigger 2x double-counting inside `mergeUsage`.
+      const priorTotal =
+        total.totalTokens ??
+        effectiveInputTokens(total, protocol) +
+          effectiveOutputTokens(total, protocol);
       for (const key of Object.keys(usage) as (keyof UsageMetrics)[]) {
         const count = usage[key];
         if (typeof count === "number") {
-          usage[key] = Math.max(0, count - (total[key] ?? 0));
+          const prev = key === "totalTokens" ? priorTotal : (total[key] ?? 0);
+          usage[key] = Math.max(0, count - prev);
         }
       }
     }
-    total = sumUsage(total, usage);
+    total = sumUsage(total, usage, protocol);
     if (
       event.type === "error" ||
       event.is_error ||

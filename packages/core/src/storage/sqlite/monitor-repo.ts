@@ -149,6 +149,18 @@ export class SqliteMonitorRepository implements MonitorRepository {
     return res.changes > 0;
   }
 
+  updateMonitorBaseline(
+    monitorId: string,
+    baselineMean: number,
+    sampleCount: number,
+  ): void {
+    this.db
+      .query(
+        "UPDATE monitors SET baseline_full_blood_mean = ?, baseline_sample_count = ? WHERE id = ?",
+      )
+      .run(baselineMean, sampleCount, monitorId);
+  }
+
   recordMonitorTick(tick: MonitorTick): void {
     runInTransaction(this.db, () => {
       this.db
@@ -366,6 +378,15 @@ export class SqliteMonitorRepository implements MonitorRepository {
         row.consecutive_failure_threshold ?? 2,
       ),
       driftAlertThreshold: Number(row.drift_alert_threshold ?? 75),
+      ...(row.baseline_full_blood_mean !== null &&
+      row.baseline_full_blood_mean !== undefined
+        ? { baselineFullBloodMean: Number(row.baseline_full_blood_mean) }
+        : {}),
+      ...(row.baseline_sample_count !== null &&
+      row.baseline_sample_count !== undefined &&
+      Number(row.baseline_sample_count) > 0
+        ? { baselineSampleCount: Number(row.baseline_sample_count) }
+        : {}),
       lastRunAt: row.last_run_at ? String(row.last_run_at) : undefined,
       createdAt: String(row.created_at),
     };

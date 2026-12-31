@@ -5,8 +5,9 @@ import type { FingerprintProfileRegistry } from "@llmcheck/fingerprint";
 import {
   diagnoseResponseIssue,
   effectiveInputTokens,
-  estimateCostUsd,
+  effectiveOutputTokens,
   estimateLocalUsageFromWires,
+  extractStreamStageTimestamps,
   extractUsageFromWires,
   getProtocolAdapter,
   mergeUsage,
@@ -14,6 +15,7 @@ import {
 } from "@llmcheck/protocols";
 import {
   LLMCheckError,
+  synthesizeWaterfallFromWires,
   UsageMetricsSchema,
   type AiJudgeRef,
   type AuthScheme,
@@ -81,6 +83,11 @@ function buildWireCapturedEvent(params: {
   const effIn = hasIn
     ? effectiveInputTokens(usage, exchange.protocol)
     : undefined;
+  const hasOut =
+    usage.outputTokens !== undefined || usage.reasoningTokens !== undefined;
+  const effOut = hasOut
+    ? effectiveOutputTokens(usage, exchange.protocol)
+    : undefined;
   const rawPath = extractWireEndpointPath(exchange.urlRedacted);
   const endpoint = params.labelSuffix
     ? `${rawPath} (${params.labelSuffix})`
@@ -106,9 +113,7 @@ function buildWireCapturedEvent(params: {
     ttftMs: exchange.timings.ttftMs,
     totalMs: exchange.timings.totalMs,
     ...(effIn !== undefined ? { inputTokens: effIn } : {}),
-    ...(usage.outputTokens !== undefined
-      ? { outputTokens: usage.outputTokens }
-      : {}),
+    ...(effOut !== undefined ? { outputTokens: effOut } : {}),
     ...(usage.reasoningTokens !== undefined && usage.reasoningTokens > 0
       ? { reasoningTokens: usage.reasoningTokens }
       : {}),
@@ -224,7 +229,9 @@ function backfillStepUsagesFromWires(
     if (!step || typeof step !== "object") return step;
     const stepUsage =
       index === 0 && extra > 0
-        ? perWireUsages.slice(0, extra + 1).reduce(mergeUsage)
+        ? perWireUsages
+            .slice(0, extra + 1)
+            .reduce((acc, add) => mergeUsage(acc, add, okWires[0]?.protocol))
         : perWireUsages[extra + index]!;
     return {
       ...(step as Record<string, unknown>),
@@ -238,162 +245,51 @@ function backfillStepUsagesFromWires(
   };
 }
 
-function round2(n: number): number {
-  return Math.round(n * 100) / 100;
-}
-
-function avgDefined(
-  values: readonly (number | undefined)[],
-): number | undefined {
-  const valid = values.filter(
-    (v): v is number => v !== undefined && Number.isFinite(v) && v >= 0,
-  );
-  if (valid.length === 0) return undefined;
-  return round2(valid.reduce((a, b) => a + b, 0) / valid.length);
-}
-
-function maxDefined(
-  values: readonly (number | undefined)[],
-): number | undefined {
-  const valid = values.filter(
-    (v): v is number => v !== undefined && Number.isFinite(v) && v >= 0,
-  );
-  if (valid.length === 0) return undefined;
-  return round2(Math.max(...valid));
-}
-
-function p95Defined(
-  values: readonly (number | undefined)[],
-): number | undefined {
-  const valid = values
-    .filter((v): v is number => v !== undefined && Number.isFinite(v) && v >= 0)
-    .sort((a, b) => a - b);
-  if (valid.length === 0) return undefined;
-  const idx = Math.min(
-    valid.length - 1,
-    Math.max(0, Math.ceil(0.95 * valid.length) - 1),
-  );
-  return round2(valid[idx]!);
-}
-
-function extractCompleteWireItlSamples(
-  wires: readonly WireExchange[],
-): number[] | undefined {
-  const samples: number[] = [];
-  for (const w of wires) {
-    const frames = w.sseFrames ?? [];
-    if (w.sseStats && w.sseStats.frameCount > frames.length) {
-      // Compact 500-frame truncation dropped later frames; preserve exact uncapped timings.p95ItlMs
-      return undefined;
-    }
-    let seenFirst = false;
-    for (const fr of frames) {
-      if (fr.isComment) continue;
-      if (!seenFirst) {
-        seenFirst = true;
-        continue;
-      }
-      if (Number.isFinite(fr.deltaMs) && fr.deltaMs >= 0) {
-        samples.push(fr.deltaMs);
-      }
-    }
-  }
-  return samples;
-}
-
-/**
- * Synthesizes an aggregated LatencyWaterfall from captured HTTP 2xx wire exchanges
- * for multi-request suites (e.g. `long-task`, `fingerprint`) that do not return a
- * single-turn waterfall from their driver.
- */
-function synthesizeWaterfallFromWires(
+function synthesizeProtocolWaterfallFromWires(
   wires: readonly WireExchange[],
   durationMs: number,
   usage: UsageMetrics | undefined,
   protocol: ProtocolId,
 ): LatencyWaterfall | undefined {
-  const okWires = wires.filter(
-    (w) =>
-      w.statusCode !== undefined && w.statusCode >= 200 && w.statusCode < 300,
-  );
+  const okWires = successfulWires(wires);
   if (okWires.length === 0) return undefined;
-
-  const ttfbMs = avgDefined(okWires.map((w) => w.timings.ttfbMs));
-  const ttftMs = avgDefined(
-    okWires.map((w) => w.timings.ttftMs ?? w.timings.ttfbMs),
-  );
-  const maxItlMs = maxDefined(okWires.map((w) => w.timings.maxItlMs));
-  const itlAvgMs = avgDefined(okWires.map((w) => w.timings.avgItlMs));
-  const itlP50Ms = avgDefined(okWires.map((w) => w.timings.p50ItlMs));
-  const singleWireP95 =
-    okWires.length === 1 ? okWires[0]!.timings.p95ItlMs : undefined;
-  const wireItlSamples =
-    singleWireP95 === undefined
-      ? extractCompleteWireItlSamples(okWires)
+  const streamWires = okWires.filter((w) => w.sseStats?.isEventStream === true);
+  const streamOutputTokens =
+    streamWires.length > 0 && streamWires.length < okWires.length
+      ? effectiveOutputTokens(extractUsageFromWires(streamWires), protocol)
       : undefined;
-  const itlP95Ms =
-    singleWireP95 !== undefined
-      ? round2(singleWireP95)
-      : wireItlSamples && wireItlSamples.length > 0
-        ? p95Defined(wireItlSamples)
-        : p95Defined(okWires.map((w) => w.timings.p95ItlMs));
-  const stallCount = okWires.reduce(
-    (sum, w) => sum + (w.sseStats?.stallCount ?? 0),
-    0,
-  );
-  const totalStallMs = round2(
-    okWires.reduce((sum, w) => sum + (w.sseStats?.totalStallMs ?? 0), 0),
-  );
-  const frameCount = okWires.reduce(
-    (sum, w) => sum + (w.sseStats?.frameCount ?? 0),
-    0,
-  );
-
-  const sumWireMs = okWires.reduce(
-    (sum, w) => sum + Math.max(0, w.timings.totalMs),
-    0,
-  );
-  const sumTtftMs = okWires.reduce(
-    (sum, w) => sum + Math.max(0, w.timings.ttftMs ?? w.timings.ttfbMs ?? 0),
-    0,
-  );
-  const totalMs = round2(Math.max(durationMs, sumWireMs));
-  const outTokens = usage?.outputTokens ?? 0;
-  const effIn = usage ? effectiveInputTokens(usage, protocol) : 0;
-  const e2eTps =
-    outTokens > 0 && sumWireMs > 0
-      ? round2(outTokens / (sumWireMs / 1000))
-      : undefined;
-  const prefillTps =
-    effIn > 0 && sumTtftMs > 0 ? round2(effIn / (sumTtftMs / 1000)) : undefined;
-  const decodeMs = Math.max(0, sumWireMs - sumTtftMs);
-  const decodeTps =
-    outTokens > 0 && decodeMs >= 10 && frameCount >= 2
-      ? round2(outTokens / (decodeMs / 1000))
-      : undefined;
-  const tpotMs =
-    outTokens > 1 && decodeMs >= 10 && frameCount >= 2
-      ? round2(decodeMs / (outTokens - 1))
-      : undefined;
-
-  return {
-    ttfbMs,
-    ttftMs,
-    decodeDurationMs: decodeMs > 0 ? round2(decodeMs) : undefined,
-    totalMs,
-    decodeTps,
-    e2eTps,
-    prefillTps,
-    tpotMs,
-    itlAvgMs,
-    itlP50Ms,
-    itlP95Ms,
-    maxItlMs,
-    stallCount,
-    totalStallMs,
-    frameCount,
-    fakeStreamingDetected: false,
-  };
+  const stageByWire = new Map<
+    string,
+    ReturnType<typeof extractStreamStageTimestamps>
+  >();
+  let hasThinkingFrames = false;
+  for (const w of streamWires) {
+    if (w.sseFrames?.length) {
+      const stage = extractStreamStageTimestamps(
+        w.protocol ?? protocol,
+        w.sseFrames,
+      );
+      stageByWire.set(w.id, stage);
+      if (stage.ttfrMs !== undefined) hasThinkingFrames = true;
+    }
+  }
+  return synthesizeWaterfallFromWires(okWires, durationMs, usage, protocol, {
+    ...(streamOutputTokens !== undefined ? { streamOutputTokens } : {}),
+    hasThinkingFrames,
+    countContentFrames: (wire) => {
+      const stage = stageByWire.get(wire.id);
+      if (stage) return stage.contentFrames;
+      return wire.sseStats?.frameCount ?? 0;
+    },
+    extractWireTtftMs: (wire) => {
+      const stage = stageByWire.get(wire.id);
+      if (!stage) return wire.timings.ttftMs;
+      if (stage.ttfrMs !== undefined && stage.ttfcMs !== undefined) {
+        return Math.min(stage.ttfrMs, stage.ttfcMs);
+      }
+      return stage.ttfrMs ?? stage.ttfcMs;
+    },
+  });
 }
 
 function buildAgentAuthInjection(
@@ -552,6 +448,7 @@ export async function executeSingleCase(
   const { routeId, proxyBaseUrl } = proxySession.registerRoute({
     signal: abortController.signal,
     maxOutputTokens: effectiveMaxOutputTokens,
+    stallThresholdMs: rubric.thresholds.maxStallMs,
     runId,
     caseId: def.caseId,
     protocol: def.protocol,
@@ -641,9 +538,9 @@ export async function executeSingleCase(
     const judgeProto: ProtocolId =
       ref.protocol ?? savedJudgeTarget?.protocols[0] ?? "openai-chat";
     const judgeModel = ref.model ?? savedJudgeTarget?.defaultModel ?? def.model;
-    const judgePricing: PricingContext | undefined = savedJudgeTarget?.pricing
-      ? { target: savedJudgeTarget.pricing }
-      : undefined;
+    // Always supply an isolated PricingContext for separate judge targets (never `undefined`)
+    // so BudgetGuard does not inherit the audited target's pricing multiplier or overrides.
+    const judgePricing: PricingContext = { target: savedJudgeTarget?.pricing };
     const judgeConn = connectionResolver.resolve(
       { targetName: ref.targetName },
       { allowEnvRefs: allowEnvRefs ?? false },
@@ -707,7 +604,11 @@ export async function executeSingleCase(
       ) {
         let cumulative: UsageMetrics = {};
         meterExchange = (wire) => {
-          cumulative = mergeUsage(cumulative, extractUsageFromWires([wire]));
+          cumulative = mergeUsage(
+            cumulative,
+            extractUsageFromWires([wire]),
+            def.protocol,
+          );
           charge.reconcile(cumulative);
         };
       }
@@ -760,8 +661,7 @@ export async function executeSingleCase(
             judgeProtocol,
             judgePricing,
           ) => {
-            budgetGuard.record(judgeModel, usage, judgeProtocol, judgePricing);
-            const judgeUsd = estimateCostUsd(
+            const { costUsd: judgeUsd } = budgetGuard.recordWithCost(
               judgeModel,
               usage,
               judgeProtocol,
@@ -933,7 +833,7 @@ export async function executeSingleCase(
     };
     const resolvedWaterfall =
       outcome.waterfall ??
-      synthesizeWaterfallFromWires(
+      synthesizeProtocolWaterfallFromWires(
         finalAttemptWires,
         finalAttemptDurationMs || durationMs,
         resolvedUsage,
@@ -1034,7 +934,7 @@ export async function executeSingleCase(
       failingWire.statusCode >= 200 &&
       failingWire.statusCode < 300 &&
       (failingWire.sseStats?.frameCount ?? failingWire.sseFrames.length) > 0
-        ? synthesizeWaterfallFromWires(
+        ? synthesizeProtocolWaterfallFromWires(
             [failingWire],
             failingWire.timings.totalMs,
             extractUsageFromWires([failingWire]),
@@ -1060,6 +960,7 @@ export async function executeSingleCase(
         durationMs,
         ...(partialWaterfall
           ? {
+              ttftMs: partialWaterfall.ttftMs,
               waterfall: partialWaterfall,
               maxItlMs: partialWaterfall.maxItlMs,
             }

@@ -2770,5 +2770,82 @@ describe("TestSets UX helpers: localization, type-aware operators, readiness & v
     expect(mixedHtml).not.toContain("1/2 规则");
     // Fake cache pills must render as fail ("疑似伪缓存"), not pass
     expect(mixedHtml).toContain("疑似伪缓存");
+
+    // M11: Gemini thinking outputTokens includes reasoningTokens; free ($0) AI judge does NOT leak judge tokens into target totals
+    const geminiKv = computeCaseKvSummary({
+      ...mixedDetail.cases[0]!,
+      protocol: "gemini-generate",
+      usage: {
+        inputTokens: 500,
+        outputTokens: 200,
+        reasoningTokens: 800,
+      },
+    });
+    expect(geminiKv.outputTokens).toBe(1000);
+    expect(geminiKv.reasoningSharePct).toBe(80);
+
+    const freeJudgeDetail: RunDetail = {
+      ...mixedDetail,
+      totalInputTokens: 60_000, // 30k target + 30k free judge
+      totalOutputTokens: 25_000, // 5k target + 20k free judge
+      economics: {
+        ...mixedDetail.economics!,
+        judgeCostUsd: 0,
+        judgeInputTokens: 30_000,
+        judgeOutputTokens: 20_000,
+        totalInputTokens: 30_000,
+        validOutputTokens: 5_000,
+        targetOutputTokens: 5_000,
+      },
+    };
+    const freeJudgeMetrics = computeEnrichedRunMetrics(freeJudgeDetail, []);
+    expect(freeJudgeMetrics.totalInputTokens).toBe(30_000);
+    expect(freeJudgeMetrics.totalOutputTokens).toBe(5_000);
+    expect(freeJudgeMetrics.judgeInputTokens).toBe(30_000);
+    expect(freeJudgeMetrics.judgeOutputTokens).toBe(20_000);
+
+    // MAJ-R2-5: 100%-failed run with authoritative economics.validOutputTokens===0 must NOT fabricate $/1M from failed tokens
+    const allFailedDetail: RunDetail = {
+      ...mixedDetail,
+      totalOutputTokens: 700,
+      economics: {
+        ...mixedDetail.economics!,
+        targetCostUsd: 0.01,
+        totalEstimatedCostUsd: 0.01,
+        validOutputTokens: 0,
+        targetOutputTokens: 700,
+        effectiveUsdPer1MOutput: undefined,
+        tpsPerUsd: undefined,
+      },
+    };
+    const allFailedMetrics = computeEnrichedRunMetrics(allFailedDetail, []);
+    expect(allFailedMetrics.effectiveUsdPer1MOutput).toBeUndefined();
+    expect(allFailedMetrics.tpsPerUsd).toBeUndefined();
+
+    // M11: 4-segment waterfall bar renders wf-wait for fake-streaming prefill buffer instead of 100% decode
+    const fakeStreamHtml = buildRunHtmlReport(
+      {
+        ...mixedDetail,
+        cases: [
+          {
+            ...mixedDetail.cases[0]!,
+            durationMs: 9600,
+            ttftMs: 9500,
+            waterfall: {
+              ttfbMs: 40,
+              ttftMs: 9500,
+              decodeDurationMs: 100,
+              totalMs: 9600,
+              stallCount: 0,
+              totalStallMs: 0,
+              frameCount: 12,
+              fakeStreamingDetected: true,
+            },
+          },
+        ],
+      },
+      { locale: "zh" },
+    );
+    expect(fakeStreamHtml).toContain('class="wf-wait"');
   });
 });

@@ -255,7 +255,8 @@ export function buildAudioSttCase(audioModel?: string): SuiteCaseDefinition {
     driver: "raw",
     model: sttModel,
     estimatedTokens: 0,
-    estimatedFixedUsd: 0.001,
+    // Accounts for both TTS speech synthesis ($0.001) and STT transcription ($0.001)
+    estimatedFixedUsd: 0.002,
     run: async (ctx) => {
       const referencePhrase = "LLMCheck audio synthesis verification.";
       // Prefer real speech synthesized via TTS so CER/WER measures true speech transcription;

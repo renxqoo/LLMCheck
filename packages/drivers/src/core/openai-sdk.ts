@@ -18,7 +18,11 @@ import type {
   ExecutionDriver,
   ImagePrompt,
 } from "../types.ts";
-import { readSdkEvents, sdkErrorResponse } from "./sdk-stream.ts";
+import {
+  attachNonStreamWaterfall,
+  readSdkEvents,
+  sdkErrorResponse,
+} from "./sdk-stream.ts";
 
 function normalizeOpenAiBaseUrl(proxyBaseUrl: string): string {
   const clean = proxyBaseUrl.replace(/\/+$/, "");
@@ -143,11 +147,13 @@ export class OpenAiSdkDriver implements ExecutionDriver {
           return await readSdkEvents(events, ctx, startedAt);
         }
         const resp = await client.responses.create(params, options);
-        return parseOpenAiResponsesJson(
-          200,
-          JSON.stringify(resp),
-          {},
-          { totalMs: performance.now() - startedAt },
+        return attachNonStreamWaterfall(
+          parseOpenAiResponsesJson(
+            200,
+            JSON.stringify(resp),
+            {},
+            { totalMs: performance.now() - startedAt },
+          ),
         );
       } catch (err) {
         if (!opened && !ctx.signal.aborted && canRecoverHistory(err, req)) {
@@ -185,11 +191,13 @@ export class OpenAiSdkDriver implements ExecutionDriver {
         return await readSdkEvents(events, ctx, startedAt);
       }
       const completion = await client.chat.completions.create(params, options);
-      return parseOpenAiChatJson(
-        200,
-        JSON.stringify(completion),
-        {},
-        { totalMs: performance.now() - startedAt },
+      return attachNonStreamWaterfall(
+        parseOpenAiChatJson(
+          200,
+          JSON.stringify(completion),
+          {},
+          { totalMs: performance.now() - startedAt },
+        ),
       );
     } catch (err) {
       return sdkErrorResponse(

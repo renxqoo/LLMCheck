@@ -526,7 +526,14 @@ describe("target pricing overrides, unified dry-run costing, and missing-usage l
         }),
       );
       const summary = await handle.done;
+      // C4: Judge billed at 1x ($0.045) without leaking 5x candidate multiplier into targetCostUsd!
+      // Candidate gpt-4o @ 5x: (2k*$2.5 + 8k*$1.25 + 1k*$10)/1M * 5 = $0.025 * 5 = $0.125
       expect(summary.economics?.judgeCostUsd).toBe(0.045);
+      expect(summary.economics?.targetCostUsd).toBe(0.125);
+      expect(summary.economics?.totalEstimatedCostUsd).toBe(0.17);
+      expect(summary.economics?.judgeInputTokens).toBe(100_000);
+      expect(summary.economics?.judgeOutputTokens).toBe(50_000);
+      expect(summary.economics?.effectiveUsdPer1MOutput).toBe(125);
       expect(summary.economics?.cacheSavingsPct).toBe(40);
       expect(summary.evaluation?.metrics["cache.savingsPct"]).toBe(40);
       expect(summary.evaluation?.verdict).toBe("fail");

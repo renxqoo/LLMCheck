@@ -889,6 +889,15 @@ describe("toneForStatus, CONTEXT_DEPTHS, utils & router", () => {
     expect(classifyRunFilterBucket({ ...baseRun, status: "cancelled" })).toBe(
       "cancelled",
     );
+    expect(classifyRunFilterBucket({ ...baseRun, status: "running" })).toBe(
+      "pending",
+    );
+    expect(
+      classifyRunFilterBucket({
+        ...baseRun,
+        scorecard: { ...baseRun.scorecard, grade: "N/A" },
+      }),
+    ).toBe("pending");
 
     // Timeline visual categorization & descriptions
     expect(classifyTimelineCategory("wire.captured")).toBe("wire");

@@ -540,7 +540,25 @@ export function parseOpenAiResponsesSse(params: {
             typeof entry.token === "string" &&
             typeof entry.logprob === "number"
           ) {
-            logprobs.push({ token: entry.token, logprob: entry.logprob });
+            const topLogprobs = Array.isArray(entry.top_logprobs)
+              ? entry.top_logprobs
+                  .map((t) => asRecord(t))
+                  .filter(
+                    (t): t is Record<string, unknown> =>
+                      Boolean(t) &&
+                      typeof t!.token === "string" &&
+                      typeof t!.logprob === "number",
+                  )
+                  .map((t) => ({
+                    token: String(t.token),
+                    logprob: Number(t.logprob),
+                  }))
+              : undefined;
+            logprobs.push({
+              token: entry.token,
+              logprob: entry.logprob,
+              ...(topLogprobs && topLogprobs.length > 0 ? { topLogprobs } : {}),
+            });
           }
         }
       }

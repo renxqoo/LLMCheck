@@ -1,9 +1,10 @@
-import type {
-  CaseResult,
-  CaseTrajectoryArtifact,
-  RunDetail,
-  RunEvent,
-  WireExchange,
+import {
+  isFakeCacheAnomalies,
+  type CaseResult,
+  type CaseTrajectoryArtifact,
+  type RunDetail,
+  type RunEvent,
+  type WireExchange,
 } from "@llmcheck/spec";
 import {
   dedupeAssertionMessage,
@@ -150,7 +151,9 @@ function summarizeCompatibilityCell(
   locale: Locale,
 ): string {
   if (items.length === 0) return "—";
-  const passed = items.filter((c) => c.status === "passed").length;
+  const passed = items.filter(
+    (c) => c.status === "passed" || c.status === "flaky",
+  ).length;
   const warned = items.filter((c) => c.status === "warning").length;
   const failed = items.filter(
     (c) => c.status === "failed" || c.status === "error",
@@ -295,7 +298,7 @@ export function buildRunMarkdownReport(
     `- **${zh ? "接口协议" : "Protocols"}**: ${detail.protocols.map((p) => formatProtocolLabel(p, locale)).join(" / ")}`,
     `- **${zh ? "基础评分卡 / 评级" : "Scorecard / Grade"}**: **${s.grade}** (${s.grade !== "N/A" ? `${s.overall}/100` : zh ? "未评分" : "N/A"})`,
     `- **${zh ? "用例概况" : "Cases"}**: ${detail.casePassed}/${detail.caseTotal} ${zh ? "通过" : "passed"} (${zh ? "警告" : "warn"} ${detail.caseWarned}, ${zh ? "失败" : "fail"} ${detail.caseFailed}, ${zh ? "波动" : "flaky"} ${detail.caseFlaky})`,
-    `- **${zh ? "估算费用" : "Est. Spend"}**: $${m.totalEstimatedCostUsd.toFixed(4)} (${m.totalInputTokens.toLocaleString()} ${zh ? "输入" : "in"} / ${m.totalOutputTokens.toLocaleString()} ${zh ? "输出 token" : "out tokens"}${m.effectiveUsdPer1MOutput !== undefined ? ` · $${m.effectiveUsdPer1MOutput}/1M` : ""}${m.judgeCostUsd ? ` · ${zh ? "目标" : "target"} $${m.targetCostUsd.toFixed(4)} + ${zh ? "裁判" : "judge"} $${m.judgeCostUsd.toFixed(4)}` : ""}${m.pricingMultiplier ? ` · ${m.pricingMultiplier}x` : ""}${m.localEstimatedCostUsd ? ` · ${zh ? "含本地兜底" : "local est."} $${m.localEstimatedCostUsd.toFixed(4)}` : ""}${m.fallbackPricingModels?.length ? ` · ${zh ? "默认价模型" : "fallback"}: ${m.fallbackPricingModels.join(", ")}` : ""})`,
+    `- **${zh ? "估算费用" : "Est. Spend"}**: $${m.totalEstimatedCostUsd.toFixed(4)} (${zh ? "被测目标" : "target"} ${m.totalInputTokens.toLocaleString()} ${zh ? "输入" : "in"} / ${m.totalOutputTokens.toLocaleString()} ${zh ? "输出 token" : "out tokens"}${(m.judgeInputTokens ?? 0) + (m.judgeOutputTokens ?? 0) > 0 ? ` · ${zh ? "裁判" : "judge"} ${(m.judgeInputTokens ?? 0).toLocaleString()} ${zh ? "入" : "in"} / ${(m.judgeOutputTokens ?? 0).toLocaleString()} ${zh ? "出" : "out"}` : ""}${m.effectiveUsdPer1MOutput !== undefined ? ` · $${m.effectiveUsdPer1MOutput}/1M` : ""}${m.judgeCostUsd ? ` · ${zh ? "目标" : "target"} $${m.targetCostUsd.toFixed(4)} + ${zh ? "裁判" : "judge"} $${m.judgeCostUsd.toFixed(4)}` : ""}${m.pricingMultiplier ? ` · ${m.pricingMultiplier}x` : ""}${m.localEstimatedCostUsd ? ` · ${zh ? "含本地兜底" : "local est."} $${m.localEstimatedCostUsd.toFixed(4)}` : ""}${m.fallbackPricingModels?.length ? ` · ${zh ? "默认价模型" : "fallback"}: ${m.fallbackPricingModels.join(", ")}` : ""})`,
     `- **${zh ? "KV 缓存效率" : "KV Cache"}**: ${m.cacheHitRatePct !== undefined ? `${m.cacheHitRatePct.toFixed(1)}% (${zh ? "命中读" : "read"} ${m.totalCacheReadTokens.toLocaleString()}${m.totalCacheCreationTokens > 0 ? ` / ${zh ? "写入" : "write"} ${m.totalCacheCreationTokens.toLocaleString()}` : ""} · ${zh ? "估算省" : "est. save"} ${m.cacheSavingsPct ?? 0}%${m.cacheSpeedupRatio ? ` · ${zh ? "加速" : "speedup"} ${m.cacheSpeedupRatio}x` : ""})` : zh ? "未检测到缓存命中" : "No cache hits observed"}`,
     `- **${zh ? "时延与吞吐" : "Latency & Throughput"}**: TTFT P50/P95=${m.ttftDistribution ? `${m.ttftDistribution.p50Ms ?? "—"}/${m.ttftDistribution.p95Ms ?? "—"}ms` : "—"} | ${zh ? "输出速度" : "TPS"}=${m.avgDecodeTps ?? m.avgE2eTps ?? "—"} | Prefill=${m.avgPrefillTps ?? "—"} | TPOT=${m.avgTpotMs !== undefined ? `${m.avgTpotMs}ms` : "—"}`,
     "",
@@ -447,12 +450,24 @@ export function buildRunHtmlReport(
                 ? "warn"
                 : "fail";
   const created = formatDateTime(detail.createdAt, locale);
+  const caseSkip = Math.max(
+    0,
+    detail.caseTotal -
+      detail.casePassed -
+      detail.caseWarned -
+      detail.caseFlaky -
+      detail.caseFailed,
+  );
+  const actionableCases = Math.max(0, detail.caseTotal - caseSkip);
   const passPct =
-    detail.caseTotal > 0
-      ? Math.round((detail.casePassed / detail.caseTotal) * 100)
+    actionableCases > 0
+      ? Math.round(
+          ((detail.casePassed + detail.caseFlaky) / actionableCases) * 100,
+        )
       : 0;
   const m = computeEnrichedRunMetrics(detail, wires);
   const totalTokens = m.totalInputTokens + m.totalOutputTokens;
+  const judgeTokens = (m.judgeInputTokens ?? 0) + (m.judgeOutputTokens ?? 0);
 
   const rubricName = formatRubricName(
     detail.rubricId,
@@ -549,8 +564,8 @@ export function buildRunHtmlReport(
       : `Executed ${detail.caseTotal} case(s)`;
 
   const execDesc = zh
-    ? `${executedPrefixZh}（通过 ${detail.casePassed} 项、警告 ${detail.caseWarned} 项、失败 ${detail.caseFailed} 项、波动 ${detail.caseFlaky} 项），累计消耗 ${totalTokens.toLocaleString()} token${m.cacheHitRatePct !== undefined ? `（KV 缓存命中率 ${m.cacheHitRatePct.toFixed(1)}%，命中读 ${m.totalCacheReadTokens.toLocaleString()} token）` : ""}，估算费用 $${m.totalEstimatedCostUsd.toFixed(4)}。`
-    : `${executedPrefixEn} (${detail.casePassed} passed, ${detail.caseWarned} warned, ${detail.caseFailed} failed, ${detail.caseFlaky} flaky) across ${totalTokens.toLocaleString()} tokens${m.cacheHitRatePct !== undefined ? ` (KV cache hit ${m.cacheHitRatePct.toFixed(1)}%, read ${m.totalCacheReadTokens.toLocaleString()})` : ""} ($${m.totalEstimatedCostUsd.toFixed(4)} est.).`;
+    ? `${executedPrefixZh}（通过 ${detail.casePassed} 项、警告 ${detail.caseWarned} 项、失败 ${detail.caseFailed} 项、波动 ${detail.caseFlaky} 项），被测目标消耗 ${totalTokens.toLocaleString()} token${judgeTokens > 0 ? `（另含 AI 裁判 ${judgeTokens.toLocaleString()} token）` : ""}${m.cacheHitRatePct !== undefined ? `（KV 缓存命中率 ${m.cacheHitRatePct.toFixed(1)}%，命中读 ${m.totalCacheReadTokens.toLocaleString()} token）` : ""}，估算费用 $${m.totalEstimatedCostUsd.toFixed(4)}。`
+    : `${executedPrefixEn} (${detail.casePassed} passed, ${detail.caseWarned} warned, ${detail.caseFailed} failed, ${detail.caseFlaky} flaky), target consumed ${totalTokens.toLocaleString()} tokens${judgeTokens > 0 ? ` (+ ${judgeTokens.toLocaleString()} AI judge tokens)` : ""}${m.cacheHitRatePct !== undefined ? ` (KV cache hit ${m.cacheHitRatePct.toFixed(1)}%, read ${m.totalCacheReadTokens.toLocaleString()})` : ""} ($${m.totalEstimatedCostUsd.toFixed(4)} est.).`;
 
   const ttft = m.ttftDistribution;
   const ttfc = m.ttfcDistribution;
@@ -599,19 +614,11 @@ export function buildRunHtmlReport(
     })),
   );
   const caseDenom = Math.max(1, detail.caseTotal);
-  const caseSkip = Math.max(
-    0,
-    detail.caseTotal -
-      detail.casePassed -
-      detail.caseWarned -
-      detail.caseFlaky -
-      detail.caseFailed,
-  );
   const showExportRadar = testedDims.length >= 3;
   const radarVisualBlock = `<div class="viz-report-grid"${showExportRadar ? "" : ' style="grid-template-columns:1fr"'}>
     ${showExportRadar ? `<div>${radarSvg}</div>` : ""}
     <div>
-      <div class="dim-row" style="margin-bottom:6px"><b>${zh ? "用例结果分布" : "Case Outcomes"}</b><span class="mono">${passPct}% (${detail.casePassed}/${detail.caseTotal})</span></div>
+      <div class="dim-row" style="margin-bottom:6px"><b>${zh ? "用例结果分布" : "Case Outcomes"}</b><span class="mono">${passPct}% (${detail.casePassed + detail.caseFlaky}/${actionableCases > 0 ? actionableCases : detail.caseTotal})</span></div>
       <div class="stacked-bar">
         ${detail.casePassed > 0 ? `<div class="sb-ok" style="width:${(detail.casePassed / caseDenom) * 100}%"></div>` : ""}
         ${detail.caseWarned > 0 ? `<div class="sb-warn" style="width:${(detail.caseWarned / caseDenom) * 100}%"></div>` : ""}
@@ -834,16 +841,14 @@ export function buildRunHtmlReport(
     .map((c) => {
       const wf = resolveCaseWaterfall(c, wires);
       const total = Math.max(1, wf?.totalMs ?? c.durationMs);
-      const pTtfb = wf?.ttfbMs
-        ? Math.min(100, Math.max(0, (wf.ttfbMs / total) * 100))
-        : 0;
-      const pThink = wf?.thinkingDurationMs
-        ? Math.min(
-            100 - pTtfb,
-            Math.max(0, (wf.thinkingDurationMs / total) * 100),
-          )
-        : 0;
-      const pDec = Math.max(0, 100 - pTtfb - pThink);
+      const ttfbMs = Math.max(0, wf?.ttfbMs ?? 0);
+      const ttftMs = Math.max(ttfbMs, wf?.ttftMs ?? c.ttftMs ?? ttfbMs);
+      const waitMs = Math.max(0, ttftMs - ttfbMs);
+      const thinkMs = Math.max(0, wf?.thinkingDurationMs ?? 0);
+      const pTtfb = Math.min(100, (ttfbMs / total) * 100);
+      const pWait = Math.min(100 - pTtfb, (waitMs / total) * 100);
+      const pThink = Math.min(100 - pTtfb - pWait, (thinkMs / total) * 100);
+      const pDec = Math.max(0, 100 - pTtfb - pWait - pThink);
       const tpsCell =
         wf?.decodeTps ??
         c.tps ??
@@ -864,7 +869,7 @@ export function buildRunHtmlReport(
         <td class="mono nowrap">${wf?.tpotMs !== undefined ? `${wf.tpotMs}ms` : "—"}</td>
         <td class="mono nowrap">${wf?.itlP95Ms !== undefined ? Math.round(wf.itlP95Ms) : "—"} / ${wf?.maxItlMs != null ? Math.round(wf.maxItlMs) : c.maxItlMs != null ? Math.round(c.maxItlMs) : "—"}</td>
         <td class="nowrap">${streamCell}</td>
-        <td><div class="wf-bar"><div class="wf-ttfb" style="width:${pTtfb}%"></div><div class="wf-think" style="width:${pThink}%"></div><div class="wf-decode" style="width:${pDec}%"></div></div></td>
+        <td><div class="wf-bar"><div class="wf-ttfb" style="width:${pTtfb}%"></div>${pWait > 0 ? `<div class="wf-wait" style="width:${pWait}%"></div>` : ""}<div class="wf-think" style="width:${pThink}%"></div><div class="wf-decode" style="width:${pDec}%"></div></div></td>
       </tr>`;
     })
     .join("");
@@ -918,9 +923,7 @@ export function buildRunHtmlReport(
   const caseRowsHtml = detail.cases
     .map((c) => {
       const kv = computeCaseKvSummary(c);
-      const caseFakeCache = Boolean(
-        c.usageAudit?.anomalies?.some((a) => /fake|fabricated.*cache/i.test(a)),
-      );
+      const caseFakeCache = isFakeCacheAnomalies(c.usageAudit?.anomalies);
       const kvLine =
         kv.effectiveInput > 0 || kv.outputTokens > 0
           ? `<div class="muted mono" style="margin-top:4px">${zh ? "输入" : "In"} ${kv.effectiveInput.toLocaleString()} · ${zh ? "输出" : "Out"} ${kv.outputTokens.toLocaleString()}${kv.cacheRead > 0 ? ` · <span class="pill ${caseFakeCache ? "fail" : "pass"}">${caseFakeCache ? (zh ? "疑似伪缓存" : "Fake Cache") : zh ? "KV 命中" : "KV Hit"} ${kv.cacheRead.toLocaleString()} (${kv.cacheHitRatePct ?? 0}%)</span>` : ""}${kv.reasoningTokens > 0 ? ` · ${zh ? "思考" : "Think"} ${kv.reasoningTokens.toLocaleString()}` : ""}</div>`

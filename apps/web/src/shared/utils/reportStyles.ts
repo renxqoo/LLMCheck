@@ -216,6 +216,7 @@ export const FORMAL_REPORT_CSS = String.raw`
   pre { background: var(--surface-tint); border: 1px solid var(--border); padding: 10px 12px; border-radius: 8px; overflow: auto; font-size: 11.5px; font-family: var(--mono); white-space: pre-wrap; word-break: break-word; color: var(--ink-2); margin: 8px 0 0; }
   .wf-bar { display: flex; height: 8px; border-radius: 999px; overflow: hidden; background: #e2e8f0; min-width: 110px; }
   .wf-ttfb { background: #94a3b8; }
+  .wf-wait { background: #f59e0b; }
   .wf-think { background: #3b82f6; }
   .wf-decode { background: #0f172a; }
   .hm-pass { text-align: center; font-weight: 700; background: var(--ok-bg); color: var(--ok); }

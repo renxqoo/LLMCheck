@@ -127,17 +127,27 @@ const blocks = (n: readonly number[]): Matrix => [
   orderedBlockFeature(n),
 ];
 
+function safeScaleDiv(delta: number, scale: number): number {
+  const denom =
+    Number.isFinite(scale) && Math.abs(scale) >= 1e-12
+      ? scale
+      : scale < 0
+        ? -1e-12
+        : 1e-12;
+  return delta / denom;
+}
+
 const transform = (b: Matrix, p: Preprocessing): Vector =>
   b.flatMap((v, j) => {
     const pj = p[j]!;
     const weight = Math.sqrt(j === 0 ? 0.75 : 0.25);
-    return vecNorm(v.map((x, i) => (x - pj.mean[i]!) / pj.scale[i]!)).map(
-      (x) => x * weight,
-    );
+    return vecNorm(
+      v.map((x, i) => safeScaleDiv(x - pj.mean[i]!, pj.scale[i]!)),
+    ).map((x) => x * weight);
   });
 
 const centered = (v: readonly number[], p: FeatureBankV2) =>
-  v.map((x, i) => (x - p.feature_mean[i]!) / p.feature_scale[i]!);
+  v.map((x, i) => safeScaleDiv(x - p.feature_mean[i]!, p.feature_scale[i]!));
 
 const referenceNormsCache = new WeakMap<Matrix, Vector>();
 const rerankerCache = new WeakMap<
@@ -189,7 +199,9 @@ function positionalDecisionV2(
   ];
   const x = parts.flatMap((block, j) => {
     const p = head.params[j]!;
-    const scaled = block.map((v, i) => (v - p.mean[i]!) / p.scale[i]!);
+    const scaled = block.map((v, i) =>
+      safeScaleDiv(v - p.mean[i]!, p.scale[i]!),
+    );
     let lenSq = 0;
     for (let i = 0; i < scaled.length; i++) lenSq += scaled[i]! * scaled[i]!;
     const inv =

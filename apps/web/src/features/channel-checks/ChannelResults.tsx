@@ -77,6 +77,58 @@ function sumInts(values: readonly (number | undefined)[]): number | undefined {
   return Math.round(valid.reduce((a, b) => a + b, 0));
 }
 
+function aggregateCacheHitRatePct(
+  rows: readonly {
+    effectiveInputTokens?: number;
+    verifiedCacheReadTokens?: number;
+    cacheReadTokens?: number;
+    cacheHitRatePct?: number;
+  }[],
+): number | undefined {
+  const sumEffIn = rows.reduce(
+    (sum, row) => sum + (row.effectiveInputTokens ?? 0),
+    0,
+  );
+  const sumVerified = rows.reduce(
+    (sum, row) => sum + (row.verifiedCacheReadTokens ?? 0),
+    0,
+  );
+  const sumRawRead = rows.reduce(
+    (sum, row) => sum + (row.cacheReadTokens ?? 0),
+    0,
+  );
+  if (sumEffIn > 0 && (sumVerified > 0 || sumRawRead > 0)) {
+    return sumVerified > 0
+      ? Math.min(100, Math.round((sumVerified / sumEffIn) * 1000) / 10)
+      : 0;
+  }
+  const hasAnyHit = rows.some((row) => row.cacheHitRatePct !== undefined);
+  if (!hasAnyHit || rows.length === 0) return undefined;
+  const sumPct = rows.reduce((sum, row) => sum + (row.cacheHitRatePct ?? 0), 0);
+  return Math.round((sumPct / rows.length) * 10) / 10;
+}
+
+function passedMeanTtftMs(m: EnrichedRunMetrics): number | undefined {
+  const vals = m.protocolBreakdown
+    .filter(
+      (p) =>
+        p.passed > 0 && p.ttftMs !== undefined && Number.isFinite(p.ttftMs),
+    )
+    .map((p) => p.ttftMs!);
+  if (vals.length === 0) return undefined;
+  return Math.round((vals.reduce((a, b) => a + b, 0) / vals.length) * 10) / 10;
+}
+
+function passedMeanTps(m: EnrichedRunMetrics): number | undefined {
+  const vals = m.protocolBreakdown
+    .filter(
+      (p) => p.passed > 0 && p.tps !== undefined && Number.isFinite(p.tps),
+    )
+    .map((p) => p.tps!);
+  if (vals.length === 0) return undefined;
+  return Math.round((vals.reduce((a, b) => a + b, 0) / vals.length) * 10) / 10;
+}
+
 interface ChannelResultsProps {
   report: ChannelReport;
   targets: TargetSummary[];
@@ -157,10 +209,33 @@ export function ChannelResults({
     return report.samples.map((s) => {
       const m = s.runId ? runMetricsById[s.runId] : undefined;
       if (!m) return s;
+      const verifiedReadFromProtos = m.protocolBreakdown.reduce(
+        (sum, p) => sum + (p.verifiedCacheReadTokens ?? 0),
+        0,
+      );
+      const effInFromProtos = m.protocolBreakdown.reduce(
+        (sum, p) => sum + (p.effectiveInputTokens ?? 0),
+        0,
+      );
       return {
         ...s,
-        ttftMs: s.ttftMs ?? m.ttftDistribution?.p50Ms,
-        tps: s.tps ?? m.avgDecodeTps ?? m.avgE2eTps,
+        // Never backfill TTFT/TPS from failed cases when 0 cases passed
+        ttftMs: s.ttftMs ?? (s.passed > 0 ? passedMeanTtftMs(m) : undefined),
+        tps: s.tps ?? (s.passed > 0 ? passedMeanTps(m) : undefined),
+        effectiveInputTokens:
+          s.effectiveInputTokens ??
+          (effInFromProtos > 0
+            ? effInFromProtos
+            : m.totalInputTokens > 0
+              ? m.totalInputTokens
+              : undefined),
+        verifiedCacheReadTokens:
+          s.verifiedCacheReadTokens ??
+          (verifiedReadFromProtos > 0
+            ? verifiedReadFromProtos
+            : !m.fakeCacheSuspected && m.totalCacheReadTokens > 0
+              ? m.totalCacheReadTokens
+              : undefined),
         cacheReadTokens:
           s.cacheReadTokens ??
           (m.totalCacheReadTokens > 0 ? m.totalCacheReadTokens : undefined),
@@ -184,6 +259,9 @@ export function ChannelResults({
       const matching = enrichedSamples.filter(
         (s) => s.channel === r.channel && s.model === r.model,
       );
+      const completedMatching = matching.filter(
+        (s) => s.state !== "pending" && s.state !== "running",
+      );
       const byProto = new Map<ProtocolId, ProtocolCheckBreakdown[]>();
       for (const s of matching) {
         for (const p of s.protocolBreakdown ?? []) {
@@ -203,25 +281,32 @@ export function ChannelResults({
                 ttftMs: avgNums(rows.map((x) => x.ttftMs)),
                 tps: avgNums(rows.map((x) => x.tps)),
                 latencyMs: avgNums(rows.map((x) => x.latencyMs)),
+                effectiveInputTokens: sumInts(
+                  rows.map((x) => x.effectiveInputTokens),
+                ),
+                verifiedCacheReadTokens: sumInts(
+                  rows.map((x) => x.verifiedCacheReadTokens),
+                ),
                 cacheReadTokens: sumInts(rows.map((x) => x.cacheReadTokens)),
-                cacheHitRatePct: avgNums(rows.map((x) => x.cacheHitRatePct)),
+                cacheHitRatePct: aggregateCacheHitRatePct(rows),
               }))
             : undefined;
 
       return {
         ...r,
-        ttftMs: r.ttftMs ?? avgNums(matching.map((s) => s.ttftMs)),
-        tps: r.tps ?? avgNums(matching.map((s) => s.tps)),
+        ttftMs: r.ttftMs ?? avgNums(completedMatching.map((s) => s.ttftMs)),
+        tps: r.tps ?? avgNums(completedMatching.map((s) => s.tps)),
         cacheReadTokens:
-          r.cacheReadTokens ?? sumInts(matching.map((s) => s.cacheReadTokens)),
+          r.cacheReadTokens ??
+          sumInts(completedMatching.map((s) => s.cacheReadTokens)),
         cacheCreationTokens:
           r.cacheCreationTokens ??
-          sumInts(matching.map((s) => s.cacheCreationTokens)),
+          sumInts(completedMatching.map((s) => s.cacheCreationTokens)),
         cacheHitRatePct:
-          r.cacheHitRatePct ?? avgNums(matching.map((s) => s.cacheHitRatePct)),
+          r.cacheHitRatePct ?? aggregateCacheHitRatePct(completedMatching),
         cacheSpeedupRatio:
           r.cacheSpeedupRatio ??
-          avgNums(matching.map((s) => s.cacheSpeedupRatio)),
+          avgNums(completedMatching.map((s) => s.cacheSpeedupRatio)),
         protocolBreakdown: mergedBreakdown,
       };
     });
@@ -464,7 +549,10 @@ export function ChannelResults({
                         {r.customScore !== undefined && (
                           <span className="pill mono">
                             {r.verdictLabel ? `${r.verdictLabel} · ` : ""}
-                            {r.customScore}/100
+                            {Number.isInteger(r.customScore)
+                              ? r.customScore
+                              : r.customScore.toFixed(1)}
+                            /100
                           </span>
                         )}
                       </div>

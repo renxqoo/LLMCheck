@@ -196,7 +196,10 @@ export function RunDetailView({
       cancelled: 0,
     };
     for (const run of runs) {
-      counts[classifyRunFilterBucket(run)] += 1;
+      const bucket = classifyRunFilterBucket(run);
+      if (bucket === "passed" || bucket === "issue" || bucket === "cancelled") {
+        counts[bucket] += 1;
+      }
     }
     return counts;
   }, [runs]);
@@ -572,7 +575,9 @@ export function RunDetailView({
 
   const handleRerunFailed = async () => {
     if (!detail || detail.status === "running") return;
-    const failedCases = detail.cases.filter((c) => c.status === "failed");
+    const failedCases = detail.cases.filter(
+      (c) => c.status === "failed" || c.status === "error",
+    );
     const suites = [
       ...new Set(
         (failedCases.length > 0 ? failedCases : detail.cases).map(

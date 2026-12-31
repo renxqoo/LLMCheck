@@ -207,6 +207,7 @@ export function buildToolErrorAndLargePayloadCase(params: {
     driver: "raw",
     model,
     estimatedTokens: 9000,
+    estimatedOutputTokens: 320,
     run: async (ctx) => {
       const tracker = createUsageTracker(ctx);
       const inspectTools = [INSPECT_ARTIFACT_TOOL];

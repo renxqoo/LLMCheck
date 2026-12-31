@@ -134,7 +134,7 @@ export async function runPiCursorChain(
         reasoningTokens: m.usage?.reasoning,
         totalTokens: m.usage?.totalTokens,
       };
-      totalUsage = mergeUsage(totalUsage, trace.usage);
+      totalUsage = mergeUsage(totalUsage, trace.usage, ctx.protocol);
       const calls = m.content.filter((b) => b.type === "toolCall");
       const call = calls[0];
       if (m.errorMessage || trace.statusCode !== 200)

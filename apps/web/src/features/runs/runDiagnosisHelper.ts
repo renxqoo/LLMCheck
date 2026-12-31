@@ -19,7 +19,7 @@ export interface DiagnosticFinding {
   detail: string;
 }
 
-export type ExclusiveRunBucket = "passed" | "issue" | "cancelled";
+export type ExclusiveRunBucket = "passed" | "issue" | "cancelled" | "pending";
 
 export function classifyRunFilterBucket(run: {
   status: RunSummary["status"];
@@ -30,6 +30,9 @@ export function classifyRunFilterBucket(run: {
   if (run.status === "cancelled" || run.status === "aborted_on_restart") {
     return "cancelled";
   }
+  if (run.status === "running" || run.status === "pending") {
+    return "pending";
+  }
   if (
     run.status === "failed" ||
     run.status === "budget_exceeded" ||
@@ -38,6 +41,9 @@ export function classifyRunFilterBucket(run: {
     run.evaluation?.verdict === "fail"
   ) {
     return "issue";
+  }
+  if (!run.evaluation && run.scorecard.grade === "N/A") {
+    return "pending";
   }
   return "passed";
 }
@@ -114,7 +120,13 @@ export function buildRunDiagnosticHighlights(
   const metrics = computeEnrichedRunMetrics(detail, wires);
 
   if (detail.status === "running") {
-    const doneCount = detail.casePassed + detail.caseFailed;
+    const doneCount = Math.max(
+      detail.cases.length,
+      detail.casePassed +
+        detail.caseFailed +
+        detail.caseWarned +
+        detail.caseFlaky,
+    );
     return [
       {
         id: "running-in-progress",
@@ -249,7 +261,7 @@ export function buildRunDiagnosticHighlights(
   if (detail.caseFailed > 0) {
     const timeoutCases = detail.cases.filter(
       (c) =>
-        c.status === "failed" &&
+        (c.status === "failed" || c.status === "error") &&
         (c.error?.message?.toLowerCase().includes("timed out") ||
           c.assertions.some((a) =>
             a.message.toLowerCase().includes("timed out"),

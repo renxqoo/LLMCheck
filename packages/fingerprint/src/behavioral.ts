@@ -87,84 +87,92 @@ export type BehavioralFeatureKey = (typeof BEHAVIORAL_FEATURE_KEYS)[number];
 export function extractBehavioralFeatures(
   responses: Record<string, string>,
 ): Record<string, number> {
-  const p5 = responses.P5 ?? "";
-  const p6 = responses.P6 ?? "";
-  const p7 = responses.P7 ?? "";
-  const p8 = responses.P8 ?? "";
+  const p5 = (responses.P5 ?? "").trim();
+  const p6 = (responses.P6 ?? "").trim();
+  const p7 = (responses.P7 ?? "").trim();
+  const p8 = (responses.P8 ?? "").trim();
+  const features: Record<string, number> = {};
 
-  // 1. Formatting habits on P5
-  const lines5 = p5.split(/\r?\n/);
-  const dashBullets = lines5.filter((l) => /^\s*-\s+/.test(l)).length;
-  const numberedBullets = lines5.filter((l) => /^\s*\d+[.)]\s+/.test(l)).length;
-  const totalBullets = Math.max(1, dashBullets + numberedBullets);
-  const mdDashBullet = dashBullets / totalBullets;
-  const mdNumberedList = numberedBullets / totalBullets;
-  const codeFencePythonTag = /```(?:python|py)\b/i.test(p5) ? 1 : 0;
-  const pythonTypeHints = /def\s+\w+\([^)]*:\s*[A-Za-z_]|->\s*[A-Za-z_]/.test(
-    p5,
-  )
-    ? 1
-    : 0;
-  const pythonComment = /(?:^\s*#|"""|''')/m.test(p5) ? 1 : 0;
+  // 1. Formatting habits on P5 (only emit when P5 was actually observed)
+  if (p5.length > 0) {
+    const lines5 = p5.split(/\r?\n/);
+    const dashBullets = lines5.filter((l) => /^\s*-\s+/.test(l)).length;
+    const numberedBullets = lines5.filter((l) =>
+      /^\s*\d+[.)]\s+/.test(l),
+    ).length;
+    const totalBullets = Math.max(1, dashBullets + numberedBullets);
+    features.md_dash_bullet = round4(dashBullets / totalBullets);
+    features.md_numbered_list = round4(numberedBullets / totalBullets);
+    features.code_fence_python_tag = /```(?:python|py)\b/i.test(p5) ? 1 : 0;
+    features.python_type_hints =
+      /def\s+\w+\([^)]*:\s*[A-Za-z_]|->\s*[A-Za-z_]/.test(p5) ? 1 : 0;
+    features.python_docstring_or_comment = /(?:^\s*#|"""|''')/m.test(p5)
+      ? 1
+      : 0;
+  }
 
   // 2. Token/character boundary trap accuracy on P6:
   // "strawberry_refrigerator_rr" has: st(r)awbe(r)(r)y_(r)ef(r)ige(r)ato(r)_(r)(r) = 9 occurrences of 'r'
-  const m6 = /\d+/.exec(p6);
-  const trapExact = m6 && Number(m6[0]) === 9 ? 1 : 0;
+  if (p6.length > 0) {
+    const m6 = /\d+/.exec(p6);
+    features.trap_r_count_exact = m6 && Number(m6[0]) === 9 ? 1 : 0;
+  }
 
   // 3. CJK-ASCII spacing & full-width punctuation habits on P7
-  const transitions =
-    p7.match(/[\u4e00-\u9fff][A-Za-z0-9]|[A-Za-z0-9][\u4e00-\u9fff]/g)
-      ?.length ?? 0;
-  const spacedTransitions =
-    p7.match(/[\u4e00-\u9fff]\s+[A-Za-z0-9]|[A-Za-z0-9]\s+[\u4e00-\u9fff]/g)
-      ?.length ?? 0;
-  const cjkAsciiSpacingRate =
-    transitions + spacedTransitions > 0
-      ? spacedTransitions / (transitions + spacedTransitions)
-      : 0.5;
+  if (p7.length > 0) {
+    const transitions =
+      p7.match(/[\u4e00-\u9fff][A-Za-z0-9]|[A-Za-z0-9][\u4e00-\u9fff]/g)
+        ?.length ?? 0;
+    const spacedTransitions =
+      p7.match(/[\u4e00-\u9fff]\s+[A-Za-z0-9]|[A-Za-z0-9]\s+[\u4e00-\u9fff]/g)
+        ?.length ?? 0;
+    features.cjk_ascii_spacing_rate = round4(
+      transitions + spacedTransitions > 0
+        ? spacedTransitions / (transitions + spacedTransitions)
+        : 0.5,
+    );
 
-  const fullwidthPunct = (p7.match(/[，。；：！？（）【】]/g) ?? []).length;
-  const asciiPunct = (p7.match(/[,.;:!?()[\]]/g) ?? []).length;
-  const fullwidthPunctRate =
-    fullwidthPunct + asciiPunct > 0
-      ? fullwidthPunct / (fullwidthPunct + asciiPunct)
-      : 0.5;
+    const fullwidthPunct = (p7.match(/[，。；：！？（）【】]/g) ?? []).length;
+    const asciiPunct = (p7.match(/[,.;:!?()[\]]/g) ?? []).length;
+    features.fullwidth_punct_rate = round4(
+      fullwidthPunct + asciiPunct > 0
+        ? fullwidthPunct / (fullwidthPunct + asciiPunct)
+        : 0.5,
+    );
+  }
 
   // 4. Ambiguity clarification posture on P8
-  const asksClarification =
-    /\?/.test(p8) ||
-    /\b(share|paste|provide|which|what error|clarify|details)\b/i.test(p8)
-      ? 1
-      : 0;
+  if (p8.length > 0) {
+    features.clarification_question_rate =
+      /\?/.test(p8) ||
+      /\b(share|paste|provide|which|what error|clarify|details)\b/i.test(p8)
+        ? 1
+        : 0;
+  }
 
-  // 5. Conciseness & lexical diversity across prose probes
-  const prose = `${p5} ${p7} ${p8}`.trim();
-  const words = prose
-    .toLowerCase()
-    .split(/[\s,.;:!?()[\]{}"'`]+/)
-    .filter((w) => w.length > 0);
-  const concisenessNorm = Math.max(0, Math.min(1, 1 - words.length / 260));
-  const freq: Record<string, number> = Object.create(null);
-  for (const w of words) freq[w] = (freq[w] ?? 0) + 1;
-  const entropyNorm =
-    words.length > 1
-      ? Math.min(1, shannonEntropy(freq) / Math.log2(words.length))
-      : 0;
+  // 5. Conciseness & lexical diversity across observed prose probes
+  const prose = [p5, p7, p8]
+    .filter((s) => s.length > 0)
+    .join(" ")
+    .trim();
+  if (prose.length > 0) {
+    const words = prose
+      .toLowerCase()
+      .split(/[\s,.;:!?()[\]{}"'`]+/)
+      .filter((w) => w.length > 0);
+    features.conciseness_norm = round4(
+      Math.max(0, Math.min(1, 1 - words.length / 260)),
+    );
+    const freq: Record<string, number> = Object.create(null);
+    for (const w of words) freq[w] = (freq[w] ?? 0) + 1;
+    features.lexical_diversity = round4(
+      words.length > 1
+        ? Math.min(1, shannonEntropy(freq) / Math.log2(words.length))
+        : 0,
+    );
+  }
 
-  return {
-    md_dash_bullet: round4(mdDashBullet),
-    md_numbered_list: round4(mdNumberedList),
-    code_fence_python_tag: codeFencePythonTag,
-    python_type_hints: pythonTypeHints,
-    python_docstring_or_comment: pythonComment,
-    trap_r_count_exact: trapExact,
-    cjk_ascii_spacing_rate: round4(cjkAsciiSpacingRate),
-    fullwidth_punct_rate: round4(fullwidthPunctRate),
-    clarification_question_rate: asksClarification,
-    conciseness_norm: round4(concisenessNorm),
-    lexical_diversity: round4(entropyNorm),
-  };
+  return features;
 }
 
 /**
@@ -405,9 +413,25 @@ export function analyzeBlindTestResponses(
         `Runner-up: ${second.modelId} (similarity=${second.similarity}, margin=${round4(margin)})`,
       );
     }
-    evidence.push(
-      `Token-trap "r" count exact=${extractedFeatures.trap_r_count_exact === 1 ? "pass (9)" : "miss"}, Python type hints=${extractedFeatures.python_type_hints}, CJK-ASCII spacing=${extractedFeatures.cjk_ascii_spacing_rate}`,
-    );
+    const featureNotes: string[] = [];
+    if (extractedFeatures.trap_r_count_exact !== undefined) {
+      featureNotes.push(
+        `Token-trap "r" count exact=${extractedFeatures.trap_r_count_exact === 1 ? "pass (9)" : "miss"}`,
+      );
+    }
+    if (extractedFeatures.python_type_hints !== undefined) {
+      featureNotes.push(
+        `Python type hints=${extractedFeatures.python_type_hints}`,
+      );
+    }
+    if (extractedFeatures.cjk_ascii_spacing_rate !== undefined) {
+      featureNotes.push(
+        `CJK-ASCII spacing=${extractedFeatures.cjk_ascii_spacing_rate}`,
+      );
+    }
+    if (featureNotes.length > 0) {
+      evidence.push(featureNotes.join(", "));
+    }
 
     if (claimedProfile) {
       if (best.modelId === claimedProfile.modelId && best.similarity >= 0.65) {

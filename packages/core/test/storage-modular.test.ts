@@ -205,7 +205,7 @@ describe("modular storage layer & test-fixtures integration", () => {
       const verifyDb = new Database(dbPath);
       try {
         expect(getSchemaVersion(verifyDb)).toBe(SCHEMA_VERSION);
-        expect(SCHEMA_VERSION).toBe(5);
+        expect(SCHEMA_VERSION).toBe(6);
 
         const tables = (
           verifyDb
@@ -238,8 +238,8 @@ describe("modular storage layer & test-fixtures integration", () => {
 
         const rerun = migrateSqliteDatabase(verifyDb);
         expect(rerun).toEqual({
-          previousVersion: 5,
-          currentVersion: 5,
+          previousVersion: SCHEMA_VERSION,
+          currentVersion: SCHEMA_VERSION,
           migrated: false,
         });
       } finally {

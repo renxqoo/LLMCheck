@@ -45,6 +45,8 @@ export type MonitorCreateInput = z.infer<typeof MonitorCreateInputSchema>;
 export const MonitorRecordSchema = MonitorCreateInputSchema.extend({
   id: z.string(),
   targetId: z.string().nullable(),
+  baselineFullBloodMean: z.number().min(0).max(100).optional(),
+  baselineSampleCount: z.number().int().nonnegative().optional(),
   lastRunAt: z.string().optional(),
   createdAt: z.string(),
 });

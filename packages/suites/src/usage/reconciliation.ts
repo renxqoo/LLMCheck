@@ -66,8 +66,16 @@ export function buildReconciliationCase(
       const effectiveTokenizerMethod = refIn.method;
       const effectiveTokenizerConfidence = refIn.confidence;
 
-      const nonStreamRecon = reconcileOutputTokensLocal(nonStream, ctx.model);
-      const streamRecon = reconcileOutputTokensLocal(streamResp, ctx.model);
+      const nonStreamRecon = reconcileOutputTokensLocal(
+        nonStream,
+        ctx.model,
+        ctx.protocol,
+      );
+      const streamRecon = reconcileOutputTokensLocal(
+        streamResp,
+        ctx.model,
+        ctx.protocol,
+      );
       const estOut = nonStreamRecon.estOut;
       const estStreamOut = streamRecon.estOut;
       const repIn = reportedEffectiveInputTokens(nonStream.usage, ctx.protocol);
@@ -182,15 +190,34 @@ export function buildReconciliationCase(
         Math.abs(estStreamOut - estOut) / Math.max(1, estOut) <= 0.35;
       if (
         comparableOutputLength &&
-        repOut !== undefined &&
-        streamOut !== undefined &&
-        Math.abs(streamOut - repOut) / Math.max(1, repOut) > 0.45 &&
-        Math.abs(streamOut - repOut) > 20
+        auditedRepOut !== undefined &&
+        auditedStreamOut !== undefined &&
+        Math.abs(auditedStreamOut - auditedRepOut) /
+          Math.max(1, auditedRepOut) >
+          0.45 &&
+        Math.abs(auditedStreamOut - auditedRepOut) > 20
       ) {
         anomalies.push(
-          `Stream vs non-stream output_tokens mismatch (${streamOut} vs ${repOut})`,
+          `Stream vs non-stream output_tokens mismatch (${auditedStreamOut} vs ${auditedRepOut})`,
         );
       }
+
+      const pickWorstDrift = (
+        a: number | undefined,
+        b: number | undefined,
+      ): number | undefined => {
+        if (a === undefined) return b;
+        if (b === undefined) return a;
+        return Math.abs(b) > Math.abs(a) ? b : a;
+      };
+      const worstInputDeltaRatio = pickWorstDrift(
+        inputDeltaRatio,
+        streamInDelta,
+      );
+      const worstOutputDeltaRatio = pickWorstDrift(
+        outputDeltaRatio,
+        streamOutDelta,
+      );
 
       const usageAudit: UsageAuditResult = {
         reported: nonStream.usage,
@@ -198,8 +225,8 @@ export function buildReconciliationCase(
         estimatedLocalOutputTokens: estOut,
         tokenizerMethod: effectiveTokenizerMethod,
         tokenizerConfidence: effectiveTokenizerConfidence,
-        inputDeltaRatio,
-        outputDeltaRatio,
+        inputDeltaRatio: worstInputDeltaRatio,
+        outputDeltaRatio: worstOutputDeltaRatio,
         cacheReadObserved:
           (nonStream.usage.cacheReadInputTokens ?? 0) > 0 ||
           (streamResp.usage.cacheReadInputTokens ?? 0) > 0,
@@ -260,9 +287,9 @@ export function buildReconciliationCase(
           severity: "error",
           formula: "inDelta <= maxInDrift && outDelta <= maxOutDrift",
           threshold: `in <= ${Math.round(maxInDrift * 100)}%, out <= ${Math.round(maxOutDrift * 100)}%`,
-          observedValue: `in=${inputDeltaRatio ?? "n/a"}, out=${outputDeltaRatio ?? "n/a"}`,
+          observedValue: `in=${inputDeltaRatio ?? "n/a"}, out=${worstOutputDeltaRatio ?? "n/a"}`,
           expected: `delta ratio <= ${Math.round(maxInDrift * 100)}% (input) / <= ${Math.round(maxOutDrift * 100)}% (output), stream consistent`,
-          actual: `inDelta=${inputDeltaRatio ?? "n/a"}, streamInDelta=${streamInDelta ?? "n/a"}, outDelta=${outputDeltaRatio ?? "n/a"}`,
+          actual: `inDelta=${inputDeltaRatio ?? "n/a"}, streamInDelta=${streamInDelta ?? "n/a"}, outDelta=${outputDeltaRatio ?? "n/a"}, streamOutDelta=${streamOutDelta ?? "n/a"}`,
           message:
             anomalies.find(
               (a) => a.includes("inflated") || a.includes("mismatch"),
@@ -279,7 +306,7 @@ export function buildReconciliationCase(
         diagnostics: [nonStream.diagnostic, streamResp.diagnostic].filter(
           (d): d is NonNullable<typeof d> => Boolean(d),
         ),
-        usage: mergeUsage(nonStream.usage, streamResp.usage),
+        usage: mergeUsage(nonStream.usage, streamResp.usage, ctx.protocol),
         usageAudit,
       };
     },

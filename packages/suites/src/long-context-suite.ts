@@ -1,4 +1,4 @@
-import type { AssertionResult, ProtocolId } from "@llmcheck/spec";
+import type { AssertionResult, ProtocolId, RunPlanInput } from "@llmcheck/spec";
 import {
   computeAdaptiveTimeoutMs,
   computeLinearRegression,
@@ -89,8 +89,15 @@ export interface LongContextHeatmapCell {
 export function buildLongContextSuiteCases(params: {
   protocol: ProtocolId;
   model: string;
+  plan?: RunPlanInput;
 }): SuiteCaseDefinition[] {
-  const { protocol, model } = params;
+  const { protocol, model, plan } = params;
+  const estDepths = plan ? resolveLongContextDepths(plan) : [2000, 8000, 16000];
+  const sumDepths = estDepths.reduce((a, b) => a + b, 0);
+  const maxEstDepth = estDepths[estDepths.length - 1] ?? 16_000;
+  const heatmapOut = estDepths.length * 256;
+  const reasoningOut = 3 * 128;
+  const multiTurnOut = 2 * 256;
 
   return [
     {
@@ -100,8 +107,9 @@ export function buildLongContextSuiteCases(params: {
       protocol,
       driver: "raw",
       model,
-      estimatedTokens: 36_000,
-      totalSteps: 4,
+      estimatedTokens: sumDepths + heatmapOut,
+      estimatedOutputTokens: heatmapOut,
+      totalSteps: estDepths.length,
       run: async (ctx) => {
         const opts = ctx.plan.longContext;
         const depths = resolveLongContextDepths(ctx.plan);
@@ -113,12 +121,14 @@ export function buildLongContextSuiteCases(params: {
         const depthCurves: Array<{
           depthTokens: number;
           measuredTokens: number;
+          httpOk: boolean;
           recallRate: number;
           reportedInputTokens?: number;
           ttftMs?: number;
         }> = [];
         let lastOkDepth = 0;
         let firstFailDepth: number | null = null;
+        let httpErrorDepths = 0;
 
         for (let dIdx = 0; dIdx < depths.length; dIdx++) {
           if (ctx.signal.aborted) break;
@@ -135,6 +145,7 @@ export function buildLongContextSuiteCases(params: {
             temperature: 0,
           });
 
+          if (!resp.ok) httpErrorDepths += 1;
           let hits = 0;
           for (const n of spec.needles) {
             const ok = resp.ok && resp.text.includes(n.passkey);
@@ -153,11 +164,14 @@ export function buildLongContextSuiteCases(params: {
           depthCurves.push({
             depthTokens,
             measuredTokens: spec.measuredTokens,
+            httpOk: resp.ok,
             recallRate,
             reportedInputTokens: resp.ok
               ? reportedEffectiveInputTokens(resp.usage, ctx.protocol)
               : undefined,
-            ttftMs: resp.ok ? (resp.ttftMs ?? resp.totalMs) : undefined,
+            ttftMs: resp.ok
+              ? (resp.waterfall?.ttftMs ?? resp.ttftMs)
+              : undefined,
           });
           ctx.onStep?.({
             stepIndex: dIdx,
@@ -165,21 +179,21 @@ export function buildLongContextSuiteCases(params: {
             toolCallsCount: 0,
             durationMs: Math.round(resp.totalMs),
             ok: resp.ok && recallRate >= 0.8,
-            summary: `Depth ~${depthTokens} tok: recall ${Math.round(recallRate * 100)}% (${hits}/${spec.needles.length})`,
+            summary: `Depth ~${depthTokens} tok: ${resp.ok ? `recall ${Math.round(recallRate * 100)}% (${hits}/${spec.needles.length})` : `HTTP ${resp.statusCode}`}`,
           });
 
-          if (recallRate >= 0.8) {
+          if (resp.ok && recallRate >= 0.8) {
             lastOkDepth = depthTokens;
-          } else if (firstFailDepth === null) {
+          } else if (resp.ok && firstFailDepth === null) {
             firstFailDepth = depthTokens;
           }
         }
 
-        // Truncation pattern attribution computed across degraded depths (so earlier
-        // passing depths don't dilute the head/middle/tail signature at the cliff!)
+        // Truncation pattern attribution computed ONLY across HTTP-2xx degraded depths
+        // so transient HTTP 429/5xx failures are never misattributed as context truncation.
         const degradedDepthSet = new Set(
           depthCurves
-            .filter((d) => d.recallRate < 0.9)
+            .filter((d) => d.httpOk && d.recallRate < 0.9)
             .map((d) => d.depthTokens),
         );
         const attrCells =
@@ -208,11 +222,18 @@ export function buildLongContextSuiteCases(params: {
                   ? "middle_compression"
                   : "full_collapse";
 
-        // Budget-bounded binary search for Effective Context Length (ECL) cliff
+        // Budget-bounded binary search for Effective Context Length (ECL) cliff.
+        // Only treat the max tested depth as proven ECL when every depth returned HTTP 2xx cleanly.
+        const okDepthCountAll = depthCurves.filter((d) => d.httpOk).length;
+        const httpErrorCountAll = depthCurves.length - okDepthCountAll;
         let effectiveContextTokens: number | null =
-          firstFailDepth === null
+          firstFailDepth === null &&
+          okDepthCountAll > 0 &&
+          httpErrorCountAll === 0
             ? (depths[depths.length - 1] ?? null)
-            : lastOkDepth;
+            : lastOkDepth > 0
+              ? lastOkDepth
+              : null;
         const eclTrace: Array<{
           depthTokens: number;
           recallRate: number;
@@ -261,14 +282,17 @@ export function buildLongContextSuiteCases(params: {
         }
 
         const billingPoints = depthCurves
-          .filter((d) => d.reportedInputTokens !== undefined)
+          .filter((d) => d.httpOk && d.reportedInputTokens !== undefined)
           .map((d) => ({ x: d.measuredTokens, y: d.reportedInputTokens! }));
         const billingReg = computeLinearRegression(billingPoints);
         const minR2 = ctx.rubric.thresholds.minContextLinearityR2;
+        const okDepthCount = depthCurves.filter((d) => d.httpOk).length;
         const linearityOk =
-          !billingReg ||
-          (billingReg.slope >= 0.65 &&
-            (billingPoints.length < 3 || billingReg.r2 >= minR2));
+          depths.length < 2
+            ? okDepthCount > 0
+            : billingReg !== undefined &&
+              billingReg.slope >= 0.65 &&
+              (billingPoints.length < 3 || billingReg.r2 >= minR2);
 
         const overallRecall =
           cells.length > 0
@@ -327,6 +351,7 @@ export function buildLongContextSuiteCases(params: {
             eclTrace,
             billingLinearity: billingReg,
             depthCurves,
+            httpErrorDepths,
             heatmapCells: cells,
           },
         };
@@ -339,7 +364,8 @@ export function buildLongContextSuiteCases(params: {
       protocol,
       driver: "raw",
       model,
-      estimatedTokens: 32_000,
+      estimatedTokens: maxEstDepth * 3 + reasoningOut,
+      estimatedOutputTokens: reasoningOut,
       totalSteps: 3,
       run: async (ctx) => {
         const opts = ctx.plan.longContext;
@@ -492,7 +518,8 @@ export function buildLongContextSuiteCases(params: {
       protocol,
       driver: "raw",
       model,
-      estimatedTokens: 28_000,
+      estimatedTokens: maxEstDepth * 2 + multiTurnOut,
+      estimatedOutputTokens: multiTurnOut,
       totalSteps: 2,
       run: async (ctx) => {
         const opts = ctx.plan.longContext;

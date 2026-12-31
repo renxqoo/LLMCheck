@@ -637,7 +637,10 @@ export class RunOrchestrator {
                       usage,
                       judgeProtocol,
                     );
-                    judgeTotals.outputTokens += effectiveOutputTokens(usage);
+                    judgeTotals.outputTokens += effectiveOutputTokens(
+                      usage,
+                      judgeProtocol,
+                    );
                   },
                   driverRegistry: this.driverRegistry,
                   fingerprintRegistry: this.fingerprintRegistry,

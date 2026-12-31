@@ -312,7 +312,6 @@ describe("ProtocolAdapterRegistry & protocol utilities", () => {
       inputTokens: 20 + 10 + 7 + 4,
       outputTokens: 3 + 5 + 3 + 6,
       reasoningTokens: 2,
-      cacheCreationInputTokens: 0,
       cacheReadInputTokens: 2,
       totalTokens: 23 + 15 + 12 + 10,
     });
@@ -529,8 +528,6 @@ describe("ProtocolAdapterRegistry & protocol utilities", () => {
     ).toEqual({
       inputTokens: 14,
       outputTokens: 11,
-      reasoningTokens: 0,
-      cacheCreationInputTokens: 0,
       cacheReadInputTokens: 2,
       totalTokens: 25,
     });

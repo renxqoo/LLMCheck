@@ -48,7 +48,7 @@ export function formatReportMarkdown(
     `- **${zh ? "评分标准" : "Standard Rubric"}**: ${rubricLabel} (\`${detail.rubricId}@${detail.rubricVersion}\`) | **${zh ? "抓包模式" : "Trace Mode"}**: ${reportStatusLabel(detail.traceMode, locale)} | **${zh ? "波动用例" : "Flaky Cases"}**: ${detail.caseFlaky}`,
     `- **${zh ? "被测模型" : "Models"}**: ${detail.models.join(", ")}`,
     `- **${zh ? "测试协议" : "Protocols"}**: ${detail.protocols.join(", ")}`,
-    `- **${zh ? "估算费用" : "Estimated Cost"}**: \\$${detail.estimatedCostUsd.toFixed(4)} / \\$${detail.budgetLimitUsd.toFixed(2)} (${detail.totalInputTokens} ${zh ? "输入" : "in"} / ${detail.totalOutputTokens} ${zh ? "输出" : "out"} tokens${detail.economics?.judgeCostUsd ? ` | ${zh ? "目标" : "target"} \\$${detail.economics.targetCostUsd.toFixed(4)} + ${zh ? "裁判" : "judge"} \\$${detail.economics.judgeCostUsd.toFixed(4)}` : ""}${detail.economics?.pricingMultiplier ? ` | ${detail.economics.pricingMultiplier}x` : ""})`,
+    `- **${zh ? "估算费用" : "Estimated Cost"}**: \\$${detail.estimatedCostUsd.toFixed(4)} / \\$${detail.budgetLimitUsd.toFixed(2)} (${detail.totalInputTokens} ${zh ? "总输入" : "total in"} / ${detail.totalOutputTokens} ${zh ? "总输出" : "total out"} tokens${detail.economics?.judgeCostUsd || detail.economics?.judgeInputTokens || detail.economics?.judgeOutputTokens ? `, ${zh ? "含裁判" : "incl. judge"}` : ""}${detail.economics?.judgeCostUsd ? ` | ${zh ? "目标" : "target"} \\$${detail.economics.targetCostUsd.toFixed(4)} + ${zh ? "裁判" : "judge"} \\$${detail.economics.judgeCostUsd.toFixed(4)}` : ""}${detail.economics?.pricingMultiplier ? ` | ${detail.economics.pricingMultiplier}x` : ""})`,
     "",
     zh ? "## 多维评分卡" : "## Four-Dimension Scorecard",
     "",
@@ -270,8 +270,9 @@ export function formatReportMarkdown(
     "| :--- | :--- | :--- | :--- | :---: | :---: | ---: | ---: | ---: |",
   );
   for (const c of detail.cases) {
+    const ttft = c.ttftMs ?? c.waterfall?.ttftMs;
     lines.push(
-      `| \`${c.ruleId ?? "-"}\` | ${localizeReportText(c.title, locale)} | \`${c.protocol}\` | \`${c.driver}\` | ${reportStatusLabel(c.status, locale)} | ${c.attempts ?? 1} | ${Math.round(c.durationMs)}ms | ${c.ttftMs !== undefined ? `${Math.round(c.ttftMs)}ms` : "-"} | ${c.waterfall?.decodeTps ?? c.tps ?? "-"} |`,
+      `| \`${c.ruleId ?? "-"}\` | ${localizeReportText(c.title, locale)} | \`${c.protocol}\` | \`${c.driver}\` | ${reportStatusLabel(c.status, locale)} | ${c.attempts ?? 1} | ${Math.round(c.durationMs)}ms | ${ttft !== undefined ? `${Math.round(ttft)}ms` : "-"} | ${c.waterfall?.decodeTps ?? c.tps ?? "-"} |`,
     );
   }
   lines.push("");

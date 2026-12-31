@@ -320,16 +320,25 @@ export function buildThinkingSuiteCases(params: {
               ? {
                   ...m,
                   thinkingSignature: mutated,
-                  geminiParts: m.geminiParts?.map((part) =>
-                    typeof part.thoughtSignature === "string"
-                      ? {
-                          ...part,
-                          thoughtSignature: mutateSignature(
-                            part.thoughtSignature,
-                          ),
-                        }
-                      : part,
-                  ),
+                  geminiParts: m.geminiParts?.map((part) => {
+                    if (typeof part.thoughtSignature === "string") {
+                      return {
+                        ...part,
+                        thoughtSignature: mutateSignature(
+                          part.thoughtSignature,
+                        ),
+                      };
+                    }
+                    if (typeof part.thought_signature === "string") {
+                      return {
+                        ...part,
+                        thought_signature: mutateSignature(
+                          part.thought_signature,
+                        ),
+                      };
+                    }
+                    return part;
+                  }),
                   encryptedReasoning: m.encryptedReasoning
                     ? { ...m.encryptedReasoning, encryptedContent: mutated }
                     : undefined,

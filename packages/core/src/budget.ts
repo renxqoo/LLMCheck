@@ -71,7 +71,7 @@ export class BudgetGuard {
       Number.isFinite(usage.estimatedCostUsd);
     return {
       inputTokens: nonNeg(effectiveInputTokens(usage, protocol)),
-      outputTokens: nonNeg(effectiveOutputTokens(usage)),
+      outputTokens: nonNeg(effectiveOutputTokens(usage, protocol)),
       estimatedCostUsd: nonNeg(breakdown.costUsd),
       ...(!hasExplicitUsd &&
       breakdown.source === "fallback" &&
@@ -177,9 +177,21 @@ export class BudgetGuard {
     protocol?: ProtocolId,
     pricingOverride?: PricingContext,
   ): BudgetSnapshot {
-    return this.apply(
-      usage && this.measure(model, usage, protocol, pricingOverride),
-    );
+    return this.recordWithCost(model, usage, protocol, pricingOverride)
+      .snapshot;
+  }
+
+  recordWithCost(
+    model: string,
+    usage: UsageMetrics | undefined,
+    protocol?: ProtocolId,
+    pricingOverride?: PricingContext,
+  ): { snapshot: BudgetSnapshot; costUsd: number } {
+    const measured = usage
+      ? this.measure(model, usage, protocol, pricingOverride)
+      : undefined;
+    const snapshot = this.apply(measured);
+    return { snapshot, costUsd: measured?.estimatedCostUsd ?? 0 };
   }
 
   private apply(m?: ChargeDelta): BudgetSnapshot {

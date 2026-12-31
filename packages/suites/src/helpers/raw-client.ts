@@ -58,6 +58,7 @@ export async function sendRaw(
     {
       signal: opts?.signal ?? ctx.signal,
       timeoutMs: ctx.timeoutMs ?? opts?.timeoutMs ?? 45_000,
+      stallThresholdMs: ctx.rubric.thresholds.maxStallMs,
     },
   );
   if (opts?.tracker) {
@@ -82,12 +83,12 @@ export function createUsageTracker(ctx: SuiteExecutionContext): UsageTracker {
   const tracker: UsageTracker = {
     record(usage, model) {
       if (!usage) return;
-      acc = mergeUsage(acc, usage);
+      acc = mergeUsage(acc, usage, ctx.protocol);
       ctx.recordUsage?.(model ?? ctx.model, usage);
     },
     accumulate(usage) {
       if (!usage) return;
-      acc = mergeUsage(acc, usage);
+      acc = mergeUsage(acc, usage, ctx.protocol);
     },
     send(req, opts) {
       return sendRaw(ctx, req, { ...opts, tracker });

@@ -159,9 +159,13 @@ export function extractUsageFromWires(
       ? wire.sseFrames.filter((f) => !f.isComment).map((f) => f.data)
       : [wire.responseBodyPreview];
     const meter: UsageMetrics = {};
+    let sawAnthropicSseUsage = false;
     for (const raw of frames) {
       const body = parseJsonObject(raw);
       if (!body) continue;
+      if (body.type === "message_start" || body.type === "message_delta") {
+        sawAnthropicSseUsage = true;
+      }
       const parsed = parseFrameUsageWithAdapters(body, wire.protocol);
       if (!parsed) continue;
       for (const key of Object.keys(parsed) as (keyof UsageMetrics)[]) {
@@ -171,7 +175,23 @@ export function extractUsageFromWires(
         }
       }
     }
-    total = mergeUsage(total, meter);
+    if (
+      (wire.protocol === "anthropic-messages" || sawAnthropicSseUsage) &&
+      wire.sseFrames?.length &&
+      (meter.inputTokens !== undefined ||
+        meter.outputTokens !== undefined ||
+        meter.cacheCreationInputTokens !== undefined ||
+        meter.cacheReadInputTokens !== undefined)
+    ) {
+      // Anthropic SSE splits input_tokens (message_start) and final output_tokens (message_delta);
+      // recompute totalTokens after reconciling all frames so it matches parseAnthropicMessagesSse.
+      meter.totalTokens =
+        (meter.inputTokens ?? 0) +
+        (meter.cacheCreationInputTokens ?? 0) +
+        (meter.cacheReadInputTokens ?? 0) +
+        (meter.outputTokens ?? 0);
+    }
+    total = mergeUsage(total, meter, wire.protocol as ProtocolId | undefined);
   }
   return total;
 }

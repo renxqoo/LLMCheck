@@ -4,6 +4,7 @@ import {
   assistantMessage,
   diagnoseResponseIssue,
   effectiveInputTokens,
+  effectiveOutputTokens,
   estimateTokensLocal,
   mergeUsage,
   streamFailure,
@@ -194,9 +195,11 @@ export function buildScenarioCases(
       promptPreviewText +
         JSON.stringify(item.useTools ? options.tools : []) +
         JSON.stringify(item.calls),
+      model,
     );
     const perStepMaxOut =
       item.modelParams?.maxTokens ?? plan.modelParams?.maxTokens ?? 768;
+    const estimatedOutputTokens = candidateSteps * perStepMaxOut;
     const estimatedTokens = candidateSteps * (basePromptTokens + perStepMaxOut);
     const judgeRef = item.aiReview?.judge ?? extras.defaultJudge;
     const estimatedJudge = hasAiReview
@@ -238,6 +241,7 @@ export function buildScenarioCases(
           driver,
           totalSteps,
           estimatedTokens,
+          estimatedOutputTokens,
           ...(estimatedJudge ? { estimatedJudge } : {}),
           ...(caseMaxOutputTokens !== undefined
             ? { maxOutputTokens: caseMaxOutputTokens }
@@ -421,7 +425,10 @@ async function executeTurn(
   let response: NormalizedResponse;
   let failure: string | undefined;
   try {
-    response = await driver.executePrompt({ ...ctx, signal }, request);
+    response = await driver.executePrompt(
+      { ...ctx, stallThresholdMs: ctx.rubric.thresholds.maxStallMs, signal },
+      request,
+    );
     if (
       request.stream &&
       response.ok &&
@@ -605,10 +612,20 @@ async function runScenario(
           : "Response completed");
     const durationMs = Math.round(response.totalMs);
     totalLatencyMs += durationMs;
-    usage = mergeUsage(usage, response.usage);
+    usage = mergeUsage(usage, response.usage, ctx.protocol);
     if (index === 0) {
       waterfall = response.waterfall;
       ttftMs = waterfall?.ttftMs ?? response.ttftMs;
+    } else if (
+      waterfall &&
+      waterfall.decodeTps === undefined &&
+      response.waterfall?.decodeTps !== undefined
+    ) {
+      waterfall = {
+        ...waterfall,
+        decodeTps: response.waterfall.decodeTps,
+        tpotMs: response.waterfall.tpotMs,
+      };
     }
     finalResponseText = response.text;
     if (response.thinkingText?.trim()) {
@@ -820,7 +837,10 @@ async function runScenario(
       usage.cacheCreationInputTokens !== undefined
         ? effectiveInputTokens(usage, ctx.protocol)
         : undefined,
-    "tokens.output": usage.outputTokens,
+    "tokens.output":
+      usage.outputTokens !== undefined || usage.reasoningTokens !== undefined
+        ? effectiveOutputTokens(usage, ctx.protocol)
+        : undefined,
     "tokens.reasoning": usage.reasoningTokens,
     "tokens.cacheRead": usage.cacheReadInputTokens,
     stepsExecuted: reasoningTokensByTurn.length,
@@ -917,7 +937,7 @@ async function runScenario(
     diagnostics,
     usage,
     ttftMs,
-    tps: waterfall?.decodeTps ?? waterfall?.e2eTps,
+    tps: waterfall?.decodeTps,
     waterfall,
     artifactId: ctx.caseId,
     ruleId: "LC-SCENARIO-001",

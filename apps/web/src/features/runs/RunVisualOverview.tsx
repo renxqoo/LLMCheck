@@ -337,16 +337,18 @@ export function RunVisualOverview({
       ? `${ev.testSetName}@v${ev.testSetVersion ?? 1}`
       : t("自定义方案", "Custom TestSet")
     : `${t("评级", "Grade")} ${detail.scorecard.grade}`;
+  const evEvaluatedRules = ev
+    ? ev.ruleResults.filter(
+        (r) => r.status !== "skipped" && r.severity !== "info",
+      ).length
+    : 0;
   const evPassedRules = ev
-    ? ev.ruleResults.filter((r) => r.status === "pass").length
+    ? ev.ruleResults.filter((r) => r.status === "pass" && r.severity !== "info")
+        .length
     : 0;
 
-  // Case outcome distribution
+  // Case outcome distribution (aligned with EvaluationReport actionable pass rate)
   const caseDenom = Math.max(1, detail.caseTotal);
-  const passPct =
-    detail.caseTotal > 0
-      ? Math.round((detail.casePassed / detail.caseTotal) * 100)
-      : 0;
   const skippedCount = Math.max(
     0,
     detail.caseTotal -
@@ -355,6 +357,13 @@ export function RunVisualOverview({
       detail.caseFlaky -
       detail.caseFailed,
   );
+  const actionableCases = Math.max(0, detail.caseTotal - skippedCount);
+  const passPct =
+    actionableCases > 0
+      ? Math.round(
+          ((detail.casePassed + detail.caseFlaky) / actionableCases) * 100,
+        )
+      : 0;
 
   // Token breakdown
   const cachedRead = metrics.totalCacheReadTokens;
@@ -434,8 +443,8 @@ export function RunVisualOverview({
             <div className="text-xs muted">
               {ev
                 ? t(
-                    `达标规则 ${evPassedRules}/${ev.ruleResults.length} · 硬门禁失败 ${ev.hardFailures} · 必过失败 ${ev.requiredCasesFailed}`,
-                    `${evPassedRules}/${ev.ruleResults.length} rules passed · ${ev.hardFailures} hard fail · ${ev.requiredCasesFailed} req fail`,
+                    `达标规则 ${evPassedRules}/${evEvaluatedRules} · 硬门禁失败 ${ev.hardFailures} · 必过失败 ${ev.requiredCasesFailed}`,
+                    `${evPassedRules}/${evEvaluatedRules} rules passed · ${ev.hardFailures} hard fail · ${ev.requiredCasesFailed} req fail`,
                   )
                 : t(
                     `用例通过 ${detail.casePassed}/${detail.caseTotal} · 已评 ${testedAxes.length}/6 维度`,
@@ -609,7 +618,8 @@ export function RunVisualOverview({
                   {t("用例通过率", "Case Outcomes")}
                 </span>
                 <span className="mono text-xs fw-semibold">
-                  {passPct}% · {detail.casePassed}/{detail.caseTotal}
+                  {passPct}% · {detail.casePassed + detail.caseFlaky}/
+                  {actionableCases > 0 ? actionableCases : detail.caseTotal}
                 </span>
               </div>
               <div className="exec-thin-stacked">

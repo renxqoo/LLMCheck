@@ -367,11 +367,14 @@ export function HomeView({
       (r) => classifyRunFilterBucket(r) === "issue",
     );
 
+    const evaluatedRuns = passedRuns + issueRuns;
     return {
       totalRuns: runs.length,
+      evaluatedRuns,
       passedRuns,
       issueRuns,
-      passRatePct: Math.round((passedRuns / runs.length) * 100),
+      passRatePct:
+        evaluatedRuns > 0 ? Math.round((passedRuns / evaluatedRuns) * 100) : 0,
       avgTtft,
       totalSpendUsd,
       scoredPoints,
@@ -717,7 +720,7 @@ export function HomeView({
                     {t("历史体检健康率", "Audit Pass Rate")}
                   </div>
                   <span className="text-xs muted mono">
-                    {workspacePulse.passedRuns}/{workspacePulse.totalRuns}
+                    {workspacePulse.passedRuns}/{workspacePulse.evaluatedRuns}
                   </span>
                 </div>
                 <div className="hero-metric-sm mono">
@@ -728,7 +731,7 @@ export function HomeView({
                     <div
                       className="sb-seg sb-ok"
                       style={{
-                        width: `${(workspacePulse.passedRuns / workspacePulse.totalRuns) * 100}%`,
+                        width: `${(workspacePulse.passedRuns / Math.max(1, workspacePulse.evaluatedRuns)) * 100}%`,
                       }}
                     />
                   )}
@@ -736,7 +739,7 @@ export function HomeView({
                     <div
                       className="sb-seg sb-err"
                       style={{
-                        width: `${(workspacePulse.issueRuns / workspacePulse.totalRuns) * 100}%`,
+                        width: `${(workspacePulse.issueRuns / Math.max(1, workspacePulse.evaluatedRuns)) * 100}%`,
                       }}
                     />
                   )}

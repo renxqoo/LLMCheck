@@ -152,10 +152,9 @@ export class CodeBuddySdkDriver implements ExecutionDriver {
         };
     let emitted = false;
     let terminal = false;
-    const meter = agentMeter("CodeBuddy");
+    const meter = agentMeter("CodeBuddy", ctx.protocol);
     for await (const ev of sdk.query(args)) {
       assertNotAborted(ctx.signal);
-      const usage = meter(ev);
       if (ev.type === "result") terminal = true;
       if (
         ev.type === "system" ||
@@ -164,6 +163,7 @@ export class CodeBuddySdkDriver implements ExecutionDriver {
       ) {
         continue;
       }
+      const usage = meter(ev);
       const msg = ev.message as Record<string, unknown> | undefined;
       const text = agentText(msg ?? ev);
       if (ev.type === "result" && emitted) {
@@ -263,6 +263,7 @@ export class CodeBuddySdkDriver implements ExecutionDriver {
       if (sdk) {
         await withLinkedAbortController(ctx.signal, async (abortController) => {
           let idx = 0;
+          let lastStepAt = performance.now();
           for await (const ev of this.events(
             sdk,
             ctx,
@@ -273,6 +274,9 @@ export class CodeBuddySdkDriver implements ExecutionDriver {
             abortController,
           )) {
             if (ctx.signal.aborted) break;
+            const now = performance.now();
+            const stepDurationMs = Math.max(0, Math.round(now - lastStepAt));
+            lastStepAt = now;
             if (typeof ev.text === "string" && ev.text) {
               textChunks.push(ev.text);
             }
@@ -287,7 +291,7 @@ export class CodeBuddySdkDriver implements ExecutionDriver {
               stepIndex,
               action: String(ev.type ?? "codebuddy_step"),
               toolCallsCount: ev.type === "tool_call" ? 1 : 0,
-              durationMs: 0,
+              durationMs: stepDurationMs,
               usage: evUsage,
               ok: ev.type !== "error",
               summary: summary.slice(0, 140),
@@ -304,7 +308,7 @@ export class CodeBuddySdkDriver implements ExecutionDriver {
               content: summary.slice(0, 16_000),
               toolCalls: [],
               toolResults: [],
-              durationMs: 0,
+              durationMs: stepDurationMs,
             });
             ctx.onStep?.(rec);
           }

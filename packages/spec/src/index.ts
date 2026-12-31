@@ -12,3 +12,4 @@ export * from "./scenarios.ts";
 export * from "./monitor.ts";
 export * from "./errors.ts";
 export * from "./acceptance.ts";
+export * from "./metrics-math.ts";

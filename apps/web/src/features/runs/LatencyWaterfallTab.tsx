@@ -1,8 +1,9 @@
 import React, { useMemo, useState } from "react";
-import type {
-  CaseResult,
-  LatencyDistribution,
-  WireExchange,
+import {
+  computeLatencyDistribution,
+  type CaseResult,
+  type LatencyDistribution,
+  type WireExchange,
 } from "@llmcheck/spec";
 import {
   formatDurationCompact,
@@ -26,26 +27,8 @@ type WaterfallSort = "order" | "total_desc" | "ttft_desc" | "tps_desc";
 function computeDistribution(
   values: number[],
 ): LatencyDistribution | undefined {
-  if (values.length === 0) return undefined;
-  const sorted = [...values].sort((a, b) => a - b);
-  const pct = (p: number) => {
-    const idx = Math.min(
-      sorted.length - 1,
-      Math.max(0, Math.ceil((p / 100) * sorted.length) - 1),
-    );
-    return sorted[idx]!;
-  };
-  const avg = sorted.reduce((s, v) => s + v, 0) / sorted.length;
-  return {
-    count: sorted.length,
-    minMs: sorted[0],
-    avgMs: avg,
-    p50Ms: pct(50),
-    p90Ms: pct(90),
-    p95Ms: pct(95),
-    p99Ms: pct(99),
-    maxMs: sorted[sorted.length - 1],
-  };
+  const dist = computeLatencyDistribution(values);
+  return dist.count > 0 ? dist : undefined;
 }
 
 export function LatencyWaterfallTab({
@@ -122,6 +105,13 @@ export function LatencyWaterfallTab({
                 style={{ background: "var(--viz-ttfb)" }}
               />
               <MetricTerm term="TTFB" label={t("首字节 TTFB", "TTFB")} />
+            </span>
+            <span>
+              <span
+                className="wf-legend-swatch"
+                style={{ background: "var(--viz-warn)" }}
+              />
+              {t("首字等待", "Prefill/Wait")}
             </span>
             <span>
               <span
@@ -282,14 +272,17 @@ export function LatencyWaterfallTab({
               const barScale = relativeScale
                 ? Math.max(8, (total / rows.maxTotal) * 100)
                 : 100;
-              const pTtfb = wf?.ttfbMs
-                ? Math.min(100, (wf.ttfbMs / total) * 100)
-                : 0;
-              const pThink = wf?.thinkingDurationMs
-                ? Math.min(100 - pTtfb, (wf.thinkingDurationMs / total) * 100)
-                : 0;
-              const pDec = Math.max(0, 100 - pTtfb - pThink);
+              const ttfbMs = Math.max(0, wf?.ttfbMs ?? 0);
               const ttftVal = wf?.ttftMs ?? c.ttftMs;
+              const waitMs = Math.max(0, (ttftVal ?? ttfbMs) - ttfbMs);
+              const thinkMs = Math.max(0, wf?.thinkingDurationMs ?? 0);
+              const pTtfb = Math.min(100, (ttfbMs / total) * 100);
+              const pWait = Math.min(100 - pTtfb, (waitMs / total) * 100);
+              const pThink = Math.min(
+                100 - pTtfb - pWait,
+                (thinkMs / total) * 100,
+              );
+              const pDec = Math.max(0, 100 - pTtfb - pWait - pThink);
               const tpsPrimary = wf?.decodeTps ?? c.tps;
               const tpsDisplay =
                 tpsPrimary !== undefined
@@ -421,6 +414,12 @@ export function LatencyWaterfallTab({
                             className="wf-ttfb"
                             style={{ width: `${pTtfb}%` }}
                           />
+                          {pWait > 0 && (
+                            <div
+                              className="wf-wait"
+                              style={{ width: `${pWait}%` }}
+                            />
+                          )}
                           <div
                             className="wf-think"
                             style={{ width: `${pThink}%` }}
@@ -436,8 +435,8 @@ export function LatencyWaterfallTab({
                           {t("总", "Total")} {formatDurationCompact(total)}
                         </span>
                         <span className="wf-val-sub mono">
-                          {Math.round(pTtfb)}% / {Math.round(pThink)}% /{" "}
-                          {Math.round(pDec)}%
+                          {Math.round(pTtfb)}% / {Math.round(pWait)}% /{" "}
+                          {Math.round(pThink)}% / {Math.round(pDec)}%
                         </span>
                       </div>
                     </td>

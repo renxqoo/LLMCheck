@@ -83,7 +83,9 @@ async function watchProgress(
       sample.usd = event.estimatedCostUsd;
     }
     if (event.type === "case.finished") {
-      if (event.result.status === "passed") sample.passed++;
+      if (event.result.status === "passed" || event.result.status === "flaky") {
+        sample.passed++;
+      }
       if (event.result.status === "warning") sample.warnings++;
       if (event.result.status === "failed" || event.result.status === "error") {
         sample.failures++;

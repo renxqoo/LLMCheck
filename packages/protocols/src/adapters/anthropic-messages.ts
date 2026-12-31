@@ -657,22 +657,54 @@ export function parseAnthropicMessagesSse(params: {
       const usageRec = asRecord(payload.usage);
       if (usageRec) {
         const deltaUsage = parseMessagesUsage(usageRec);
+        const mergeMax = (
+          prev: number | undefined,
+          next: number | undefined,
+        ): number | undefined => {
+          if (next === undefined) return prev;
+          return prev !== undefined ? Math.max(prev, next) : next;
+        };
         usage = {
           ...usage,
           ...(deltaUsage.outputTokens !== undefined
-            ? { outputTokens: deltaUsage.outputTokens }
+            ? {
+                outputTokens: mergeMax(
+                  usage.outputTokens,
+                  deltaUsage.outputTokens,
+                ),
+              }
             : {}),
           ...(deltaUsage.reasoningTokens !== undefined
-            ? { reasoningTokens: deltaUsage.reasoningTokens }
+            ? {
+                reasoningTokens: mergeMax(
+                  usage.reasoningTokens,
+                  deltaUsage.reasoningTokens,
+                ),
+              }
             : {}),
           ...(deltaUsage.inputTokens !== undefined
-            ? { inputTokens: deltaUsage.inputTokens }
+            ? {
+                inputTokens: mergeMax(
+                  usage.inputTokens,
+                  deltaUsage.inputTokens,
+                ),
+              }
             : {}),
           ...(deltaUsage.cacheCreationInputTokens !== undefined
-            ? { cacheCreationInputTokens: deltaUsage.cacheCreationInputTokens }
+            ? {
+                cacheCreationInputTokens: mergeMax(
+                  usage.cacheCreationInputTokens,
+                  deltaUsage.cacheCreationInputTokens,
+                ),
+              }
             : {}),
           ...(deltaUsage.cacheReadInputTokens !== undefined
-            ? { cacheReadInputTokens: deltaUsage.cacheReadInputTokens }
+            ? {
+                cacheReadInputTokens: mergeMax(
+                  usage.cacheReadInputTokens,
+                  deltaUsage.cacheReadInputTokens,
+                ),
+              }
             : {}),
         };
       }
@@ -770,6 +802,20 @@ function classifyAnthropicStreamFrame(
   if (!obj) return EMPTY_STREAM_FRAME_CLASSIFICATION;
   const evType =
     (typeof obj.type === "string" ? obj.type : undefined) ?? frame.event ?? "";
+  if (evType === "content_block_start") {
+    const block = asRecord(obj.content_block);
+    if (block?.type === "tool_use") {
+      // Parameterless tool calls emit content_block_start without input_json_delta;
+      // mark as first visible output so TTFT/TTFC are still measured accurately.
+      return {
+        hasReasoning: false,
+        hasVisible: true,
+        outputChars: 0,
+        onlyIfFirstVisible: true,
+      };
+    }
+    return EMPTY_STREAM_FRAME_CLASSIFICATION;
+  }
   if (evType !== "content_block_delta") {
     return EMPTY_STREAM_FRAME_CLASSIFICATION;
   }

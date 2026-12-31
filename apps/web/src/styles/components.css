@@ -845,6 +845,10 @@ textarea:disabled {
   background: var(--viz-ttfb);
 }
 
+.wf-wait {
+  background: var(--viz-warn);
+}
+
 .wf-think {
   background: var(--viz-think);
 }

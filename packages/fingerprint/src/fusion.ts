@@ -168,9 +168,15 @@ export function rankCandidatesMultiEngine(params: {
       engineScores.logprob = lp;
     }
     if (sq !== undefined) {
-      wSum += weights.sequence;
-      sSum += sq * weights.sequence;
-      engineScores.sequence = sq;
+      // When the sequence bank explicitly declared `out_of_bank`, discount and cap its
+      // normalized Top-1 score even for profiled bank models so an in-bank model cannot
+      // defeat a calibrated out-of-bank model purely via sequence score inflation.
+      const isOutOfBank = params.sequenceDecision === "out_of_bank";
+      const effectiveSq = isOutOfBank ? Math.min(sq, 0.45) : sq;
+      const effectiveSeqWeight = isOutOfBank ? 0.08 : weights.sequence;
+      wSum += effectiveSeqWeight;
+      sSum += effectiveSq * effectiveSeqWeight;
+      engineScores.sequence = round4(effectiveSq);
     }
     if (st !== undefined) {
       wSum += weights.singleToken;
@@ -221,14 +227,29 @@ export function rankCandidatesMultiEngine(params: {
     coveredSlugs.add(slugKey);
 
     const sq = round4(Math.max(0, Math.min(1, cand.similarity)));
-    // When exact L0 logprobs are present, cap sequence-only candidates (which lack L0 evidence)
-    // below an exact L0 match (~0.85+) while still letting them outrank mismatched legacy profiles (~0.35-0.65).
-    const combinedSim =
-      params.logprobScores.size > 0
-        ? cand.probability !== null && cand.probability !== undefined
+    // Prevent unprofiled sequence-only candidates (whose Top-1 is normalized to 1.0)
+    // from outranking stronger direct evidence:
+    // 1. Under `out_of_bank`, sequence candidates do not cover the target model — discount sharply
+    //    so calibrated-official L3/L2/L4b matches rank #1 as intended.
+    // 2. When exact L0 logprobs are present, cap sequence-only candidates below exact L0 matches (~0.85+).
+    // 3. Otherwise, calibrate unprofiled sequence candidates below multi-engine profiled consensus.
+    let combinedSim: number;
+    if (params.sequenceDecision === "out_of_bank") {
+      combinedSim =
+        cand.probability !== null && cand.probability !== undefined
+          ? round4(Math.max(0, Math.min(0.65, 0.2 + 0.45 * cand.probability)))
+          : round4(Math.min(0.62, sq * 0.62));
+    } else if (params.logprobScores.size > 0) {
+      combinedSim =
+        cand.probability !== null && cand.probability !== undefined
           ? round4(Math.max(0, Math.min(0.8, 0.25 + 0.55 * cand.probability)))
-          : round4(Math.min(0.78, sq * 0.78))
-        : sq;
+          : round4(Math.min(0.78, sq * 0.78));
+    } else {
+      combinedSim =
+        cand.probability !== null && cand.probability !== undefined
+          ? round4(Math.max(0, Math.min(0.88, 0.35 + 0.53 * cand.probability)))
+          : round4(Math.min(0.85, sq * 0.85));
+    }
     rows.push({
       modelId: cand.modelId,
       family: cand.family,

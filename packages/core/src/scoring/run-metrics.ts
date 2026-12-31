@@ -1,14 +1,16 @@
 import {
-  computeLatencyDistribution,
   computeVerifiedCacheSavingsPct,
-  effectiveInputTokens,
   type CacheSavingsEntry,
   type PricingContext,
 } from "@llmcheck/protocols";
-import type {
-  CaseResult,
-  EconomicsMetrics,
-  LatencyDistribution,
+import {
+  computeLatencyDistribution,
+  effectiveInputTokens,
+  effectiveOutputTokens,
+  isFakeCacheAnomalies,
+  type CaseResult,
+  type EconomicsMetrics,
+  type LatencyDistribution,
 } from "@llmcheck/spec";
 import type { BudgetSnapshot } from "../budget.ts";
 
@@ -62,11 +64,22 @@ export function computeRunSummaryMetrics(
   let verifiedCacheReadTokens = 0;
   let totalCacheCreationTokens = 0;
   let totalReasoningTokens = 0;
+  let validCaseOutputTokens = 0;
+  let validCaseCount = 0;
+  let hasFailedOrNegativeCase = false;
 
   for (const c of caseResults) {
-    const fakeCache = Boolean(
-      c.usageAudit?.anomalies?.some((a) => /fake|fabricated.*cache/i.test(a)),
-    );
+    const fakeCache = isFakeCacheAnomalies(c.usageAudit?.anomalies);
+    const isValidOutputCase =
+      c.status !== "failed" &&
+      c.status !== "error" &&
+      c.status !== "skipped" &&
+      c.suiteId !== "negative";
+    if (isValidOutputCase) {
+      validCaseCount += 1;
+    } else if (c.status !== "skipped") {
+      hasFailedOrNegativeCase = true;
+    }
     if (c.ttftMs !== undefined) ttfts.push(c.ttftMs);
     else if (c.waterfall?.ttftMs !== undefined) ttfts.push(c.waterfall.ttftMs);
     if (c.waterfall?.ttfcMs !== undefined) ttfcs.push(c.waterfall.ttfcMs);
@@ -83,17 +96,19 @@ export function computeRunSummaryMetrics(
     }
     if (c.usage) {
       const effIn = effectiveInputTokens(c.usage, c.protocol);
+      const effOut = effectiveOutputTokens(c.usage, c.protocol);
       const cacheRead = Math.max(0, c.usage.cacheReadInputTokens ?? 0);
+      const cacheCreate = Math.max(0, c.usage.cacheCreationInputTokens ?? 0);
       totalEffectiveInput += effIn;
       totalCacheReadTokens += cacheRead;
       if (!fakeCache) {
         verifiedCacheReadTokens += cacheRead;
       }
-      totalCacheCreationTokens += Math.max(
-        0,
-        c.usage.cacheCreationInputTokens ?? 0,
-      );
+      totalCacheCreationTokens += cacheCreate;
       totalReasoningTokens += Math.max(0, c.usage.reasoningTokens ?? 0);
+      if (isValidOutputCase) {
+        validCaseOutputTokens += effOut;
+      }
       if (effIn > 0 || cacheRead > 0) {
         cacheEntries.push({
           model: c.model,
@@ -101,6 +116,7 @@ export function computeRunSummaryMetrics(
           effectiveInputTokens: effIn,
           verifiedCacheReadTokens: fakeCache ? 0 : cacheRead,
           reportedCacheReadTokens: cacheRead,
+          cacheCreationTokens: cacheCreate,
         });
       }
     }
@@ -112,16 +128,22 @@ export function computeRunSummaryMetrics(
     ) {
       cacheSpeedupList.push(c.usageAudit.cacheSpeedupRatio);
     }
-    for (const d of c.diagnostics ?? []) {
-      errorBreakdown[d.category] = (errorBreakdown[d.category] ?? 0) + 1;
-    }
     const stabilityErrs = c.metrics.errorBreakdown as
       Record<string, number> | undefined;
-    if (stabilityErrs && typeof stabilityErrs === "object") {
+    const hasAuthoritativeBreakdown =
+      stabilityErrs !== undefined &&
+      stabilityErrs !== null &&
+      typeof stabilityErrs === "object" &&
+      Object.values(stabilityErrs).some((v) => typeof v === "number" && v > 0);
+    if (hasAuthoritativeBreakdown) {
       for (const [k, v] of Object.entries(stabilityErrs)) {
         if (typeof v === "number" && v > 0) {
           errorBreakdown[k] = (errorBreakdown[k] ?? 0) + v;
         }
+      }
+    } else {
+      for (const d of c.diagnostics ?? []) {
+        errorBreakdown[d.category] = (errorBreakdown[d.category] ?? 0) + 1;
       }
     }
   }
@@ -137,12 +159,23 @@ export function computeRunSummaryMetrics(
   const avgTpotMs = meanRounded(tpotList, 2);
 
   const judgeCostUsd = round6(Math.max(0, judge?.costUsd ?? 0));
-  const judgeInputTokens = judge?.inputTokens ?? 0;
-  const judgeOutputTokens = judge?.outputTokens ?? 0;
-  const validOutputTokens = Math.max(
+  const judgeInputTokens = Math.max(0, Math.round(judge?.inputTokens ?? 0));
+  const judgeOutputTokens = Math.max(0, Math.round(judge?.outputTokens ?? 0));
+  const targetOutputTokens = Math.max(
     0,
     budgetSnap.totalOutputTokens - judgeOutputTokens,
   );
+  // Measure `validOutputTokens` over valid (non-failed/non-error/non-negative) cases;
+  // fall back to `targetOutputTokens` only when no cases were supplied or when valid cases
+  // relied purely on local-fallback metering (upstream omitted usage).
+  const validOutputTokens =
+    caseResults.length === 0
+      ? targetOutputTokens
+      : validCaseCount === 0
+        ? 0
+        : validCaseOutputTokens > 0 || hasFailedOrNegativeCase
+          ? validCaseOutputTokens
+          : targetOutputTokens;
   const targetCostUsd = round6(
     Math.max(0, budgetSnap.estimatedCostUsd - judgeCostUsd),
   );
@@ -220,6 +253,8 @@ export function computeRunSummaryMetrics(
     totalEstimatedCostUsd: budgetSnap.estimatedCostUsd,
     targetCostUsd,
     ...(judgeCostUsd > 0 ? { judgeCostUsd } : {}),
+    ...(judgeInputTokens > 0 ? { judgeInputTokens } : {}),
+    ...(judgeOutputTokens > 0 ? { judgeOutputTokens } : {}),
     ...(budgetSnap.localEstimatedCostUsd > 0
       ? { localEstimatedCostUsd: budgetSnap.localEstimatedCostUsd }
       : {}),
@@ -230,6 +265,7 @@ export function computeRunSummaryMetrics(
       ? { fallbackPricingModels: [...budgetSnap.fallbackPricingModels] }
       : {}),
     validOutputTokens,
+    ...(targetOutputTokens > 0 ? { targetOutputTokens } : {}),
     totalInputTokens: totalInput > 0 ? totalInput : undefined,
     totalCacheReadTokens:
       totalCacheReadTokens > 0 ? totalCacheReadTokens : undefined,

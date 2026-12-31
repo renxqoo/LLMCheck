@@ -160,27 +160,32 @@ function scorePrimaryRanker(
 
 /**
  * Supplemental ModelTrace-style global scorer (independent Hellinger + OrderedBlock
- * pooled scoring without LDA, used for cross-engine disagreement detection).
+ * per-sequence scoring without LDA, matching `trainSequenceDetectorBank` feature scale).
  */
 function scoreSupplementalModelTrace(
   sequences: readonly (readonly number[])[],
   bank: SequenceDetectorBank,
 ): number[] {
-  const pooled = sequences.flat();
-  const hVec = vecNorm(
-    standardizeVector(
-      hellingerFeature(countSequenceNumbers(pooled)),
-      bank.supplementalBank.hellingerMean,
-      bank.supplementalBank.hellingerScale,
+  const perSeqH = sequences.map((seq) =>
+    vecNorm(
+      standardizeVector(
+        hellingerFeature(countSequenceNumbers(seq)),
+        bank.supplementalBank.hellingerMean,
+        bank.supplementalBank.hellingerScale,
+      ),
     ),
   );
-  const oVec = vecNorm(
-    standardizeVector(
-      orderedBlockFeature(pooled),
-      bank.supplementalBank.orderedMean,
-      bank.supplementalBank.orderedScale,
+  const perSeqO = sequences.map((seq) =>
+    vecNorm(
+      standardizeVector(
+        orderedBlockFeature(seq),
+        bank.supplementalBank.orderedMean,
+        bank.supplementalBank.orderedScale,
+      ),
     ),
   );
+  const hVec = vecNorm(columnMean(perSeqH));
+  const oVec = vecNorm(columnMean(perSeqO));
 
   const hScores = vecZScore(
     bank.supplementalBank.hellingerCentroids.map((c) => vecDot(hVec, c)),

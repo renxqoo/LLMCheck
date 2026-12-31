@@ -20,6 +20,7 @@ import {
 import { generateSequenceChallengeSet } from "./challenge-generator.ts";
 import { evaluateSequenceShape, parseSequenceNumbers } from "./features.ts";
 import { generateArchetypeSequence } from "./starter-archetypes.ts";
+import { sendWithReasoningRetry } from "../probe-utils.ts";
 
 /**
  * Retrains the local compiled bank by combining custom enrolled models with any
@@ -43,6 +44,22 @@ export function retrainDetectorBank(params: {
 
   const combined = Array.from(byId.values());
   if (combined.length < 2) {
+    // Match starter archetype sequence length to enrolled dataset sequence lengths (e.g. 256/512 vs 128)
+    const targetLen =
+      combined.length > 0 && combined[0]!.sequences.length > 0
+        ? Math.max(
+            64,
+            Math.round(
+              combined.reduce(
+                (acc, ds) =>
+                  acc +
+                  ds.sequences.reduce((s, seq) => s + seq.length, 0) /
+                    Math.max(1, ds.sequences.length),
+                0,
+              ) / combined.length,
+            ),
+          )
+        : 128;
     const starter = getBuiltinStarterBank();
     for (let i = 0; i < starter.models.length; i++) {
       const m = starter.models[i]!;
@@ -56,7 +73,7 @@ export function retrainDetectorBank(params: {
         sequences: Array.from({ length: 10 }, (_, r) =>
           generateArchetypeSequence(
             m.modelId,
-            128,
+            targetLen,
             0x71000000 + i * 97 + r * 19,
           ),
         ),
@@ -112,13 +129,18 @@ export async function enrollModelIntoDetectorBank(params: {
       protocol: seqProto,
     });
     const q = challenge.questions[i % challenge.questions.length]!;
-    const resp = await params.send({
-      protocol: params.protocol,
-      model: params.modelId,
-      messages: [{ role: "user", content: q.prompt }],
-      maxTokens: 2048,
-      stream: true,
-    });
+    const { response: resp } = await sendWithReasoningRetry(
+      params.send,
+      {
+        protocol: params.protocol,
+        model: params.modelId,
+        messages: [{ role: "user", content: q.prompt }],
+        maxTokens: 2048,
+        stream: true,
+      },
+      8192,
+      params.signal,
+    );
     if (!resp.ok) {
       rejected += 1;
       continue;

@@ -250,8 +250,8 @@ const BUILTIN_SUITE_MODULES: readonly SuiteModule[] = [
   {
     id: "long-context",
     scorecardDimension: "modelQuality",
-    buildPerProtocol: ({ protocol, model }) =>
-      buildLongContextSuiteCases({ protocol, model }),
+    buildPerProtocol: ({ plan, protocol, model }) =>
+      buildLongContextSuiteCases({ protocol, model, plan }),
   },
   {
     id: "capability",
@@ -331,8 +331,8 @@ const BUILTIN_SUITE_MODULES: readonly SuiteModule[] = [
   {
     id: "stability",
     scorecardDimension: "stability",
-    buildPerProtocol: ({ protocol, model }) =>
-      buildStabilitySuiteCases({ protocol, model }),
+    buildPerProtocol: ({ plan, protocol, model }) =>
+      buildStabilitySuiteCases({ protocol, model, plan }),
   },
   {
     id: "embeddings",

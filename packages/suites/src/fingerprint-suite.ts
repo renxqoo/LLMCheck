@@ -1,3 +1,4 @@
+import { mergeUsage, type UsageMetrics } from "@llmcheck/spec";
 import type { AssertionResult, ProtocolId } from "@llmcheck/spec";
 import { runFingerprintForensics } from "@llmcheck/fingerprint";
 import {
@@ -22,7 +23,7 @@ export function buildFingerprintSuiteCases(params: {
       totalSteps: 8,
       run: async (ctx) => {
         const fpOpts = ctx.plan.fingerprint;
-        const totalUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+        let totalUsage: UsageMetrics = {};
         const report = await runFingerprintForensics({
           baseUrl: ctx.proxyBaseUrl,
           apiKey: ctx.apiKey,
@@ -53,10 +54,7 @@ export function buildFingerprintSuiteCases(params: {
           dataDir: ctx.dataDir,
           signal: ctx.signal,
           onUsage: (u) => {
-            totalUsage.inputTokens += u.inputTokens ?? 0;
-            totalUsage.outputTokens += u.outputTokens ?? 0;
-            totalUsage.totalTokens +=
-              u.totalTokens ?? (u.inputTokens ?? 0) + (u.outputTokens ?? 0);
+            totalUsage = mergeUsage(totalUsage, u, ctx.protocol);
             ctx.recordUsage?.(ctx.model, u);
           },
           onLayerProgress: ({ stepIndex, evidence, durationMs }) => {
@@ -137,7 +135,7 @@ export function buildFingerprintSuiteCases(params: {
           status: deriveStatusFromAssertions(assertions),
           ruleId: "LC-FP-001",
           assertions,
-          usage: totalUsage.totalTokens > 0 ? totalUsage : undefined,
+          usage: Object.keys(totalUsage).length > 0 ? totalUsage : undefined,
           fingerprintReport: report,
           metrics: {
             verdict: report.verdict,

@@ -39,6 +39,7 @@ export interface CacheSavingsEntry {
   readonly effectiveInputTokens: number;
   readonly verifiedCacheReadTokens: number;
   readonly reportedCacheReadTokens: number;
+  readonly cacheCreationTokens?: number;
 }
 
 interface CompiledPricingRule {
@@ -286,7 +287,7 @@ export function estimateCostBreakdown(
   const rawInput = nonNeg(usage.inputTokens);
   const cacheCreate = nonNeg(usage.cacheCreationInputTokens);
   const cacheRead = nonNeg(usage.cacheReadInputTokens);
-  const output = effectiveOutputTokens(usage);
+  const output = effectiveOutputTokens(usage, protocol);
 
   const exclusive = isCacheExclusiveUsage(usage, protocol);
   const nonCachedInput = exclusive
@@ -335,9 +336,10 @@ export function estimateFixedCallCostUsd(
 }
 
 /**
- * Computes true dollar-weighted input cache savings percentage across one or
- * more audited model calls using actual resolved model input vs cacheRead rates.
- * Returns `undefined` when no cache reads were reported, `0` when all reported
+ * Computes true dollar-weighted net input cache savings percentage across one or
+ * more audited model calls using actual resolved model input, cacheRead, and
+ * cacheWrite rates (deducting Anthropic-style cache write surcharges when present).
+ * Returns `undefined` when no cache reads were reported, and `0` when all reported
  * cache reads were unverified/fabricated or undiscounted.
  */
 export function computeVerifiedCacheSavingsPct(
@@ -353,6 +355,7 @@ export function computeVerifiedCacheSavingsPct(
     const effIn = nonNeg(entry.effectiveInputTokens);
     const reportedRead = nonNeg(entry.reportedCacheReadTokens);
     const verifiedRead = Math.min(effIn, nonNeg(entry.verifiedCacheReadTokens));
+    const cacheCreate = Math.min(effIn, nonNeg(entry.cacheCreationTokens));
     reportedReadTotal += reportedRead;
     verifiedReadTotal += verifiedRead;
     if (effIn <= 0) continue;
@@ -360,9 +363,13 @@ export function computeVerifiedCacheSavingsPct(
     const { pricing } = resolveModelPricing(entry.model, ctx);
     const inputRate = nonNeg(pricing.inputPerMillionUsd);
     const cacheReadRate = nonNeg(pricing.cacheReadPerMillionUsd);
+    const cacheWriteRate = nonNeg(pricing.cacheWritePerMillionUsd);
     const savingRate = Math.max(0, inputRate - cacheReadRate);
+    const writeSurchargeRate = Math.max(0, cacheWriteRate - inputRate);
     baselineInputUsd += (effIn / 1_000_000) * inputRate;
-    savedInputUsd += (verifiedRead / 1_000_000) * savingRate;
+    savedInputUsd +=
+      (verifiedRead / 1_000_000) * savingRate -
+      (cacheCreate / 1_000_000) * writeSurchargeRate;
   }
 
   if (reportedReadTotal <= 0) return undefined;
