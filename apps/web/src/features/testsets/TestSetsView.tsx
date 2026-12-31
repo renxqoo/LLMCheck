@@ -1035,13 +1035,15 @@ export function TestSetsView({
                         </div>
                         <div className="ts-list-desc">{meta.description}</div>
                         <div className="row-between gap-xs text-xs muted">
-                          <span>
+                          <span className="nowrap">
                             {t(
-                              `${tpl.probeCount} 探针 · ${tpl.caseCount} 题 · ${tpl.ruleCount} 规则`,
+                              `${tpl.probeCount}探针 · ${tpl.caseCount}题 · ${tpl.ruleCount}规则`,
                               `${tpl.probeCount}P · ${tpl.caseCount}C · ${tpl.ruleCount}R`,
                             )}
                           </span>
-                          <span className="pill text-xs">{meta.badge}</span>
+                          <span className="pill text-xs shrink-0">
+                            {meta.badge}
+                          </span>
                         </div>
                       </button>
                     );

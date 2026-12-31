@@ -39,6 +39,14 @@ export function createTargetTools(
         .describe("Raw key (stored AES-256-GCM encrypted) or env:VAR_NAME"),
       protocols: z.string().optional().describe("Comma-separated protocols"),
       defaultModel: z.string().optional(),
+      priceMultiplier: z
+        .number()
+        .positive()
+        .max(1000)
+        .optional()
+        .describe(
+          "Channel pricing multiplier relative to base catalog rates (e.g. 0.5 for 50% off)",
+        ),
       notes: z.string().optional(),
     }),
     positionalArgs: ["name"] as const,
@@ -53,6 +61,9 @@ export function createTargetTools(
           apiKeyRef: input.apiKey,
           protocols: protocols.map((p) => ProtocolIdSchema.parse(p)),
           defaultModel: input.defaultModel,
+          ...(input.priceMultiplier !== undefined
+            ? { pricing: { multiplier: input.priceMultiplier } }
+            : {}),
           notes: input.notes,
         },
         { allowEnvRefs: options.allowEnvRefs },

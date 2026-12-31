@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 
 export interface MigrationResult {
   readonly previousVersion: number;
@@ -53,6 +53,7 @@ function applyV1BaseSchema(db: Database): void {
       default_model TEXT,
       headers_json TEXT NOT NULL DEFAULT '{}',
       query_params_json TEXT NOT NULL DEFAULT '{}',
+      pricing_json TEXT,
       notes TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
@@ -271,10 +272,14 @@ function applyV4TestSetsSchema(db: Database): void {
   ]);
 }
 
+function applyV5TargetPricing(db: Database): void {
+  ensureColumns(db, "targets", [["pricing_json", "TEXT"]]);
+}
+
 /**
  * Versioned idempotent SQLite schema migration driven by PRAGMA user_version.
- * Existing databases at user_version = 0 upgrade cleanly to SCHEMA_VERSION = 4;
- * subsequent startups at user_version >= 4 skip all DDL & PRAGMA table_info scans.
+ * Existing databases upgrade cleanly to SCHEMA_VERSION = 5;
+ * subsequent startups at user_version >= 5 skip all DDL & PRAGMA table_info scans.
  */
 export function migrateSqliteDatabase(db: Database): MigrationResult {
   const previousVersion = getSchemaVersion(db);
@@ -301,6 +306,9 @@ export function migrateSqliteDatabase(db: Database): MigrationResult {
     }
     if (version < 4) {
       applyV4TestSetsSchema(db);
+    }
+    if (version < 5) {
+      applyV5TargetPricing(db);
     }
 
     db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);

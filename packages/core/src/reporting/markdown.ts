@@ -48,7 +48,7 @@ export function formatReportMarkdown(
     `- **${zh ? "评分标准" : "Standard Rubric"}**: ${rubricLabel} (\`${detail.rubricId}@${detail.rubricVersion}\`) | **${zh ? "抓包模式" : "Trace Mode"}**: ${reportStatusLabel(detail.traceMode, locale)} | **${zh ? "波动用例" : "Flaky Cases"}**: ${detail.caseFlaky}`,
     `- **${zh ? "被测模型" : "Models"}**: ${detail.models.join(", ")}`,
     `- **${zh ? "测试协议" : "Protocols"}**: ${detail.protocols.join(", ")}`,
-    `- **${zh ? "估算费用" : "Estimated Cost"}**: \\$${detail.estimatedCostUsd.toFixed(4)} / \\$${detail.budgetLimitUsd.toFixed(2)} (${detail.totalInputTokens} ${zh ? "输入" : "in"} / ${detail.totalOutputTokens} ${zh ? "输出" : "out"} tokens)`,
+    `- **${zh ? "估算费用" : "Estimated Cost"}**: \\$${detail.estimatedCostUsd.toFixed(4)} / \\$${detail.budgetLimitUsd.toFixed(2)} (${detail.totalInputTokens} ${zh ? "输入" : "in"} / ${detail.totalOutputTokens} ${zh ? "输出" : "out"} tokens${detail.economics?.judgeCostUsd ? ` | ${zh ? "目标" : "target"} \\$${detail.economics.targetCostUsd.toFixed(4)} + ${zh ? "裁判" : "judge"} \\$${detail.economics.judgeCostUsd.toFixed(4)}` : ""}${detail.economics?.pricingMultiplier ? ` | ${detail.economics.pricingMultiplier}x` : ""})`,
     "",
     zh ? "## 多维评分卡" : "## Four-Dimension Scorecard",
     "",
@@ -163,9 +163,29 @@ export function formatReportMarkdown(
       const e = detail.economics;
       lines.push(
         zh
-          ? `- **成本与吞吐**：有效输出单价 \\$${e.effectiveUsdPer1MOutput ?? "-"}/百万 token | 输出速度 ${e.avgDecodeTps ?? e.avgE2eTps ?? "-"} token/秒 | Prefill ${e.avgPrefillTps ?? "-"} | TPOT ${e.avgTpotMs ?? "-"}ms | 性价比 ${e.tpsPerUsd ?? "-"} TPS/\\$`
-          : `- **Economics**: Effective \\$${e.effectiveUsdPer1MOutput ?? "-"}/1M output tok | Avg Decode TPS=${e.avgDecodeTps ?? e.avgE2eTps ?? "-"} | Prefill=${e.avgPrefillTps ?? "-"} | TPOT=${e.avgTpotMs ?? "-"}ms | TPS/\\$=${e.tpsPerUsd ?? "-"}`,
+          ? `- **成本与吞吐**：目标费用 \\$${e.targetCostUsd.toFixed(4)}${e.judgeCostUsd ? `（AI 裁判 \\$${e.judgeCostUsd.toFixed(4)}）` : ""} | 有效输出单价 \\$${e.effectiveUsdPer1MOutput ?? "-"}/百万 token | 输出速度 ${e.avgDecodeTps ?? e.avgE2eTps ?? "-"} token/秒 | Prefill ${e.avgPrefillTps ?? "-"} | TPOT ${e.avgTpotMs ?? "-"}ms | 性价比 ${e.tpsPerUsd ?? "-"} TPS/\\$`
+          : `- **Economics**: Target \\$${e.targetCostUsd.toFixed(4)}${e.judgeCostUsd ? ` (Judge \\$${e.judgeCostUsd.toFixed(4)})` : ""} | Effective \\$${e.effectiveUsdPer1MOutput ?? "-"}/1M output tok | Avg Decode TPS=${e.avgDecodeTps ?? e.avgE2eTps ?? "-"} | Prefill=${e.avgPrefillTps ?? "-"} | TPOT=${e.avgTpotMs ?? "-"}ms | TPS/\\$=${e.tpsPerUsd ?? "-"}`,
       );
+      if (e.localEstimatedCostUsd || e.fallbackPricingModels?.length) {
+        const notes: string[] = [];
+        if (e.localEstimatedCostUsd) {
+          notes.push(
+            zh
+              ? `含本地兜底估算 \\$${e.localEstimatedCostUsd.toFixed(4)}（上游未返回 usage）`
+              : `includes \\$${e.localEstimatedCostUsd.toFixed(4)} local fallback estimate (missing upstream usage)`,
+          );
+        }
+        if (e.fallbackPricingModels?.length) {
+          notes.push(
+            zh
+              ? `未命中价格表回落默认价：${e.fallbackPricingModels.join(", ")}`
+              : `fallback default pricing used for: ${e.fallbackPricingModels.join(", ")}`,
+          );
+        }
+        lines.push(
+          `- **${zh ? "计费说明" : "Pricing Notes"}**：${notes.join(" | ")}`,
+        );
+      }
       const hasFakeCache = detail.cases.some((c) =>
         c.usageAudit?.anomalies?.some((a) => /fake|fabricated.*cache/i.test(a)),
       );

@@ -8,16 +8,21 @@ import type {
 import { api } from "../../api/index.ts";
 import {
   formatDateTime,
+  formatDurationCompact,
   formatProtocolCompact,
+  formatStatus,
   useI18n,
 } from "../../shared/i18n/index.tsx";
 import {
   AlertBanner,
   Icons,
+  InteractiveTrendChart,
   ModelDiscoveryPicker,
   StatusPill,
   type StatusTone,
+  type TrendPoint,
 } from "../../shared/ui/index.ts";
+import { classifyRunFilterBucket } from "../runs/runDiagnosisHelper.ts";
 import { toErrorMessage } from "../../shared/utils/errors.ts";
 import type { TabId } from "../../shared/utils/router.ts";
 
@@ -319,12 +324,67 @@ export function HomeView({
 
   const recentRuns = useMemo(() => runs.slice(0, 5), [runs]);
 
+  // Workspace telemetry pulse metrics & interactive quality score trend
+  const workspacePulse = useMemo(() => {
+    if (runs.length === 0) return null;
+    let passedRuns = 0;
+    let issueRuns = 0;
+    let totalSpendUsd = 0;
+    const ttfts: number[] = [];
+
+    for (const r of runs) {
+      const bucket = classifyRunFilterBucket(r);
+      if (bucket === "passed") passedRuns += 1;
+      else if (bucket === "issue") issueRuns += 1;
+      totalSpendUsd += r.estimatedCostUsd ?? 0;
+      if (r.ttftDistribution?.p50Ms !== undefined) {
+        ttfts.push(r.ttftDistribution.p50Ms);
+      }
+    }
+
+    const scoredPoints: TrendPoint[] = [...runs]
+      .filter((r) => r.evaluation || r.scorecard.grade !== "N/A")
+      .slice(0, 12)
+      .reverse()
+      .map((r) => {
+        const val = r.evaluation
+          ? r.evaluation.customScore
+          : r.scorecard.overall;
+        return {
+          key: r.id,
+          label: `${r.targetName} · ${r.models[0] ?? ""}`,
+          subLabel: formatDateTime(r.createdAt, locale),
+          value: val,
+          tone: val >= 85 ? "ok" : val >= 65 ? "warn" : "err",
+        };
+      });
+
+    const avgTtft =
+      ttfts.length > 0
+        ? ttfts.reduce((s, v) => s + v, 0) / ttfts.length
+        : undefined;
+    const latestIssue = runs.find(
+      (r) => classifyRunFilterBucket(r) === "issue",
+    );
+
+    return {
+      totalRuns: runs.length,
+      passedRuns,
+      issueRuns,
+      passRatePct: Math.round((passedRuns / runs.length) * 100),
+      avgTtft,
+      totalSpendUsd,
+      scoredPoints,
+      latestIssue,
+    };
+  }, [runs, locale]);
+
   return (
     <div className="bento-stack">
       {/* Hero + 30-Second Quick Check Bar */}
       <section className="home-hero-card">
-        <div className="row-between row-wrap gap-md">
-          <div>
+        <div className="home-hero-head">
+          <div className="min-w-0">
             <h1 className="home-hero-title">
               {t(
                 "中转站靠不靠谱，30 秒一测便知",
@@ -339,7 +399,7 @@ export function HomeView({
             </p>
           </div>
           <div
-            className="segmented"
+            className="segmented shrink-0"
             role="group"
             aria-label={t("体检深度", "Check depth")}
           >
@@ -361,107 +421,107 @@ export function HomeView({
         </div>
 
         <form onSubmit={(e) => void handleQuickStart(e)}>
-          <div className="quick-check-bar">
-            <label className="field">
-              <span>{t("选择渠道", "Channel Endpoint")}</span>
-              <select
-                value={selectedTarget}
-                onChange={(e) => {
-                  const next = e.target.value;
-                  setSelectedTarget(next);
-                  const found = targets.find((tg) => tg.name === next);
-                  if (found?.defaultModel) {
-                    setModelId(found.defaultModel);
-                  }
-                }}
-              >
-                {targets.map((tg) => (
-                  <option key={tg.id} value={tg.name}>
-                    {tg.name} ({tg.baseUrl})
-                  </option>
-                ))}
-                <option value="__direct__">
-                  {t(
-                    "+ 临时填入 Base URL 与 API Key",
-                    "+ Enter ad-hoc Base URL & API Key",
-                  )}
-                </option>
-              </select>
-            </label>
-
-            <label className="field">
-              <span>{t("要检查的模型 ID", "Model ID to Check")}</span>
-              <input
-                type="text"
-                className="mono"
-                value={modelId}
-                placeholder="claude-opus-4-6"
-                onChange={(e) => setModelId(e.target.value)}
-              />
-            </label>
-
-            <button
-              type="submit"
-              className="btn btn-primary"
-              style={{ height: 38, padding: "0 20px" }}
-              disabled={launching || !canLaunch}
-            >
-              <Icons.Zap size={14} />
-              <span>
-                {launching
-                  ? t("正在启动…", "Launching…")
-                  : t("一键开始体检", "Start Check")}
-              </span>
-              {!launching && <Icons.ArrowRight size={14} />}
-            </button>
-          </div>
-
-          {isDirect && (
-            <div className="field-row mt-md mb-0">
+          <div className="quick-check-deck">
+            <div className="quick-check-bar">
               <label className="field">
-                <span>Base URL</span>
+                <span>{t("选择渠道", "Channel Endpoint")}</span>
+                <select
+                  value={selectedTarget}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    setSelectedTarget(next);
+                    const found = targets.find((tg) => tg.name === next);
+                    if (found?.defaultModel) {
+                      setModelId(found.defaultModel);
+                    }
+                  }}
+                >
+                  {targets.map((tg) => (
+                    <option key={tg.id} value={tg.name}>
+                      {tg.name} ({tg.baseUrl})
+                    </option>
+                  ))}
+                  <option value="__direct__">
+                    {t(
+                      "+ 临时填入 Base URL 与 API Key",
+                      "+ Enter ad-hoc Base URL & API Key",
+                    )}
+                  </option>
+                </select>
+              </label>
+
+              <label className="field">
+                <span>{t("要检查的模型 ID", "Model ID to Check")}</span>
                 <input
                   type="text"
                   className="mono"
-                  placeholder="https://api.vendor.com/v1"
-                  value={baseUrl}
-                  onChange={(e) => setBaseUrl(e.target.value)}
+                  value={modelId}
+                  placeholder="claude-opus-4-6"
+                  onChange={(e) => setModelId(e.target.value)}
                 />
               </label>
-              <label className="field">
-                <span>
-                  {t(
-                    "API Key（本地直连，抓包自动脱敏）",
-                    "API Key (local only, redacted)",
-                  )}
-                </span>
-                <div className="input-password-wrap">
-                  <input
-                    type={showKey ? "text" : "password"}
-                    placeholder="sk-..."
-                    value={apiKey}
-                    onChange={(e) => setApiKey(e.target.value)}
-                  />
-                  <button
-                    type="button"
-                    className="input-password-toggle"
-                    aria-label={
-                      showKey ? t("隐藏 Key", "Hide") : t("显示 Key", "Show")
-                    }
-                    onClick={() => setShowKey((v) => !v)}
-                  >
-                    {showKey ? (
-                      <Icons.EyeOff size={14} />
-                    ) : (
-                      <Icons.Eye size={14} />
-                    )}
-                  </button>
-                </div>
-              </label>
-            </div>
-          )}
 
-          <div className="mt-sm">
+              <button
+                type="submit"
+                className="btn btn-primary"
+                style={{ padding: "0 20px" }}
+                disabled={launching || !canLaunch}
+              >
+                <Icons.Zap size={14} />
+                <span>
+                  {launching
+                    ? t("正在启动…", "Launching…")
+                    : t("一键开始体检", "Start Check")}
+                </span>
+                {!launching && <Icons.ArrowRight size={14} />}
+              </button>
+            </div>
+
+            {isDirect && (
+              <div className="field-row quick-check-direct-fields mb-0">
+                <label className="field">
+                  <span>Base URL</span>
+                  <input
+                    type="text"
+                    className="mono"
+                    placeholder="https://api.vendor.com/v1"
+                    value={baseUrl}
+                    onChange={(e) => setBaseUrl(e.target.value)}
+                  />
+                </label>
+                <label className="field">
+                  <span>
+                    {t(
+                      "API Key（本地直连，抓包自动脱敏）",
+                      "API Key (local only, redacted)",
+                    )}
+                  </span>
+                  <div className="input-password-wrap">
+                    <input
+                      type={showKey ? "text" : "password"}
+                      placeholder="sk-..."
+                      value={apiKey}
+                      onChange={(e) => setApiKey(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="input-password-toggle"
+                      aria-label={
+                        showKey ? t("隐藏 Key", "Hide") : t("显示 Key", "Show")
+                      }
+                      onClick={() => setShowKey((v) => !v)}
+                    >
+                      {showKey ? (
+                        <Icons.EyeOff size={14} />
+                      ) : (
+                        <Icons.Eye size={14} />
+                      )}
+                    </button>
+                  </div>
+                </label>
+              </div>
+            )}
+
             <ModelDiscoveryPicker
               targetName={!isDirect ? activeTargetObj?.name : undefined}
               baseUrl={isDirect ? baseUrl : undefined}
@@ -610,6 +670,131 @@ export function HomeView({
         </button>
       </div>
 
+      {/* Workspace Telemetry & Health Pulse (Data Viz Strip when runs exist) */}
+      {workspacePulse && (
+        <section className="home-pulse-grid">
+          <div className="card card-compact home-pulse-trend">
+            <div className="row-between gap-sm mb-xs">
+              <div>
+                <div className="exec-section-kicker m-0">
+                  {t("近期体检评分趋势", "Recent Audit Score Trend")}
+                </div>
+                <div className="muted text-xs">
+                  {t(
+                    "悬停节点查看各次渠道与模型得分走势",
+                    "Hover points to inspect channel & model score history",
+                  )}
+                </div>
+              </div>
+              <span className="pill mono text-xs">
+                {t(
+                  `近 ${workspacePulse.scoredPoints.length} 次有效评分`,
+                  `Last ${workspacePulse.scoredPoints.length} scored`,
+                )}
+              </span>
+            </div>
+            {workspacePulse.scoredPoints.length > 0 ? (
+              <InteractiveTrendChart
+                points={workspacePulse.scoredPoints}
+                height={72}
+                yMin={0}
+                yMax={100}
+                valueSuffix=" / 100"
+                ariaLabel={t("近期体检评分趋势", "Recent audit score trend")}
+              />
+            ) : (
+              <div className="muted text-xs mt-sm">
+                {t("暂无已评分运行记录", "No scored runs yet")}
+              </div>
+            )}
+          </div>
+
+          <div className="home-pulse-kpis">
+            <div className="card card-compact home-pulse-kpi-card">
+              <div className="stack-xs">
+                <div className="row-between gap-xs">
+                  <div className="exec-section-kicker m-0">
+                    {t("历史体检健康率", "Audit Pass Rate")}
+                  </div>
+                  <span className="text-xs muted mono">
+                    {workspacePulse.passedRuns}/{workspacePulse.totalRuns}
+                  </span>
+                </div>
+                <div className="hero-metric-sm mono">
+                  {workspacePulse.passRatePct}%
+                </div>
+                <div className="exec-thin-stacked">
+                  {workspacePulse.passedRuns > 0 && (
+                    <div
+                      className="sb-seg sb-ok"
+                      style={{
+                        width: `${(workspacePulse.passedRuns / workspacePulse.totalRuns) * 100}%`,
+                      }}
+                    />
+                  )}
+                  {workspacePulse.issueRuns > 0 && (
+                    <div
+                      className="sb-seg sb-err"
+                      style={{
+                        width: `${(workspacePulse.issueRuns / workspacePulse.totalRuns) * 100}%`,
+                      }}
+                    />
+                  )}
+                </div>
+              </div>
+              <div className="home-pulse-kpi-foot text-xs muted">
+                <span>
+                  {t(
+                    `通过 ${workspacePulse.passedRuns} 次 · 含异常 ${workspacePulse.issueRuns} 次`,
+                    `${workspacePulse.passedRuns} passed · ${workspacePulse.issueRuns} issues`,
+                  )}
+                </span>
+              </div>
+            </div>
+
+            <div className="card card-compact home-pulse-kpi-card">
+              <div className="stack-xs">
+                <div className="exec-section-kicker m-0">
+                  {t("平均首字延迟 & 累计消耗", "Avg TTFT & Spend")}
+                </div>
+                <div className="hero-metric-sm mono">
+                  {workspacePulse.avgTtft !== undefined
+                    ? formatDurationCompact(workspacePulse.avgTtft)
+                    : "—"}
+                </div>
+                <div className="text-xs muted mono">
+                  {t("累计估算费用", "Total est.")}: $
+                  {workspacePulse.totalSpendUsd.toFixed(2)}
+                </div>
+              </div>
+              <div className="home-pulse-kpi-foot">
+                {workspacePulse.latestIssue ? (
+                  <button
+                    type="button"
+                    className="btn-link-muted text-xs"
+                    style={{
+                      padding: 0,
+                      textAlign: "left",
+                      color: "var(--err-ink)",
+                    }}
+                    onClick={() => onOpenRun(workspacePulse.latestIssue!.id)}
+                  >
+                    {t(
+                      `查看最近异常：${workspacePulse.latestIssue.targetName} →`,
+                      `Inspect issue: ${workspacePulse.latestIssue.targetName} →`,
+                    )}
+                  </button>
+                ) : (
+                  <span className="text-xs text-ok">
+                    {t("近期运行全部正常", "All recent runs healthy")}
+                  </span>
+                )}
+              </div>
+            </div>
+          </div>
+        </section>
+      )}
+
       {/* Bottom Health Strip: My Relays + Recent Reports */}
       <div className="bento-2-eq">
         <section className="card">
@@ -756,7 +941,9 @@ export function HomeView({
                       label={
                         run.evaluation
                           ? `${run.evaluation.verdictLabel} · ${run.evaluation.customScore}`
-                          : `${run.scorecard.grade} · ${run.scorecard.overall}`
+                          : run.scorecard.grade !== "N/A"
+                            ? `${run.scorecard.grade} · ${run.scorecard.overall}`
+                            : formatStatus(run.status, locale)
                       }
                       tone={runGradeTone(run)}
                       mono
@@ -764,7 +951,10 @@ export function HomeView({
                   </div>
                   <div className="row-between gap-sm mt-2xs text-xs muted">
                     <span className="mono truncate">
-                      {run.models.join(", ")}
+                      {run.models.join(", ")} · {run.casePassed}/{run.caseTotal}
+                      {run.ttftDistribution?.p50Ms !== undefined
+                        ? ` · TTFT ${formatDurationCompact(run.ttftDistribution.p50Ms)}`
+                        : ""}
                     </span>
                     <span className="nowrap">
                       {formatDateTime(run.createdAt, locale)}

@@ -215,12 +215,7 @@ export function computeCaseKvSummary(c: CaseResult): CaseKvSummary {
     c.usageAudit?.cacheReadObserved === false || fakeCache
       ? undefined
       : c.usageAudit?.cacheSpeedupRatio;
-  const cacheSavingsPct = fakeCache
-    ? 0
-    : (c.usageAudit?.cacheSavingsPct ??
-      (cacheHitRatePct !== undefined
-        ? Math.min(90, round(cacheHitRatePct * 0.9, 1))
-        : undefined));
+  const cacheSavingsPct = fakeCache ? 0 : c.usageAudit?.cacheSavingsPct;
 
   return {
     effectiveInput: effIn,
@@ -370,6 +365,11 @@ export interface EnrichedRunMetrics {
   totalStallCount: number;
   totalStallMs: number;
   totalEstimatedCostUsd: number;
+  targetCostUsd: number;
+  judgeCostUsd?: number;
+  localEstimatedCostUsd?: number;
+  pricingMultiplier?: number;
+  fallbackPricingModels?: readonly string[];
   effectiveUsdPer1MOutput?: number;
   tpsPerUsd?: number;
   totalInputTokens: number;
@@ -565,11 +565,13 @@ export function computeEnrichedRunMetrics(
         detail.totalInputTokens,
         totalEffIn,
       );
-  const totalOutputTokens = Math.max(
-    detail.economics?.validOutputTokens ?? 0,
-    detail.totalOutputTokens,
-    totalOutFromCases,
-  );
+  const totalOutputTokens = hasJudgeCost
+    ? Math.max(detail.economics?.validOutputTokens ?? 0, totalOutFromCases)
+    : Math.max(
+        detail.economics?.validOutputTokens ?? 0,
+        detail.totalOutputTokens,
+        totalOutFromCases,
+      );
   const totalCacheReadTokens = Math.max(
     detail.economics?.totalCacheReadTokens ?? 0,
     totalCacheRead,
@@ -585,10 +587,14 @@ export function computeEnrichedRunMetrics(
 
   const totalEstimatedCostUsd =
     detail.economics?.totalEstimatedCostUsd ?? detail.estimatedCostUsd;
+  const judgeCostUsd = detail.economics?.judgeCostUsd;
+  const targetCostUsd =
+    detail.economics?.targetCostUsd ??
+    Math.max(0, round(totalEstimatedCostUsd - (judgeCostUsd ?? 0), 6));
   const effectiveUsdPer1MOutput =
     detail.economics?.effectiveUsdPer1MOutput ??
     (totalOutputTokens > 0
-      ? round((totalEstimatedCostUsd / totalOutputTokens) * 1_000_000, 2)
+      ? round((targetCostUsd / totalOutputTokens) * 1_000_000, 2)
       : undefined);
   const primaryTps = avgDecodeTps ?? avgE2eTps;
   const tpsPerUsd =
@@ -599,36 +605,21 @@ export function computeEnrichedRunMetrics(
       ? round(primaryTps / effectiveUsdPer1MOutput, 2)
       : undefined);
 
-  const verifiedHitRatePct =
+  const liveHitRatePct =
     verifiedCacheRead > 0 && totalInputTokens > 0
       ? Math.min(100, round((verifiedCacheRead / totalInputTokens) * 100, 1))
-      : 0;
-  const computedCacheHitRatePct =
-    verifiedCacheRead > 0 && totalInputTokens > 0
-      ? verifiedHitRatePct
       : totalCacheReadTokens > 0 && totalInputTokens > 0
         ? 0
         : undefined;
-  const cacheHitRatePct =
-    detail.cases.length > 0 && totalInputTokens > 0
-      ? computedCacheHitRatePct
-      : (detail.economics?.cacheHitRatePct ?? computedCacheHitRatePct);
-  const computedCacheSavingsPct =
-    verifiedHitRatePct > 0
-      ? Math.min(90, round(verifiedHitRatePct * 0.9, 1))
-      : totalCacheReadTokens > 0
-        ? 0
-        : undefined;
-  const cacheSavingsPct =
-    detail.cases.length > 0 && totalInputTokens > 0
-      ? computedCacheSavingsPct
-      : (detail.economics?.cacheSavingsPct ?? computedCacheSavingsPct);
-  const cacheSpeedupRatio =
-    detail.cases.length > 0
-      ? avgDefined(speedups, 2)
-      : totalCacheReadTokens > 0
-        ? (detail.economics?.cacheSpeedupRatio ?? avgDefined(speedups, 2))
-        : avgDefined(speedups, 2);
+  const cacheHitRatePct = detail.economics
+    ? detail.economics.cacheHitRatePct
+    : liveHitRatePct;
+  const cacheSavingsPct = detail.economics
+    ? detail.economics.cacheSavingsPct
+    : undefined;
+  const cacheSpeedupRatio = detail.economics
+    ? detail.economics.cacheSpeedupRatio
+    : avgDefined(speedups, 2);
   const reasoningSharePct =
     totalReasoningTokens > 0 && totalOutputTokens > 0
       ? Math.min(
@@ -667,6 +658,11 @@ export function computeEnrichedRunMetrics(
     totalStallCount,
     totalStallMs: round(totalStallMs, 1),
     totalEstimatedCostUsd,
+    targetCostUsd,
+    judgeCostUsd,
+    localEstimatedCostUsd: detail.economics?.localEstimatedCostUsd,
+    pricingMultiplier: detail.economics?.pricingMultiplier,
+    fallbackPricingModels: detail.economics?.fallbackPricingModels,
     effectiveUsdPer1MOutput,
     tpsPerUsd,
     totalInputTokens,

@@ -198,6 +198,12 @@ const FLAG_ZH: Readonly<Record<string, string>> = {
   quantization_drift: "疑似量化降级",
   context_truncation: "疑似上下文截断",
   signature_tampered: "思考签名被篡改",
+  tampered_signature_accepted: "篡改思考签名被接受（无签名校验）",
+  sequence_substitution_detected: "序列指纹检出疑似换模",
+  behavioral_substitution_detected: "行为分布检出疑似换模",
+  logprob_substitution_detected: "概率分布检出疑似换模",
+  tokenizer_mismatch: "分词器边界特征不匹配",
+  metadata_anomaly: "响应元数据特征异常",
   fake_streaming: "疑似假流式",
   out_of_bank: "宣称模型未入库",
 };
@@ -385,6 +391,81 @@ export function formatRubricDescription(
     return RUBRIC_LABELS[id]!.zhDesc;
   }
   return fallback;
+}
+
+export function localizeFingerprintLayerSummary(
+  summary: string,
+  locale: Locale,
+): string {
+  if (locale !== "zh") return summary;
+  const out = summary.trim();
+  if (
+    /CRITICAL:\s*Tampered reasoning signature was accepted with HTTP 200/i.test(
+      out,
+    )
+  ) {
+    return "严重异常：篡改 1 字节后的加密思考签名仍被接受并返回 HTTP 200（说明中转站剥离了签名或背后为伪造模型）。";
+  }
+  if (
+    /OpenAI Chat Completions protocol does not expose native cryptographic thinking signatures/i.test(
+      out,
+    )
+  ) {
+    return "OpenAI Chat Completions 协议本身不暴露原生加密思考签名（跳过此层）。";
+  }
+  const respPrefix = out.match(
+    /^Response ID "([^"]+)" lacks expected native prefix "([^"]+)"/i,
+  );
+  if (respPrefix) {
+    return `响应 ID "${respPrefix[1]}" 缺少官方原生前缀 "${respPrefix[2]}"，可能经过中转站改写或路由至异构后端。`;
+  }
+  if (/Metadata & tokenizer boundary checks consistent/i.test(out)) {
+    return out.replace(
+      /Metadata & tokenizer boundary checks consistent/i,
+      "响应元数据与分词器边界校验一致",
+    );
+  }
+  const seqMatch = out.match(
+    /^Sequence fingerprint \(([^,]+),\s*(\d+\/\d+) replies,\s*bank=([^)]+)\):\s*top1=([^\s(]+)\s*\(score=([\d.-]+),\s*margin=([\d.-]+),\s*verdict=([^)]+)\)/i,
+  );
+  if (seqMatch) {
+    const [, proto, replies, bank, top1, score, margin, verdict] = seqMatch;
+    return `序列指纹（${proto}，有效回复 ${replies}，参考库 ${formatStatus(bank ?? "", "zh")}）：最接近模型 ${top1}（主分 ${score}，分差 ${margin}，结论：${formatVerdict(verdict ?? "", "zh")}）`;
+  }
+  const jsdDiv = out.match(
+    /^Single-token distribution diverges from "([^"]+)"\s*\(([^)]+)\);\s*closest match is "([^"]+)"\s*\(([^)]+)\)/i,
+  );
+  if (jsdDiv) {
+    const [, claimed, stats, closest, closestStats] = jsdDiv;
+    return `单 Token 分布与宣称模型 "${claimed}" 显著偏离（${stats}）；实测最接近 "${closest}"（${closestStats}）`;
+  }
+  const jsdMod = out.match(
+    /^Moderate distribution drift vs "([^"]+)"\s*\(([^)]+)\)/i,
+  );
+  if (jsdMod) {
+    return `与宣称模型 "${jsdMod[1]}" 存在中度分布偏移（${jsdMod[2]}）— 可能为量化降级或采样波动`;
+  }
+  if (/Behavioral & quantization checks nominal/i.test(out)) {
+    return out.replace(
+      /Behavioral & quantization checks nominal/i,
+      "行为一致性与量化特征检测正常",
+    );
+  }
+  if (/Passed high-entropy needle recall/i.test(out)) {
+    return out
+      .replace(/Passed high-entropy needle recall/i, "通过高熵大海捞针召回")
+      .replace(/depths/i, "个深度")
+      .replace(/context linearity/i, "上下文线性度")
+      .replace(/short-vs-long continuity/i, "长短文连续性")
+      .replace(/split-batch consistency/i, "分批一致性正常");
+  }
+  const antiMem = out.match(
+    /^Passed (\d+\/\d+) freshly randomized anti-memorization probes/i,
+  );
+  if (antiMem) {
+    return `通过 ${antiMem[1]} 项动态随机防背题能力验证`;
+  }
+  return out;
 }
 
 export function formatFlag(flag: string, locale: Locale): string {
@@ -789,6 +870,14 @@ export function localizeRunText(text: string, locale: Locale): string {
     "流式中断正常终止（收到 $1 帧后断开，耗时 $2ms）",
   );
   out = out.replace(/^Final answer matched$/i, "最终答案校验匹配");
+  out = out.replace(
+    /^Run timed out after (\d+)ms$/i,
+    (_, ms) => `运行超时中断（超过 ${formatDurationCompact(Number(ms))}）`,
+  );
+  out = out.replace(
+    /^Estimated cost \$([\d.]+) exceeded budget limit \$([\d.]+)$/i,
+    (_, cost, cap) => `预估累计费用 $${cost} 超出预算上限 $${cap}`,
+  );
   out = out.replace(
     /^Turn timed out after (\d+)ms$/i,
     "单轮调用超时（超过 $1ms）",

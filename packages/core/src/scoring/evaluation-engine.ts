@@ -1,6 +1,9 @@
 import {
   computeLatencyDistribution,
+  computeVerifiedCacheSavingsPct,
   effectiveInputTokens,
+  type CacheSavingsEntry,
+  type PricingContext,
 } from "@llmcheck/protocols";
 import type {
   CaseResult,
@@ -91,6 +94,7 @@ export function extractEvaluationMetrics(params: {
   readonly summaryMetrics?: RunSummaryMetrics;
   readonly scorecard?: Scorecard;
   readonly fingerprintReports?: readonly FingerprintReport[];
+  readonly pricingContext?: PricingContext;
   readonly scope?: RuleScope;
 }): Record<string, number | string | boolean | null> {
   const { scope } = params;
@@ -120,6 +124,7 @@ export function extractEvaluationMetrics(params: {
   let hasFakeCacheAnomaly = false;
   let hasUsageAudit = false;
   const cacheSpeedups: number[] = [];
+  const cacheEntries: CacheSavingsEntry[] = [];
   const inputDrifts: number[] = [];
   const outputDrifts: number[] = [];
 
@@ -162,13 +167,23 @@ export function extractEvaluationMetrics(params: {
     if (c.usageAudit) hasUsageAudit = true;
     if (fakeCache) hasFakeCacheAnomaly = true;
     if (c.usage) {
-      totalInput += effectiveInputTokens(c.usage, c.protocol);
+      const effIn = effectiveInputTokens(c.usage, c.protocol);
+      totalInput += effIn;
       const cacheRead = Math.max(0, c.usage.cacheReadInputTokens ?? 0);
       totalCacheRead += cacheRead;
       if (!fakeCache) {
         verifiedCacheRead += cacheRead;
       }
       totalCacheCreate += Math.max(0, c.usage.cacheCreationInputTokens ?? 0);
+      if (effIn > 0 || cacheRead > 0) {
+        cacheEntries.push({
+          model: c.model,
+          protocol: c.protocol,
+          effectiveInputTokens: effIn,
+          verifiedCacheReadTokens: fakeCache ? 0 : cacheRead,
+          reportedCacheReadTokens: cacheRead,
+        });
+      }
     }
     if (
       !fakeCache &&
@@ -225,11 +240,9 @@ export function extractEvaluationMetrics(params: {
       ? econ?.cacheSpeedupRatio
       : undefined);
   const cacheSavingsPct =
-    totalInput > 0
-      ? Math.min(90, Math.round(verifiedHitRatePct * 0.9 * 10) / 10)
-      : isGlobal
-        ? econ?.cacheSavingsPct
-        : undefined;
+    isGlobal && econ?.cacheSavingsPct !== undefined
+      ? econ.cacheSavingsPct
+      : computeVerifiedCacheSavingsPct(cacheEntries, params.pricingContext);
 
   const hasNonFingerprintScopeFilter = Boolean(
     (scope?.suite && scope.suite !== "fingerprint") ||
@@ -369,6 +382,7 @@ export function extractEvaluationMetrics(params: {
 
   if (econ) {
     set("economics.totalCostUsd", econ.totalEstimatedCostUsd);
+    set("economics.targetCostUsd", econ.targetCostUsd);
     set("economics.usdPer1MOutput", econ.effectiveUsdPer1MOutput);
     set("economics.tpsPerUsd", econ.tpsPerUsd);
     if (econ.judgeCostUsd !== undefined) {
@@ -425,11 +439,18 @@ export function evaluateTestSetStandard(params: {
   readonly summaryMetrics: RunSummaryMetrics;
   readonly scorecard: Scorecard;
   readonly fingerprintReports: readonly FingerprintReport[];
+  readonly pricingContext?: PricingContext;
   readonly baselineDetail?: RunDetail | null;
   readonly baselineName?: string;
 }): EvaluationReport {
-  const { snapshot, cases, summaryMetrics, scorecard, fingerprintReports } =
-    params;
+  const {
+    snapshot,
+    cases,
+    summaryMetrics,
+    scorecard,
+    fingerprintReports,
+    pricingContext,
+  } = params;
   const standard: TestSetStandard = snapshot.definition.standard ?? {
     baseRubric: "relay-production",
     verdictPolicy: {
@@ -448,6 +469,7 @@ export function evaluateTestSetStandard(params: {
     summaryMetrics,
     scorecard,
     fingerprintReports,
+    pricingContext,
   });
 
   const baselineGlobalMetrics = params.baselineDetail
@@ -462,6 +484,7 @@ export function evaluateTestSetStandard(params: {
           summaryMetrics,
           scorecard,
           fingerprintReports,
+          pricingContext,
           scope: rule.scope,
         })
       : globalMetrics;

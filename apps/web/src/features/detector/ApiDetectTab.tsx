@@ -418,7 +418,7 @@ export function ApiDetectTab({
   );
 
   return (
-    <div className="bento-2">
+    <div className="bento-2-stretch">
       <section className="card">
         <div className="card-head">
           <div>
@@ -659,8 +659,8 @@ export function ApiDetectTab({
         <div className="btn-row">
           <button
             type="button"
-            className="btn btn-primary"
-            style={{ height: 40, padding: "0 20px" }}
+            className="btn btn-primary flex-1"
+            style={{ height: 42, fontSize: 13.5 }}
             disabled={
               quickDetecting ||
               Boolean(activeRunId) ||

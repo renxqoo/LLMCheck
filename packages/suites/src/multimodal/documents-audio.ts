@@ -198,7 +198,8 @@ export function buildAudioTtsCase(audioModel?: string): SuiteCaseDefinition {
     protocol: "openai-chat",
     driver: "raw",
     model: ttsModel,
-    estimatedTokens: 200,
+    estimatedTokens: 0,
+    estimatedFixedUsd: 0.001,
     run: async (ctx) => {
       const res = await callAudioTts({
         baseUrl: ctx.proxyBaseUrl,
@@ -208,6 +209,9 @@ export function buildAudioTtsCase(audioModel?: string): SuiteCaseDefinition {
         input: "LLMCheck audio synthesis verification.",
         signal: ctx.signal,
       });
+      if (res.statusCode >= 200 && res.statusCode < 300) {
+        ctx.recordFixedCall?.(ttsModel, 0.001);
+      }
       const check = res.bytes
         ? await validateAudioBytesAsync(res.bytes)
         : undefined;
@@ -250,7 +254,8 @@ export function buildAudioSttCase(audioModel?: string): SuiteCaseDefinition {
     protocol: "openai-chat",
     driver: "raw",
     model: sttModel,
-    estimatedTokens: 200,
+    estimatedTokens: 0,
+    estimatedFixedUsd: 0.001,
     run: async (ctx) => {
       const referencePhrase = "LLMCheck audio synthesis verification.";
       // Prefer real speech synthesized via TTS so CER/WER measures true speech transcription;
@@ -269,6 +274,7 @@ export function buildAudioSttCase(audioModel?: string): SuiteCaseDefinition {
         if (tts.bytes && validateAudioBytes(tts.bytes).valid) {
           wav = tts.bytes;
           usedRealSpeech = true;
+          ctx.recordFixedCall?.(ttsModel, 0.001);
         }
       } catch {
         // fall back to synthetic WAV
@@ -285,6 +291,9 @@ export function buildAudioSttCase(audioModel?: string): SuiteCaseDefinition {
         wavBytes: wav,
         signal: ctx.signal,
       });
+      if (res.statusCode >= 200 && res.statusCode < 300) {
+        ctx.recordFixedCall?.(sttModel, 0.001);
+      }
       const rates =
         usedRealSpeech && res.text !== undefined
           ? computeAudioErrorRates(referencePhrase, res.text)

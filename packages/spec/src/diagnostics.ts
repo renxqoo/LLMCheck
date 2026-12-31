@@ -222,7 +222,11 @@ export type CaseTrajectoryArtifact = z.infer<
 
 export const EconomicsMetricsSchema = z.object({
   totalEstimatedCostUsd: z.number().nonnegative(),
+  targetCostUsd: z.number().nonnegative(),
   judgeCostUsd: z.number().nonnegative().optional(),
+  localEstimatedCostUsd: z.number().nonnegative().optional(),
+  pricingMultiplier: z.number().positive().optional(),
+  fallbackPricingModels: z.array(z.string()).optional(),
   validOutputTokens: z.number().int().nonnegative(),
   totalInputTokens: z.number().int().nonnegative().optional(),
   totalCacheReadTokens: z.number().int().nonnegative().optional(),

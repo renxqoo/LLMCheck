@@ -1165,7 +1165,11 @@ definition:
       },
     };
     const emptySummaryMetrics = {
-      economics: { totalEstimatedCostUsd: 0, validOutputTokens: 0 },
+      economics: {
+        totalEstimatedCostUsd: 0,
+        targetCostUsd: 0,
+        validOutputTokens: 0,
+      },
       errorBreakdown: {},
     };
     const failedEval = evaluateTestSetStandard({

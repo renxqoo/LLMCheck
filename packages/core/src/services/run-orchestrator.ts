@@ -4,6 +4,7 @@ import type { FingerprintProfileRegistry } from "@llmcheck/fingerprint";
 import {
   effectiveInputTokens,
   effectiveOutputTokens,
+  type PricingContext,
 } from "@llmcheck/protocols";
 import {
   ALL_PROTOCOLS,
@@ -50,6 +51,7 @@ import { executeSingleCase } from "./case-runner.ts";
 import {
   type ConnectionResolver,
   collectConnectionSecrets,
+  normalizeBaseUrlForComparison,
 } from "./connection-resolver.ts";
 import type { ProxySessionManager } from "./proxy-session.ts";
 import { resolveTestSetForRunPlan } from "./test-set-resolver.ts";
@@ -228,7 +230,22 @@ export class RunOrchestrator {
     const label =
       input.targetName ??
       (input.baseUrl ? new URL(input.baseUrl).host : "ad-hoc");
-    return buildPlannedRun(label, input);
+    const savedTarget = input.targetName
+      ? this.store.getTargetByName(input.targetName)
+      : null;
+    const overridesUrl =
+      Boolean(savedTarget && input.baseUrl) &&
+      normalizeBaseUrlForComparison(input.baseUrl!) !==
+        normalizeBaseUrlForComparison(savedTarget!.baseUrl);
+    const targetPricing = overridesUrl ? undefined : savedTarget?.pricing;
+    const pricingContext: PricingContext | undefined =
+      targetPricing || input.pricing
+        ? { target: targetPricing, run: input.pricing }
+        : undefined;
+    return buildPlannedRun(label, input, {
+      pricingContext,
+      resolveTargetPricing: (name) => this.store.getTargetByName(name),
+    });
   }
 
   async startRun(
@@ -382,6 +399,10 @@ export class RunOrchestrator {
       const traceMode = input.traceMode ?? "compact";
       const flakeRetries = input.flakeRetries ?? 0;
       const budgetCfg = input.budget ?? DEFAULT_RUN_BUDGET;
+      const pricingContext: PricingContext | undefined =
+        conn.pricing || input.pricing
+          ? { target: conn.pricing, run: input.pricing }
+          : undefined;
 
       const knownSecrets = collectConnectionSecrets(conn);
       const { apiKey: _secret, ...safeConfig } = input;
@@ -475,6 +496,7 @@ export class RunOrchestrator {
             totalTokens: snap.totalTokens,
           });
         },
+        pricingContext,
       );
 
       const donePromise = (async (): Promise<RunSummary> => {
@@ -513,6 +535,7 @@ export class RunOrchestrator {
             results,
             budgetSnap,
             judgeTotals,
+            pricingContext,
           );
 
           this.store.finalizeRun({
@@ -618,6 +641,7 @@ export class RunOrchestrator {
                   },
                   driverRegistry: this.driverRegistry,
                   fingerprintRegistry: this.fingerprintRegistry,
+                  pricingContext,
                   budgetGuard,
                   abortController,
                   channel,
@@ -687,6 +711,7 @@ export class RunOrchestrator {
               results,
               budgetGuard.snapshot(),
               judgeTotals,
+              pricingContext,
             );
             evaluation = evaluateTestSetStandard({
               snapshot,
@@ -694,6 +719,7 @@ export class RunOrchestrator {
               summaryMetrics: summaryMetricsPreview,
               scorecard,
               fingerprintReports,
+              pricingContext,
               baselineDetail,
               baselineName,
             });

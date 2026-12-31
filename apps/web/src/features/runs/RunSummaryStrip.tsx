@@ -181,14 +181,39 @@ export function RunSummaryStrip({
             />
           }
           value={`$${m.totalEstimatedCostUsd.toFixed(4)}`}
-          sub={
-            m.effectiveUsdPer1MOutput !== undefined
-              ? t(
+          sub={(() => {
+            const parts: string[] = [];
+            if (m.effectiveUsdPer1MOutput !== undefined) {
+              parts.push(
+                t(
                   `$${m.effectiveUsdPer1MOutput}/百万输出${m.tpsPerUsd ? ` · ${m.tpsPerUsd} TPS/$` : ""}`,
                   `$${m.effectiveUsdPer1MOutput}/1M out${m.tpsPerUsd ? ` · ${m.tpsPerUsd} TPS/$` : ""}`,
-                )
-              : `${(m.totalInputTokens + m.totalOutputTokens).toLocaleString()} ${t("token", "tok")}`
-          }
+                ),
+              );
+            } else {
+              parts.push(
+                `${(m.totalInputTokens + m.totalOutputTokens).toLocaleString()} ${t("token", "tok")}`,
+              );
+            }
+            if (m.judgeCostUsd && m.judgeCostUsd > 0) {
+              parts.push(
+                t(
+                  `裁判 $${m.judgeCostUsd.toFixed(4)}`,
+                  `Judge $${m.judgeCostUsd.toFixed(4)}`,
+                ),
+              );
+            }
+            if (m.pricingMultiplier) {
+              parts.push(`${m.pricingMultiplier}x`);
+            }
+            if (m.localEstimatedCostUsd && m.localEstimatedCostUsd > 0) {
+              parts.push(t("含本地兜底", "incl. local est."));
+            }
+            if (m.fallbackPricingModels && m.fallbackPricingModels.length > 0) {
+              parts.push(t("含默认价兜底", "fallback pricing"));
+            }
+            return parts.join(" · ");
+          })()}
         />
       </div>
 

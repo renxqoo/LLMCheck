@@ -205,8 +205,10 @@ export function ConnectionMatrixCard({
       />
 
       {/* Section 2: What to check */}
-      <div className="section-label mt-lg">
-        <span>{t("2. 选择体检方案", "2. Choose Audit Scope")}</span>
+      <div className="workbench-step-divider">
+        <h3 className="workbench-step-title">
+          {t("2. 选择体检方案", "2. Choose Audit Scope")}
+        </h3>
         {testSets.length > 0 && onNavigateTestSets && (
           <button
             type="button"
@@ -397,7 +399,7 @@ export function ConnectionMatrixCard({
           </div>
 
           {onSwitchExpertMode && (
-            <div className="quick-check-alt mt-md">
+            <div className="quick-check-alt inline-footer mt-md">
               <span className="text-xs">
                 {t(
                   "需要指定 SDK 驱动（如 Pi / Codex Agent）、14 项独立套件或全量无截断抓包？",
@@ -406,7 +408,7 @@ export function ConnectionMatrixCard({
               </span>
               <button
                 type="button"
-                className="btn btn-secondary btn-sm"
+                className="btn btn-secondary btn-sm shrink-0"
                 onClick={onSwitchExpertMode}
               >
                 <span>{t("切换到专家模式", "Switch to Expert Mode")}</span>

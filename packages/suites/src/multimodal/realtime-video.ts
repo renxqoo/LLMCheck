@@ -27,7 +27,8 @@ export function buildVideoGenCase(
     protocol: isGeminiVideo ? "gemini-generate" : "openai-chat",
     driver: "raw",
     model: vidModel,
-    estimatedTokens: 1000,
+    estimatedTokens: 0,
+    estimatedFixedUsd: 0.2,
     run: async (ctx) => {
       const res = await callVideoGenerationAsync({
         baseUrl: ctx.proxyBaseUrl,
@@ -40,7 +41,9 @@ export function buildVideoGenCase(
         pollTimeoutMs: ctx.plan.multimodal?.pollTimeoutMs ?? 30_000,
         signal: ctx.signal,
       });
-      ctx.recordUsage?.(vidModel, { estimatedCostUsd: 0.2 });
+      if (res.statusCode >= 200 && res.statusCode < 300) {
+        ctx.recordFixedCall?.(vidModel, 0.2);
+      }
       const check = res.bytes ? await validateVideoBytes(res.bytes) : undefined;
       const assertions: AssertionResult[] = [
         {
@@ -105,7 +108,8 @@ export function buildAudioRealtimeCase(
     protocol: isGeminiLive ? "gemini-generate" : "openai-chat",
     driver: "raw",
     model: rtModel,
-    estimatedTokens: 300,
+    estimatedTokens: 0,
+    estimatedFixedUsd: 0.005,
     run: async (ctx) => {
       const res = await callRealtimeWebSocketProbe({
         baseUrl: ctx.proxyBaseUrl,
@@ -116,6 +120,9 @@ export function buildAudioRealtimeCase(
         timeoutMs: 8000,
         signal: ctx.signal,
       });
+      if (res.connected) {
+        ctx.recordFixedCall?.(rtModel, 0.005);
+      }
       const assertions: AssertionResult[] = [
         {
           id: "realtime_ws",

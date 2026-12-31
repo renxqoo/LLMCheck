@@ -1,6 +1,9 @@
 import {
   computeLatencyDistribution,
+  computeVerifiedCacheSavingsPct,
   effectiveInputTokens,
+  type CacheSavingsEntry,
+  type PricingContext,
 } from "@llmcheck/protocols";
 import type {
   CaseResult,
@@ -28,6 +31,10 @@ function meanRounded(
   );
 }
 
+function round6(v: number): number {
+  return Math.round(v * 1_000_000) / 1_000_000;
+}
+
 export interface JudgeCostBreakdown {
   readonly costUsd: number;
   readonly inputTokens: number;
@@ -38,6 +45,7 @@ export function computeRunSummaryMetrics(
   caseResults: readonly CaseResult[],
   budgetSnap: BudgetSnapshot,
   judge?: JudgeCostBreakdown,
+  pricingContext?: PricingContext,
 ): RunSummaryMetrics {
   const ttfts: number[] = [];
   const ttfcs: number[] = [];
@@ -47,6 +55,7 @@ export function computeRunSummaryMetrics(
   const tpotList: number[] = [];
   const cacheSpeedupList: number[] = [];
   const errorBreakdown: Record<string, number> = {};
+  const cacheEntries: CacheSavingsEntry[] = [];
 
   let totalEffectiveInput = 0;
   let totalCacheReadTokens = 0;
@@ -85,6 +94,15 @@ export function computeRunSummaryMetrics(
         c.usage.cacheCreationInputTokens ?? 0,
       );
       totalReasoningTokens += Math.max(0, c.usage.reasoningTokens ?? 0);
+      if (effIn > 0 || cacheRead > 0) {
+        cacheEntries.push({
+          model: c.model,
+          protocol: c.protocol,
+          effectiveInputTokens: effIn,
+          verifiedCacheReadTokens: fakeCache ? 0 : cacheRead,
+          reportedCacheReadTokens: cacheRead,
+        });
+      }
     }
     if (
       !fakeCache &&
@@ -118,20 +136,19 @@ export function computeRunSummaryMetrics(
   const avgPrefillTps = meanRounded(prefillTpsList, 2);
   const avgTpotMs = meanRounded(tpotList, 2);
 
-  const judgeCostUsd = judge?.costUsd ?? 0;
+  const judgeCostUsd = round6(Math.max(0, judge?.costUsd ?? 0));
   const judgeInputTokens = judge?.inputTokens ?? 0;
   const judgeOutputTokens = judge?.outputTokens ?? 0;
   const validOutputTokens = Math.max(
     0,
     budgetSnap.totalOutputTokens - judgeOutputTokens,
   );
-  const auditedCostUsd = Math.max(
-    0,
-    budgetSnap.estimatedCostUsd - judgeCostUsd,
+  const targetCostUsd = round6(
+    Math.max(0, budgetSnap.estimatedCostUsd - judgeCostUsd),
   );
   const effectiveUsdPer1MOutput =
     validOutputTokens > 0
-      ? Math.round((auditedCostUsd / validOutputTokens) * 1_000_000 * 100) / 100
+      ? Math.round((targetCostUsd / validOutputTokens) * 1_000_000 * 100) / 100
       : undefined;
   const primaryTps = avgDecodeTps ?? avgE2eTps;
   const tpsPerUsd =
@@ -146,6 +163,40 @@ export function computeRunSummaryMetrics(
     budgetSnap.totalInputTokens - judgeInputTokens,
   );
   const totalInput = Math.max(totalEffectiveInput, candidateBudgetInput);
+  if (candidateBudgetInput > totalEffectiveInput && caseResults.length > 0) {
+    const excessInput = candidateBudgetInput - totalEffectiveInput;
+    const distinctModels = new Set(caseResults.map((c) => c.model));
+    if (distinctModels.size === 1) {
+      cacheEntries.push({
+        model: caseResults[0]!.model,
+        protocol: caseResults[0]!.protocol,
+        effectiveInputTokens: excessInput,
+        verifiedCacheReadTokens: 0,
+        reportedCacheReadTokens: 0,
+      });
+    } else if (totalEffectiveInput > 0) {
+      // Distribute unattributed retry/local-fallback tokens proportionally across observed models
+      const modelInputShare = new Map<string, number>();
+      for (const entry of cacheEntries) {
+        modelInputShare.set(
+          entry.model,
+          (modelInputShare.get(entry.model) ?? 0) + entry.effectiveInputTokens,
+        );
+      }
+      for (const [model, share] of modelInputShare.entries()) {
+        const portion = Math.round((excessInput * share) / totalEffectiveInput);
+        if (portion > 0) {
+          cacheEntries.push({
+            model,
+            effectiveInputTokens: portion,
+            verifiedCacheReadTokens: 0,
+            reportedCacheReadTokens: 0,
+          });
+        }
+      }
+    }
+  }
+
   const verifiedHitRatePct =
     verifiedCacheReadTokens > 0 && totalInput > 0
       ? Math.min(
@@ -159,18 +210,24 @@ export function computeRunSummaryMetrics(
       : totalCacheReadTokens > 0 && totalInput > 0
         ? 0
         : undefined;
-  const cacheSavingsPct =
-    verifiedHitRatePct > 0
-      ? Math.min(90, Math.round(verifiedHitRatePct * 0.9 * 10) / 10)
-      : totalCacheReadTokens > 0
-        ? 0
-        : undefined;
+  const cacheSavingsPct = computeVerifiedCacheSavingsPct(
+    cacheEntries,
+    pricingContext,
+  );
   const cacheSpeedupRatio = meanRounded(cacheSpeedupList, 2);
 
   const economics: EconomicsMetrics = {
     totalEstimatedCostUsd: budgetSnap.estimatedCostUsd,
-    ...(judgeCostUsd > 0
-      ? { judgeCostUsd: Math.round(judgeCostUsd * 1_000_000) / 1_000_000 }
+    targetCostUsd,
+    ...(judgeCostUsd > 0 ? { judgeCostUsd } : {}),
+    ...(budgetSnap.localEstimatedCostUsd > 0
+      ? { localEstimatedCostUsd: budgetSnap.localEstimatedCostUsd }
+      : {}),
+    ...(budgetSnap.pricingMultiplier !== undefined
+      ? { pricingMultiplier: budgetSnap.pricingMultiplier }
+      : {}),
+    ...(budgetSnap.fallbackPricingModels.length > 0
+      ? { fallbackPricingModels: [...budgetSnap.fallbackPricingModels] }
       : {}),
     validOutputTokens,
     totalInputTokens: totalInput > 0 ? totalInput : undefined,

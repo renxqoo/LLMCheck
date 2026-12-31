@@ -21,6 +21,7 @@ import {
   AlertBanner,
   Icons,
   MetricTerm,
+  ProtocolComparisonChart,
   StatusPill,
   toneForStatus,
 } from "../../shared/ui/index.ts";
@@ -320,6 +321,27 @@ export function ChannelResults({
             {s.channel} · <span className="mono">{s.model}</span> · {s.progress}
           </p>
         ))}
+
+      {enrichedRankings.length >= 2 && (
+        <ProtocolComparisonChart
+          title={t(
+            "多渠道可视化横向对比（通过率 / 首字延迟 / 输出速度）",
+            "Visual Channel Head-to-Head Comparison",
+          )}
+          locale={locale}
+          items={enrichedRankings.map((r) => ({
+            key: `${r.channel}::${r.model}`,
+            label: `${localizeCheckChannelName(r.channel, locale)}`,
+            subLabel: r.model,
+            passed: r.passed,
+            total: r.total,
+            passRatePct: r.total > 0 ? (r.passed / r.total) * 100 : 0,
+            ttftMs: r.ttftMs,
+            tps: r.tps,
+            cacheHitPct: r.cacheHitRatePct,
+          }))}
+        />
+      )}
 
       <div className="table-wrap table-scroll">
         <table className="table">

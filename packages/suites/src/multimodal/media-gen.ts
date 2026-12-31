@@ -29,7 +29,8 @@ export function buildImageEditCase(imageModel?: string): SuiteCaseDefinition {
     protocol: "openai-chat",
     driver: "raw",
     model: editModel,
-    estimatedTokens: 500,
+    estimatedTokens: 0,
+    estimatedFixedUsd: 0.04,
     run: async (ctx) => {
       const sourcePng = createTestPngBytes(64, 64);
       const res = await callImageEdit({
@@ -41,7 +42,9 @@ export function buildImageEditCase(imageModel?: string): SuiteCaseDefinition {
         imageBytes: sourcePng,
         signal: ctx.signal,
       });
-      ctx.recordUsage?.(editModel, { estimatedCostUsd: 0.04 });
+      if (res.statusCode >= 200 && res.statusCode < 300) {
+        ctx.recordFixedCall?.(editModel, 0.04);
+      }
       const check = res.bytes ? validateImageBytes(res.bytes) : undefined;
       const assertions: AssertionResult[] = [
         {
@@ -85,7 +88,8 @@ export function buildImageGenProbeCase(
     protocol,
     driver: "raw",
     model: imgModel,
-    estimatedTokens: 500,
+    estimatedTokens: 0,
+    estimatedFixedUsd: 0.04,
     run: async (ctx) => {
       const res = await callImageGeneration({
         baseUrl: ctx.proxyBaseUrl,
@@ -96,7 +100,9 @@ export function buildImageGenProbeCase(
         prompt: "A crisp geometric blue cube on a white background",
         signal: ctx.signal,
       });
-      ctx.recordUsage?.(imgModel, { estimatedCostUsd: 0.04 });
+      if (res.statusCode >= 200 && res.statusCode < 300) {
+        ctx.recordFixedCall?.(imgModel, 0.04);
+      }
       const check = res.bytes ? analyzeImageQuality(res.bytes) : undefined;
       let visionRoundtripOk: boolean | undefined;
       if (

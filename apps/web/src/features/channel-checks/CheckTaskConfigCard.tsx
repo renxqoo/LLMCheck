@@ -204,8 +204,8 @@ export function CheckTaskConfigCard({
       )}
 
       {!usingCustomTestSet && !agentOnly && (
-        <>
-          <div className="section-label">
+        <div className="check-section-divider">
+          <div className="section-label mt-0">
             <span>{t("测试协议", "Protocols")}</span>
             <PillSwitch
               checked={includePromptCache}
@@ -213,7 +213,7 @@ export function CheckTaskConfigCard({
               label={t("附加 KV 缓存探针", "Add KV Cache Probe")}
             />
           </div>
-          <div className="chip-group">
+          <div className="chip-group mb-0">
             {ALL_PROTOCOLS.map((p) => (
               <button
                 key={p}
@@ -227,19 +227,19 @@ export function CheckTaskConfigCard({
             ))}
           </div>
           {includePromptCache && (
-            <p className="muted mt-2xs mb-sm">
+            <p className="muted mt-xs mb-0">
               {t(
                 "已开启 KV 缓存（Prompt Cache）3 轮冷热命中与防假缓存加速比校验（LC-USAGE-002）。",
                 "Enabled 3-turn KV/Prompt Cache hit & anti-fake speedup probe (LC-USAGE-002).",
               )}
             </p>
           )}
-        </>
+        </div>
       )}
 
       {!usingCustomTestSet && (
-        <>
-          <div className="section-label">
+        <div className="check-section-divider">
+          <div className="section-label mt-0">
             <span>{t("多步骤 Agent 任务", "Multi-Step Agent Tasks")}</span>
             <span className="section-hint">
               {agents.length === 0
@@ -271,7 +271,7 @@ export function CheckTaskConfigCard({
               );
             })}
           </div>
-          <div className="chip-group">
+          <div className="chip-group mb-0">
             {AGENT_LIST.map((id) => {
               const available = drivers.some((a) => a.id === id && a.available);
               return (
@@ -293,11 +293,15 @@ export function CheckTaskConfigCard({
               );
             })}
           </div>
-        </>
+        </div>
       )}
 
       <div
-        className={usingCustomTestSet ? "field-row mt-md" : "field-row-3 mt-md"}
+        className={
+          usingCustomTestSet
+            ? "field-row check-section-divider"
+            : "field-row-3 check-section-divider"
+        }
       >
         {!usingCustomTestSet && (
           <label className="field">

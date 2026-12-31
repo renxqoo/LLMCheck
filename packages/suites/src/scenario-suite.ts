@@ -184,19 +184,31 @@ export function buildScenarioCases(
     const hasAiReview = Boolean(
       item.aiReview && item.aiReview.enabled !== false,
     );
-    const totalSteps = item.calls.length + 1 + (hasAiReview ? 1 : 0);
+    const candidateSteps = item.calls.length + 1;
+    const totalSteps = candidateSteps + (hasAiReview ? 1 : 0);
     const promptPreviewText =
       (item.system ?? "") +
       (item.prompt ?? "") +
       JSON.stringify(item.messages ?? []);
-    const estimatedTokens =
-      totalSteps *
-      (estimateTokensLocal(
-        promptPreviewText +
-          JSON.stringify(item.useTools ? options.tools : []) +
-          JSON.stringify(item.calls),
-      ) +
-        (item.modelParams?.maxTokens ?? plan.modelParams?.maxTokens ?? 768));
+    const basePromptTokens = estimateTokensLocal(
+      promptPreviewText +
+        JSON.stringify(item.useTools ? options.tools : []) +
+        JSON.stringify(item.calls),
+    );
+    const perStepMaxOut =
+      item.modelParams?.maxTokens ?? plan.modelParams?.maxTokens ?? 768;
+    const estimatedTokens = candidateSteps * (basePromptTokens + perStepMaxOut);
+    const judgeRef = item.aiReview?.judge ?? extras.defaultJudge;
+    const estimatedJudge = hasAiReview
+      ? {
+          model: judgeRef?.model,
+          mode: judgeRef?.mode ?? (judgeRef?.targetName ? "target" : "self"),
+          targetName: judgeRef?.targetName,
+          protocol: judgeRef?.protocol,
+          inputTokens: basePromptTokens + perStepMaxOut + 300,
+          outputTokens: 256,
+        }
+      : undefined;
 
     const variants = expandCaseVariants(item, extras.defaultMatrix);
 
@@ -226,6 +238,7 @@ export function buildScenarioCases(
           driver,
           totalSteps,
           estimatedTokens,
+          ...(estimatedJudge ? { estimatedJudge } : {}),
           ...(caseMaxOutputTokens !== undefined
             ? { maxOutputTokens: caseMaxOutputTokens }
             : {}),

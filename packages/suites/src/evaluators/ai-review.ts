@@ -7,7 +7,11 @@ import type {
   UsageMetrics,
 } from "@llmcheck/spec";
 import { isReasoningLengthTruncation } from "@llmcheck/fingerprint";
-import { mergeUsage, type NormalizedRequest } from "@llmcheck/protocols";
+import {
+  mergeUsage,
+  type NormalizedRequest,
+  type PricingContext,
+} from "@llmcheck/protocols";
 import { extractJsonFromText } from "../helpers/json-extract.ts";
 import type { SuiteExecutionContext } from "../types.ts";
 
@@ -18,6 +22,7 @@ export interface ResolvedJudgeEndpoint {
   readonly authScheme?: AuthScheme;
   readonly model: string;
   readonly targetName: string;
+  readonly pricingContext?: PricingContext;
 }
 
 export interface AiReviewOutcome {
@@ -161,6 +166,7 @@ export async function runAiReview(params: {
         authScheme: ctx.authScheme,
         model: judgeRef.model ?? ctx.model,
         targetName: "self",
+        pricingContext: ctx.pricingContext,
       };
     }
   } catch (err) {
@@ -229,7 +235,12 @@ export async function runAiReview(params: {
       );
       if (resp.usage) {
         accumulatedUsage = mergeUsage(accumulatedUsage, resp.usage);
-        ctx.recordJudgeUsage?.(endpoint.model, resp.usage, endpoint.protocol);
+        ctx.recordJudgeUsage?.(
+          endpoint.model,
+          resp.usage,
+          endpoint.protocol,
+          endpoint.pricingContext,
+        );
       }
       if (!resp.ok || resp.aborted) {
         lastError = `Judge HTTP ${resp.statusCode}${resp.errorBody ? `: ${JSON.stringify(resp.errorBody).slice(0, 200)}` : ""}`;

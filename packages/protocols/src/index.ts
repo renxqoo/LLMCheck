@@ -11,6 +11,7 @@ export * from "./http/transport.ts";
 export * from "./diagnostics.ts";
 export * from "./waterfall.ts";
 export * from "./usage/accounting.ts";
+export * from "./usage/local-fallback.ts";
 export * from "./pricing/catalog.ts";
 export * from "./tokenizer/hf-engine.ts";
 export * from "./tokenizer/hf-store.ts";

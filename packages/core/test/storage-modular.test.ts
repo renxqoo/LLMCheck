@@ -201,11 +201,11 @@ describe("modular storage layer & test-fixtures integration", () => {
         store.close();
       }
 
-      // Inspect raw DB to confirm user_version = 3, new columns, index, and idempotent skip
+      // Inspect raw DB to confirm latest schema version, new columns, index, and idempotent skip
       const verifyDb = new Database(dbPath);
       try {
         expect(getSchemaVersion(verifyDb)).toBe(SCHEMA_VERSION);
-        expect(SCHEMA_VERSION).toBe(4);
+        expect(SCHEMA_VERSION).toBe(5);
 
         const tables = (
           verifyDb
@@ -213,6 +213,13 @@ describe("modular storage layer & test-fixtures integration", () => {
             .all() as Array<{ name: string }>
         ).map((t) => t.name);
         expect(tables).toContain("test_sets");
+
+        const targetCols = (
+          verifyDb.query("PRAGMA table_info(targets)").all() as Array<{
+            name: string;
+          }>
+        ).map((c) => c.name);
+        expect(targetCols).toContain("pricing_json");
 
         const wireCols = (
           verifyDb.query("PRAGMA table_info(wire_exchanges)").all() as Array<{
@@ -231,8 +238,8 @@ describe("modular storage layer & test-fixtures integration", () => {
 
         const rerun = migrateSqliteDatabase(verifyDb);
         expect(rerun).toEqual({
-          previousVersion: 4,
-          currentVersion: 4,
+          previousVersion: 5,
+          currentVersion: 5,
           migrated: false,
         });
       } finally {

@@ -1,12 +1,21 @@
-import React, { useMemo } from "react";
+import React, { useMemo, useState } from "react";
 import type { RunDetail, WireExchange } from "@llmcheck/spec";
 import {
   formatDurationCompact,
+  formatProtocolCompact,
   formatRubricName,
   formatStatus,
+  formatVerdict,
   useI18n,
 } from "../../shared/i18n/index.tsx";
-import { MetricTerm, type StatusTone } from "../../shared/ui/index.ts";
+import {
+  Icons,
+  LatencyPercentileBar,
+  MetricTerm,
+  ProtocolComparisonChart,
+  type ComparisonBarSeriesItem,
+  type StatusTone,
+} from "../../shared/ui/index.ts";
 import {
   buildRunDiagnosticHighlights,
   buildRunRecommendation,
@@ -55,7 +64,7 @@ export function ScoreRingGauge({
   grade: string;
   size?: number;
 }) {
-  const strokeWidth = 7.5;
+  const strokeWidth = 8;
   const radius = (size - strokeWidth) / 2;
   const circumference = 2 * Math.PI * radius;
   const pct = tested ? Math.max(0, Math.min(100, score)) : 0;
@@ -106,6 +115,7 @@ export function ScoreRingGauge({
 }
 
 function HexagonRadarChart({ axes }: { axes: readonly RadarAxisPoint[] }) {
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const vbW = 264;
   const vbH = 208;
   const cx = vbW / 2;
@@ -159,6 +169,7 @@ function HexagonRadarChart({ axes }: { axes: readonly RadarAxisPoint[] }) {
       className="radar-svg"
       role="img"
       aria-label="6-dimension scorecard radar"
+      onMouseLeave={() => setHoverIdx(null)}
     >
       {levels.map((lv) => {
         const pts = axes
@@ -171,7 +182,7 @@ function HexagonRadarChart({ axes }: { axes: readonly RadarAxisPoint[] }) {
           <polygon
             key={lv}
             points={pts}
-            fill="none"
+            fill={lv === 100 ? "rgba(244, 246, 250, 0.5)" : "none"}
             stroke="var(--border)"
             strokeWidth={lv === 100 ? 1 : 0.75}
           />
@@ -202,6 +213,7 @@ function HexagonRadarChart({ axes }: { axes: readonly RadarAxisPoint[] }) {
       {axes.map((axis, idx) => {
         const pt = dataPoints[idx]!;
         const lbl = labelPos(idx);
+        const isHovered = hoverIdx === idx;
         const dotColor = !axis.tested
           ? "var(--border-strong)"
           : axis.score >= 85
@@ -210,16 +222,24 @@ function HexagonRadarChart({ axes }: { axes: readonly RadarAxisPoint[] }) {
               ? "var(--dot-warn)"
               : "var(--dot-err)";
         return (
-          <g key={axis.label}>
+          <g
+            key={axis.label}
+            onMouseEnter={() => setHoverIdx(idx)}
+            style={{ cursor: axis.tested ? "pointer" : "default" }}
+          >
             {axis.tested && (
               <circle
                 cx={pt.x}
                 cy={pt.y}
-                r={3.5}
+                r={isHovered ? 5 : 3.8}
                 fill={dotColor}
                 stroke="var(--surface)"
-                strokeWidth={1.5}
-              />
+                strokeWidth={1.75}
+              >
+                <title>
+                  {axis.label}: {axis.score}/100 ({axis.passed}/{axis.total})
+                </title>
+              </circle>
             )}
             <text
               x={lbl.x}
@@ -227,10 +247,17 @@ function HexagonRadarChart({ axes }: { axes: readonly RadarAxisPoint[] }) {
               textAnchor={lbl.anchor}
               dominantBaseline="middle"
               fontSize="11"
-              fontWeight={axis.tested ? "600" : "400"}
-              fill={axis.tested ? "var(--ink)" : "var(--muted-subtle)"}
+              fontWeight={isHovered || axis.tested ? "600" : "400"}
+              fill={
+                isHovered
+                  ? "var(--accent)"
+                  : axis.tested
+                    ? "var(--ink)"
+                    : "var(--muted-subtle)"
+              }
             >
               {axis.label}
+              {isHovered && axis.tested ? ` ${axis.score}` : ""}
             </text>
           </g>
         );
@@ -240,18 +267,20 @@ function HexagonRadarChart({ axes }: { axes: readonly RadarAxisPoint[] }) {
 }
 
 /**
- * Unified, calm executive overview sheet for a Run report.
- * Replaces stacked duplicate cards with a single hairline-divided instrument panel:
- * 1. Top row: Radial Score Gauge + Verdict on left | Clean Typographic Findings on right
- * 2. Middle row: Adaptive Dimension Breakdown (radar only when >=3 dims tested) | Case & Token Mix
- * 3. Bottom strip: 6 crisp hairline-separated telemetry metrics with tooltips
+ * Unified Precision Executive Overview Sheet for a Run report:
+ * 1. Top row: Radial Score Gauge + Verdict | Clean Diagnostic Findings (+ 1-click Fingerprint Forensics jump if flagged)
+ * 2. Middle row: Adaptive Dimensions Radar/Bars | Case Outcomes & Semantic Token Mix
+ * 3. Visual Analytics row (adaptive): Latency Percentile Distribution + Multi-Protocol Comparison Chart
+ * 4. Bottom strip: 5 crisp telemetry readouts with MetricTerm guides
  */
 export function RunVisualOverview({
   detail,
   wires = [],
+  onOpenFingerprintTab,
 }: {
   detail: RunDetail;
   wires?: WireExchange[];
+  onOpenFingerprintTab?: () => void;
 }) {
   const { locale, t } = useI18n();
   const axes = useMemo(
@@ -274,6 +303,31 @@ export function RunVisualOverview({
     () => buildRunDiagnosticHighlights(detail, wires, locale),
     [detail, wires, locale],
   );
+
+  // Build protocol comparison bars when >= 2 protocols were executed
+  const protocolCompareItems = useMemo((): ComparisonBarSeriesItem[] => {
+    if (metrics.protocolBreakdown.length < 2) return [];
+    return metrics.protocolBreakdown.map((p) => ({
+      key: p.protocol,
+      label: formatProtocolCompact(p.protocol, locale),
+      subLabel: p.protocol,
+      passed: p.passed,
+      total: p.total,
+      passRatePct: p.total > 0 ? (p.passed / p.total) * 100 : 0,
+      ttftMs: p.ttftMs,
+      tps: p.tps,
+      cacheHitPct: p.cacheHitRatePct,
+    }));
+  }, [metrics.protocolBreakdown, locale]);
+
+  // Fingerprint alert summary (surfaces forensics cleanly without dumping 2400px above tabs!)
+  const flaggedFingerprints = useMemo(() => {
+    return detail.fingerprintReports.filter(
+      (fp) =>
+        fp.verdict === "confirmed_tampered_or_substituted" ||
+        fp.verdict === "suspicious",
+    );
+  }, [detail.fingerprintReports]);
 
   const ev = detail.evaluation;
   const testedOverall = ev ? true : detail.scorecard.grade !== "N/A";
@@ -345,6 +399,10 @@ export function RunVisualOverview({
         ? t("仅写入", "Write Only")
         : "0%";
 
+  const showAnalyticsBand =
+    protocolCompareItems.length >= 2 ||
+    (metrics.ttftDistribution && metrics.ttftDistribution.count >= 2);
+
   return (
     <section className="exec-sheet">
       {/* Band 1: Score Gauge + Clean Typographic Findings */}
@@ -396,8 +454,25 @@ export function RunVisualOverview({
         </div>
 
         <div className="exec-findings-col">
-          <div className="exec-section-kicker">
-            {t("诊断要点", "Diagnostic Findings")}
+          <div className="row-between gap-sm">
+            <div className="exec-section-kicker m-0">
+              {t("一分钟诊断结论", "1-Minute Diagnostic Summary")}
+            </div>
+            {detail.fingerprintReports.length > 0 &&
+              flaggedFingerprints.length === 0 &&
+              onOpenFingerprintTab && (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={onOpenFingerprintTab}
+                >
+                  <Icons.Fingerprint size={12} />
+                  <span>
+                    {t("查看 7 引擎真伪取证", "View 7-Engine Forensics")}
+                  </span>
+                  <Icons.ArrowRight size={12} />
+                </button>
+              )}
           </div>
           {findings.length > 0 ? (
             <ul className="exec-finding-list">
@@ -422,12 +497,46 @@ export function RunVisualOverview({
               )}
             </div>
           )}
+
+          {flaggedFingerprints.length > 0 && (
+            <div className="exec-fp-callout">
+              <div className="row row-wrap gap-xs min-w-0">
+                <Icons.AlertTriangle size={14} className="shrink-0" />
+                <strong>{t("疑似套壳/换模：", "Suspected Swap: ")}</strong>
+                {flaggedFingerprints.map((fp) => {
+                  const top1 = fp.topCandidates[0];
+                  return (
+                    <span
+                      key={`${fp.claimedModel}-${fp.protocol}`}
+                      className="mono text-xs"
+                    >
+                      {fp.claimedModel} (
+                      {formatProtocolCompact(fp.protocol, locale)})
+                      {top1
+                        ? ` → ${top1.modelId} (${((top1.posteriorProbability ?? top1.similarity) * 100).toFixed(0)}%)`
+                        : ` · ${formatVerdict(fp.verdict, locale)}`}
+                    </span>
+                  );
+                })}
+              </div>
+              {onOpenFingerprintTab && (
+                <button
+                  type="button"
+                  className="btn btn-danger btn-sm shrink-0"
+                  onClick={onOpenFingerprintTab}
+                >
+                  <span>{t("查看 7 层证据", "Inspect 7 Layers")}</span>
+                  <Icons.ArrowRight size={12} />
+                </button>
+              )}
+            </div>
+          )}
         </div>
       </div>
 
       {/* Band 2: Adaptive Dimensions + Case & Token Composition */}
       <div className="exec-band-mid">
-        {/* Left: Dimensions (Radar only when >=3 tested; clean focused bars otherwise) */}
+        {/* Left: Dimensions */}
         <div className="exec-mid-col">
           <div className="row-between gap-sm mb-sm">
             <span className="exec-section-kicker m-0">
@@ -491,7 +600,7 @@ export function RunVisualOverview({
           )}
         </div>
 
-        {/* Right: Quiet Proportional Bars (Case Outcomes + Token Composition) */}
+        {/* Right: Semantic Proportional Bars (Case Outcomes + Token Composition) */}
         <div className="exec-mid-col">
           <div className="stack-md">
             <div>
@@ -598,7 +707,7 @@ export function RunVisualOverview({
                         className="sb-seg"
                         style={{
                           width: `${(freshIn / tokenTotal) * 100}%`,
-                          background: "var(--bar-2)",
+                          background: "var(--viz-ttfb)",
                         }}
                       />
                     )}
@@ -613,7 +722,7 @@ export function RunVisualOverview({
                         className="sb-seg"
                         style={{
                           width: `${(reasoning / tokenTotal) * 100}%`,
-                          background: "var(--bar-4)",
+                          background: "var(--viz-think)",
                         }}
                       />
                     )}
@@ -622,7 +731,7 @@ export function RunVisualOverview({
                         className="sb-seg"
                         style={{
                           width: `${(visibleOut / tokenTotal) * 100}%`,
-                          background: "var(--ink)",
+                          background: "var(--viz-decode)",
                         }}
                       />
                     )}
@@ -631,7 +740,7 @@ export function RunVisualOverview({
                     <span>
                       <i
                         className="dot-swatch"
-                        style={{ background: "var(--bar-2)" }}
+                        style={{ background: "var(--viz-ttfb)" }}
                       />
                       {t("输入", "In")} {freshIn.toLocaleString()}
                     </span>
@@ -652,7 +761,7 @@ export function RunVisualOverview({
                       <span>
                         <i
                           className="dot-swatch"
-                          style={{ background: "var(--bar-4)" }}
+                          style={{ background: "var(--viz-think)" }}
                         />
                         {t("思考", "Think")} {reasoning.toLocaleString()}
                       </span>
@@ -660,7 +769,7 @@ export function RunVisualOverview({
                     <span>
                       <i
                         className="dot-swatch"
-                        style={{ background: "var(--ink)" }}
+                        style={{ background: "var(--viz-decode)" }}
                       />
                       {t("正文", "Out")} {visibleOut.toLocaleString()}
                     </span>
@@ -676,7 +785,34 @@ export function RunVisualOverview({
         </div>
       </div>
 
-      {/* Band 3: Hairline 5-Metric Instrument Strip (zero duplicate cards!) */}
+      {/* Band 2.5: Visual Analytics (Protocol Comparison + Latency Percentile Range) */}
+      {showAnalyticsBand && (
+        <div className="exec-band-viz">
+          {metrics.ttftDistribution && metrics.ttftDistribution.count >= 2 && (
+            <LatencyPercentileBar
+              label={t(
+                "首字延迟分布 (TTFT Min / P50 / P95 / Max)",
+                "First-Token Latency Distribution (TTFT)",
+              )}
+              distribution={metrics.ttftDistribution}
+              thresholdMs={detail.rubricApplied?.thresholds.maxP95TtftMs}
+              locale={locale}
+            />
+          )}
+          {protocolCompareItems.length >= 2 && (
+            <ProtocolComparisonChart
+              title={t(
+                "多协议横向性能对比",
+                "Cross-Protocol Performance Comparison",
+              )}
+              items={protocolCompareItems}
+              locale={locale}
+            />
+          )}
+        </div>
+      )}
+
+      {/* Band 3: Hairline 5-Metric Instrument Strip */}
       <div className="exec-metric-strip">
         <div className="exec-metric-cell">
           <div className="exec-metric-head">

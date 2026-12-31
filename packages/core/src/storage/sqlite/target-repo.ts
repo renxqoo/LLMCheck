@@ -1,6 +1,10 @@
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
-import type { TargetCreateInput, TargetRecord } from "@llmcheck/spec";
+import type {
+  PricingConfig,
+  TargetCreateInput,
+  TargetRecord,
+} from "@llmcheck/spec";
 import {
   aadForTargetHeaders,
   aadForTargetKey,
@@ -60,8 +64,8 @@ export class SqliteTargetRepository implements TargetRepository {
           `INSERT INTO targets (
             id, name, base_url, api_key_ref, api_key_preview, protocols_json,
             auth_overrides_json, default_model, headers_json, query_params_json,
-            notes, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            pricing_json, notes, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(name) DO UPDATE SET
             base_url = excluded.base_url,
             api_key_ref = excluded.api_key_ref,
@@ -71,6 +75,7 @@ export class SqliteTargetRepository implements TargetRepository {
             default_model = excluded.default_model,
             headers_json = excluded.headers_json,
             query_params_json = excluded.query_params_json,
+            pricing_json = excluded.pricing_json,
             notes = excluded.notes,
             updated_at = excluded.updated_at`,
         )
@@ -85,6 +90,7 @@ export class SqliteTargetRepository implements TargetRepository {
           input.defaultModel ?? null,
           encryptedHeaders,
           encryptedQueryParams,
+          input.pricing ? JSON.stringify(input.pricing) : null,
           input.notes ?? null,
           now,
           now,
@@ -164,6 +170,9 @@ export class SqliteTargetRepository implements TargetRepository {
       defaultModel: row.default_model ? String(row.default_model) : undefined,
       headers,
       queryParams,
+      pricing: row.pricing_json
+        ? (JSON.parse(String(row.pricing_json)) as PricingConfig)
+        : undefined,
       notes: row.notes ? String(row.notes) : undefined,
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at),

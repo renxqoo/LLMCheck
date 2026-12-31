@@ -3,8 +3,10 @@ import type { FingerprintReport } from "@llmcheck/spec";
 import {
   formatFlag,
   formatLayer,
+  formatProtocolLabel,
   formatStatus,
   formatVerdict,
+  localizeFingerprintLayerSummary,
   useI18n,
 } from "../../shared/i18n/index.tsx";
 import {
@@ -35,7 +37,7 @@ export function FingerprintForensicsSection({
           </h2>
           <p className="card-desc">
             {t(
-              "统计指纹、满血综合分以及逐层加密与行为校验详情。",
+              "融合加密思考签名反证、序列指纹、单 Token JSD 散度、分词器边界与防作弊能力验证，全面核查是否存在套壳、换模或量化降级。",
               "Statistical fingerprinting, full-blood composite scoring, and per-layer cryptographic & behavioral verification.",
             )}
           </p>
@@ -54,6 +56,10 @@ export function FingerprintForensicsSection({
               l.summary.includes("run aborted"),
           );
           const outOfBank = stats?.sequenceDecision === "out_of_bank";
+          const isMismatchVerdict =
+            fp.verdict === "confirmed_tampered_or_substituted" ||
+            fp.verdict === "suspicious";
+
           return (
             <div
               key={`${fp.claimedModel}-${fp.protocol}`}
@@ -64,10 +70,12 @@ export function FingerprintForensicsSection({
                   <strong className="mono text-base-strong">
                     {fp.claimedModel}
                   </strong>
-                  <span className="pill mono">{fp.protocol}</span>
+                  <span className="pill">
+                    {formatProtocolLabel(fp.protocol, locale)}
+                  </span>
                   {stats?.sequenceBankSource && (
-                    <span className="pill mono">
-                      {stats.sequenceBankSource}
+                    <span className="pill">
+                      {formatStatus(stats.sequenceBankSource, locale)}
                     </span>
                   )}
                   <StatusPill
@@ -78,7 +86,7 @@ export function FingerprintForensicsSection({
                 {fp.flags.length > 0 && (
                   <div className="row row-wrap gap-xs">
                     {fp.flags.map((flag) => (
-                      <span key={flag} className="pill">
+                      <span key={flag} className="badge-alert-err">
                         {formatFlag(flag, locale)}
                       </span>
                     ))}
@@ -100,7 +108,7 @@ export function FingerprintForensicsSection({
                 >
                   {abortedLayers.length > 0
                     ? t(
-                        `部分指纹检测层（${abortedLayers.length} 项）因触发单次预算上限或任务中止而提前结束；建议在测试集「运行与复用」中提高单次预算上限后重测。`,
+                        `部分指纹检测层（${abortedLayers.length} 项）因触发单次预算上限或任务中止而提前结束；建议调高单次预算上限后重测。`,
                         `${abortedLayers.length} fingerprint layer(s) were interrupted by the run budget cap or abort signal; raise the budget cap and re-run for complete verification.`,
                       )
                     : activeLayers.length === 0
@@ -109,7 +117,7 @@ export function FingerprintForensicsSection({
                           "All fingerprint layers were skipped with no valid samples (commonly HTTP 404 for an unavailable model name or budget exhaustion).",
                         )
                       : t(
-                          `模型「${fp.claimedModel}」尚未收录在当前序列指纹库（${stats?.sequenceBankSource ?? "builtin-starter"}）中，仅展示最接近的参考模型候选；可在「模型真伪检测」中同步开源真实库或录入官方基线。`,
+                          `模型「${fp.claimedModel}」尚未收录在当前序列指纹库（${formatStatus(stats?.sequenceBankSource ?? "builtin-starter", locale)}）中，仅展示最接近的参考模型候选；可在「模型验真 → 指纹库」同步真实库或录入官方基线。`,
                           `Model "${fp.claimedModel}" is not enrolled in the active sequence bank (${stats?.sequenceBankSource ?? "builtin-starter"}); sync the open bank or calibrate a baseline for definitive matching.`,
                         )}
                 </div>
@@ -170,16 +178,29 @@ export function FingerprintForensicsSection({
               </div>
 
               {topCandidates.length > 0 && (
-                <div className="stack-md mb-md">
+                <div className="bento-2-eq mb-md">
                   <CandidateRankChart
-                    title={t("候选模型后验匹配", "Candidate Posterior Match")}
-                    maxLabelLength={22}
-                    items={topCandidates.map((c) => {
+                    title={t(
+                      "候选模型后验匹配 (Top 5)",
+                      "Candidate Posterior Match",
+                    )}
+                    hint={
+                      isMismatchVerdict
+                        ? t(
+                            "红色条表示与宣称模型不符",
+                            "Red = diverges from claimed",
+                          )
+                        : t("后验概率分布", "Posterior match")
+                    }
+                    maxLabelLength={26}
+                    items={topCandidates.map((c, idx) => {
                       const raw = c.posteriorProbability ?? c.similarity;
                       return {
                         modelId: c.modelId,
                         family: c.family,
                         value: raw,
+                        isClaimed: c.modelId === fp.claimedModel,
+                        isMismatch: idx === 0 && isMismatchVerdict,
                         title: `${c.modelId}: ${(raw * 100).toFixed(1)}% (JSD ${c.jsdDistance})`,
                       };
                     })}
@@ -189,52 +210,40 @@ export function FingerprintForensicsSection({
                     <table className="table">
                       <thead>
                         <tr>
-                          <th className="nowrap" style={{ minWidth: 180 }}>
+                          <th className="nowrap">
                             {t("候选模型", "Candidate")}
                           </th>
                           <th className="nowrap">{t("后验", "Posterior")}</th>
                           <th className="nowrap">JSD</th>
-                          <th className="nowrap">Logprob</th>
                           <th className="nowrap">{t("序列", "Seq")}</th>
                           <th className="nowrap">{t("单 Token", "1-Tok")}</th>
-                          <th className="nowrap">{t("分词器", "Tok")}</th>
                         </tr>
                       </thead>
                       <tbody>
                         {topCandidates.map((c) => (
                           <tr key={c.modelId}>
                             <td className="nowrap">
-                              <div className="mono fw-semibold">
+                              <div className="mono fw-semibold text-xs">
                                 {c.modelId}
                               </div>
                               <div className="muted text-xs">{c.family}</div>
                             </td>
-                            <td className="mono fw-semibold nowrap">
+                            <td className="mono fw-semibold nowrap text-xs">
                               {c.posteriorProbability !== undefined
                                 ? `${(c.posteriorProbability * 100).toFixed(1)}%`
                                 : `${(c.similarity * 100).toFixed(1)}%`}
                             </td>
-                            <td className="mono nowrap">
+                            <td className="mono nowrap text-xs">
                               {c.jsdDistance.toFixed(3)}
                             </td>
-                            <td className="mono nowrap">
-                              {c.engineScores?.logprob !== undefined
-                                ? `${(c.engineScores.logprob * 100).toFixed(0)}%`
-                                : "—"}
-                            </td>
-                            <td className="mono nowrap">
+                            <td className="mono nowrap text-xs">
                               {c.engineScores?.sequence !== undefined
                                 ? `${(c.engineScores.sequence * 100).toFixed(0)}%`
                                 : "—"}
                             </td>
-                            <td className="mono nowrap">
+                            <td className="mono nowrap text-xs">
                               {c.engineScores?.singleToken !== undefined
                                 ? `${(c.engineScores.singleToken * 100).toFixed(0)}%`
-                                : "—"}
-                            </td>
-                            <td className="mono nowrap">
-                              {c.engineScores?.tokenizer !== undefined
-                                ? `${(c.engineScores.tokenizer * 100).toFixed(0)}%`
                                 : "—"}
                             </td>
                           </tr>
@@ -257,7 +266,7 @@ export function FingerprintForensicsSection({
                   <tbody>
                     {fp.layers.map((l) => (
                       <tr key={l.layer}>
-                        <td className="mono nowrap">
+                        <td className="mono nowrap text-xs fw-semibold">
                           {formatLayer(l.layer, locale)}
                         </td>
                         <td className="nowrap">
@@ -266,7 +275,9 @@ export function FingerprintForensicsSection({
                             tone={toneForStatus(l.status)}
                           />
                         </td>
-                        <td>{l.summary}</td>
+                        <td className="text-sm">
+                          {localizeFingerprintLayerSummary(l.summary, locale)}
+                        </td>
                       </tr>
                     ))}
                   </tbody>

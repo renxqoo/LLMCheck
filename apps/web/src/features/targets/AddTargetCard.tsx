@@ -54,6 +54,11 @@ export function AddTargetCard({
           .join(", ")
       : "",
   );
+  const [priceMultiplier, setPriceMultiplier] = useState(
+    editingTarget?.pricing?.multiplier !== undefined
+      ? String(editingTarget.pricing.multiplier)
+      : "",
+  );
   const [notes, setNotes] = useState(editingTarget?.notes ?? "");
 
   useEffect(() => {
@@ -65,6 +70,7 @@ export function AddTargetCard({
       setDefaultModel("");
       setAuthScheme("");
       setQueryParamsText("");
+      setPriceMultiplier("");
       setNotes("");
       return;
     }
@@ -89,6 +95,11 @@ export function AddTargetCard({
             .join(", ")
         : "",
     );
+    setPriceMultiplier(
+      editingTarget.pricing?.multiplier !== undefined
+        ? String(editingTarget.pricing.multiplier)
+        : "",
+    );
     setNotes(editingTarget.notes ?? "");
   }, [editingTarget]);
 
@@ -109,6 +120,31 @@ export function AddTargetCard({
         authScheme !== ""
           ? Object.fromEntries(protocols.map((p) => [p, authScheme]))
           : undefined;
+      let parsedMultiplier: number | undefined;
+      if (priceMultiplier.trim()) {
+        const num = Number(priceMultiplier.trim());
+        if (!Number.isFinite(num) || num <= 0 || num > 1000) {
+          onError(
+            t(
+              "定价倍率必须为 (0, 1000] 之间的正数。",
+              "Price multiplier must be a positive number up to 1000.",
+            ),
+          );
+          return;
+        }
+        parsedMultiplier = num;
+      }
+      const pricing =
+        parsedMultiplier !== undefined
+          ? {
+              ...(editingTarget?.pricing?.models
+                ? { models: editingTarget.pricing.models }
+                : {}),
+              multiplier: parsedMultiplier,
+            }
+          : editingTarget?.pricing?.models
+            ? { models: editingTarget.pricing.models }
+            : undefined;
       await api.addTarget({
         name,
         baseUrl,
@@ -117,6 +153,7 @@ export function AddTargetCard({
         defaultModel: defaultModel.trim() || undefined,
         authOverrides,
         queryParams: Object.keys(queryParams).length ? queryParams : undefined,
+        pricing,
         notes: notes.trim() || undefined,
       });
       setName("");
@@ -125,6 +162,7 @@ export function AddTargetCard({
       setDefaultModel("");
       setAuthScheme("");
       setQueryParamsText("");
+      setPriceMultiplier("");
       setNotes("");
       onSaved(
         isEditing
@@ -321,6 +359,19 @@ export function AddTargetCard({
               placeholder="claude-opus-4-6"
               value={defaultModel}
               onChange={(e) => setDefaultModel(e.target.value)}
+            />
+          </label>
+          <label className="field">
+            {t("定价倍率（相对官价）", "Price Multiplier")}
+            <input
+              type="number"
+              min="0.01"
+              max="1000"
+              step="0.05"
+              className="mono"
+              placeholder="1.0"
+              value={priceMultiplier}
+              onChange={(e) => setPriceMultiplier(e.target.value)}
             />
           </label>
           <label className="field">

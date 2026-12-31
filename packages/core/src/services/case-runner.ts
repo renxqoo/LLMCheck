@@ -6,9 +6,11 @@ import {
   diagnoseResponseIssue,
   effectiveInputTokens,
   estimateCostUsd,
+  estimateLocalUsageFromWires,
   extractUsageFromWires,
   getProtocolAdapter,
   mergeUsage,
+  type PricingContext,
 } from "@llmcheck/protocols";
 import {
   LLMCheckError,
@@ -457,6 +459,7 @@ export interface ExecuteSingleCaseParams {
   ) => void;
   readonly driverRegistry: DriverRegistry;
   readonly fingerprintRegistry: FingerprintProfileRegistry;
+  readonly pricingContext?: PricingContext;
   readonly budgetGuard: BudgetGuard;
   readonly abortController: AbortController;
   readonly channel: RunEventChannel;
@@ -486,6 +489,7 @@ export async function executeSingleCase(
     onJudgeUsage,
     driverRegistry,
     fingerprintRegistry,
+    pricingContext,
     budgetGuard,
     abortController,
     channel,
@@ -624,6 +628,7 @@ export async function executeSingleCase(
         authScheme: conn.authOverrides[judgeProto],
         model: ref.model ?? def.model,
         targetName: conn.targetName,
+        pricingContext,
       };
     }
     if (!connectionResolver || !ref.targetName) {
@@ -636,6 +641,9 @@ export async function executeSingleCase(
     const judgeProto: ProtocolId =
       ref.protocol ?? savedJudgeTarget?.protocols[0] ?? "openai-chat";
     const judgeModel = ref.model ?? savedJudgeTarget?.defaultModel ?? def.model;
+    const judgePricing: PricingContext | undefined = savedJudgeTarget?.pricing
+      ? { target: savedJudgeTarget.pricing }
+      : undefined;
     const judgeConn = connectionResolver.resolve(
       { targetName: ref.targetName },
       { allowEnvRefs: allowEnvRefs ?? false },
@@ -678,6 +686,7 @@ export async function executeSingleCase(
       authScheme: judgeConn.authOverrides[judgeProto],
       model: judgeModel,
       targetName: judgeConn.targetName,
+      pricingContext: judgePricing,
     };
   };
 
@@ -721,9 +730,12 @@ export async function executeSingleCase(
           timeoutMs: def.timeoutMs,
           driverRegistry,
           fingerprintRegistry,
+          pricingContext,
           signal: abortController.signal,
           onStep: (step) => {
-            if (step.usage) charge.record(def.model, step.usage);
+            if (step.usage && !meterExchange) {
+              charge.record(def.model, step.usage);
+            }
             emitEvent({
               seq: channel.nextSeq(),
               runId,
@@ -739,9 +751,22 @@ export async function executeSingleCase(
           recordUsage: (model, usage) => {
             charge.record(model, usage);
           },
-          recordJudgeUsage: (judgeModel, usage, judgeProtocol) => {
-            budgetGuard.record(judgeModel, usage, judgeProtocol);
-            const judgeUsd = estimateCostUsd(judgeModel, usage, judgeProtocol);
+          recordFixedCall: (model, fallbackUsd) => {
+            charge.recordFixedCall(model, fallbackUsd);
+          },
+          recordJudgeUsage: (
+            judgeModel,
+            usage,
+            judgeProtocol,
+            judgePricing,
+          ) => {
+            budgetGuard.record(judgeModel, usage, judgeProtocol, judgePricing);
+            const judgeUsd = estimateCostUsd(
+              judgeModel,
+              usage,
+              judgeProtocol,
+              judgePricing,
+            );
             onJudgeUsage?.(judgeUsd, usage, judgeProtocol);
           },
           resolveJudgeEndpoint,
@@ -769,9 +794,17 @@ export async function executeSingleCase(
         throw err;
       } finally {
         meterExchange = undefined;
-        charge.reconcile(
-          extractUsageFromWires(caseWires.slice(wiresBeforeAttempt)),
-        );
+        const attemptWires = caseWires.slice(wiresBeforeAttempt);
+        charge.reconcile(extractUsageFromWires(attemptWires));
+        if (!charge.hasRecordedCharge()) {
+          const localUsage = estimateLocalUsageFromWires(
+            successfulWires(attemptWires),
+            def.model,
+          );
+          if (localUsage) {
+            charge.recordLocalFallback(def.model, localUsage);
+          }
+        }
       }
 
       finalOutcome = outcome;

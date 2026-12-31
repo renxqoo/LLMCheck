@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { AssertionResult, ProtocolId, UsageMetrics } from "@llmcheck/spec";
 import {
+  computeVerifiedCacheSavingsPct,
   countTokensForModel,
   effectiveInputTokens,
   mergeUsage,
@@ -138,16 +139,19 @@ export function buildPromptCacheCase(
         effectiveInputTokens(bestWarmTurn.usage, ctx.protocol) ||
           localSys.tokens,
       );
-      const cacheSavingsPct = cacheAuthentic
-        ? Math.min(
-            90,
-            Math.round(
-              (Math.min(cacheReadTokens, warmTotalInput) / warmTotalInput) *
-                90 *
-                10,
-            ) / 10,
-          )
-        : 0;
+      const cacheSavingsPct =
+        computeVerifiedCacheSavingsPct(
+          [
+            {
+              model: ctx.model,
+              protocol: ctx.protocol,
+              effectiveInputTokens: warmTotalInput,
+              verifiedCacheReadTokens: cacheAuthentic ? cacheReadTokens : 0,
+              reportedCacheReadTokens: cacheReadTokens,
+            },
+          ],
+          ctx.pricingContext,
+        ) ?? 0;
       const anomalies: string[] = [];
       if (coldTurnCacheSuspicious) {
         anomalies.push(

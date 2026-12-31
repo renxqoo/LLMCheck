@@ -7,6 +7,7 @@ import {
   StandardRubricSchema,
 } from "./diagnostics.ts";
 import { FingerprintReportSchema } from "./fingerprint.ts";
+import { PricingConfigSchema, PricingSourceSchema } from "./pricing.ts";
 import {
   CURSOR_PROTOCOL,
   driverSupportsProtocol,
@@ -97,6 +98,7 @@ const RunPlanFields = z.object({
   embeddingModel: z.string().min(1).optional(),
   concurrency: z.number().int().min(1).max(20).default(3),
   budget: RunBudgetSchema.optional(),
+  pricing: PricingConfigSchema.optional(),
   modelParams: ModelParamsSchema.optional(),
   protocolOptions: ProtocolOptionsSchema.optional(),
   thinking: ThinkingTestOptionsSchema.optional(),
@@ -235,6 +237,8 @@ export const PlannedCaseSchema = z.object({
   model: z.string(),
   estimatedTokens: z.number().int().nonnegative(),
   estimatedUsd: z.number().nonnegative(),
+  pricingBasis: z.enum(["tokens", "fixed"]),
+  pricingSource: PricingSourceSchema,
 });
 export type PlannedCase = z.infer<typeof PlannedCaseSchema>;
 
@@ -245,6 +249,9 @@ export const PlannedRunSchema = z.object({
   caseCount: z.number().int().nonnegative(),
   estimatedTotalTokens: z.number().int().nonnegative(),
   estimatedTotalUsd: z.number().nonnegative(),
+  estimatedJudgeUsd: z.number().nonnegative().optional(),
+  pricingMultiplier: z.number().positive().optional(),
+  fallbackPricingModels: z.array(z.string()).optional(),
   budgetLimitUsd: z.number().positive(),
   cases: z.array(PlannedCaseSchema),
 });

@@ -1,4 +1,5 @@
 export * from "./protocols.ts";
+export * from "./pricing.ts";
 export * from "./diagnostics.ts";
 export * from "./target.ts";
 export * from "./wire.ts";
