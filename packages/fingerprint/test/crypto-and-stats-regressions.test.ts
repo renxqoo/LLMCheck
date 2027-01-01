@@ -427,4 +427,325 @@ describe("@llmcheck/fingerprint crypto & statistical regressions", () => {
     expect(gradedDraft.passed).toBe(true);
     expect(gradedDraft.score).toBe(1);
   });
+
+  test("M9: L3 smoothed JSD + ceiling eliminates small-sample false warns, SPRT counts only compared cells, and sprtEnabled=false returns undefined", async () => {
+    const {
+      computeEwmaCusum,
+      computeLinearRegression,
+      extractBehavioralFeatures,
+      rankCandidatesMultiEngine,
+      smoothedJsdCeiling,
+    } = await import("../src/index.ts");
+    const { runNeedleAudit } = await import("../src/layers/l4-needles.ts");
+
+    // 12-token uniform baselines with valid cell-normalizable tokens and n=4 samples per cell
+    // (raw JSD would 100% false-warn at n=4; smoothed JSD + ceiling passes cleanly)
+    const makeUniform = (keys: readonly string[]) =>
+      Object.fromEntries(keys.map((k) => [k, 1 / keys.length]));
+    const cellTokens = {
+      num_1_100_en: [
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+        "6",
+        "7",
+        "8",
+        "9",
+        "10",
+        "11",
+        "12",
+      ],
+      color_en: [
+        "red",
+        "blue",
+        "green",
+        "yellow",
+        "purple",
+        "orange",
+        "pink",
+        "brown",
+        "black",
+        "white",
+        "gray",
+        "cyan",
+      ],
+      animal_en: [
+        "dog",
+        "cat",
+        "fox",
+        "bear",
+        "wolf",
+        "lion",
+        "tiger",
+        "eagle",
+        "shark",
+        "whale",
+        "deer",
+        "owl",
+      ],
+      letter_en: ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L"],
+    };
+    const reg = new FingerprintProfileRegistry(
+      [
+        {
+          schemaVersion: 2,
+          modelId: "uniform-12-model",
+          family: "test",
+          aliases: [],
+          source: "calibrated-official",
+          version: "1.0.0",
+          supportsCryptoSignature: false,
+          singleTokenCells: {
+            num_1_100_en: makeUniform(cellTokens.num_1_100_en),
+            color_en: makeUniform(cellTokens.color_en),
+            animal_en: makeUniform(cellTokens.animal_en),
+            letter_en: makeUniform(cellTokens.letter_en),
+          },
+          updatedAt: new Date().toISOString(),
+        },
+      ],
+      { includeBuiltins: false },
+    );
+
+    const counters = { num: 0, color: 0, animal: 0, letter: 0 };
+    const l3Disabled = await runSingleTokenLayer({
+      options: {
+        baseUrl: "http://localhost",
+        apiKey: "sk-test",
+        protocol: "openai-chat",
+        claimedModel: "uniform-12-model",
+        depth: "standard",
+        samplesPerCell: 4,
+        sprtEnabled: false,
+        seed: 42,
+        contextDepths: [500],
+        batchConsistencyRuns: 2,
+        registry: reg,
+      },
+      claimedProfile: reg.find("uniform-12-model"),
+      flags: [],
+      send: async (req) => {
+        const prompt = String(req.messages[0]?.content ?? "");
+        if (prompt.includes("1 and 100")) {
+          const t = cellTokens.num_1_100_en[counters.num++ % 12]!;
+          return makeOkResponse(req, { text: t });
+        }
+        if (prompt.includes("color")) {
+          const t = cellTokens.color_en[counters.color++ % 12]!;
+          return makeOkResponse(req, { text: t });
+        }
+        if (prompt.includes("animal")) {
+          const t = cellTokens.animal_en[counters.animal++ % 12]!;
+          return makeOkResponse(req, { text: t });
+        }
+        if (prompt.includes("letter")) {
+          const t = cellTokens.letter_en[counters.letter++ % 12]!;
+          return makeOkResponse(req, { text: t });
+        }
+        return makeOkResponse(req, { text: "alpha" });
+      },
+      snapWires: () => [],
+    });
+    // sprtEnabled=false must return undefined (not "continue")
+    expect(l3Disabled.sprtDecision).toBeUndefined();
+    // Same-model 12-token n=4 sample must NOT false-warn under smoothed JSD + ceiling
+    expect(l3Disabled.evidence.status).toBe("pass");
+    expect(l3Disabled.evidence.details.comparedSamples).toBe(16);
+    expect(l3Disabled.evidence.details.totalSamples).toBeGreaterThan(16);
+    expect(smoothedJsdCeiling(4, 12, 0.5)).toBeLessThan(0.3);
+    expect(smoothedJsdCeiling(1000, 12, 0.5)).toBeGreaterThan(0.95);
+
+    // M9b: Cross-profile ranking with ceiling normalization must NOT let a 100%-disjoint
+    // large-K (K=20) profile defeat the true small-K (K=3) model; and SPRT with sigma scaling
+    // must reach "reject_different" on a substituted model rather than collapsing to "continue".
+    const smallKDist = { red: 0.5, blue: 0.3, green: 0.2 };
+    const largeKWrongDist = Object.fromEntries(
+      Array.from({ length: 20 }, (_, i) => [`wrong${i}`, 1 / 20]),
+    );
+    const crossKReg = new FingerprintProfileRegistry(
+      [
+        {
+          schemaVersion: 2,
+          modelId: "true-small-k",
+          family: "true",
+          aliases: [],
+          source: "calibrated-official",
+          version: "1.0.0",
+          supportsCryptoSignature: false,
+          singleTokenCells: { color_en: smallKDist },
+          updatedAt: new Date().toISOString(),
+        },
+        {
+          schemaVersion: 2,
+          modelId: "disjoint-large-k",
+          family: "wrong",
+          aliases: [],
+          source: "calibrated-official",
+          version: "1.0.0",
+          supportsCryptoSignature: false,
+          singleTokenCells: { color_en: largeKWrongDist },
+          updatedAt: new Date().toISOString(),
+        },
+      ],
+      { includeBuiltins: false },
+    );
+    const draws = ["red", "green", "green", "green"];
+    let dIdx = 0;
+    const crossKL3 = await runSingleTokenLayer({
+      options: {
+        baseUrl: "http://localhost",
+        apiKey: "sk-test",
+        protocol: "openai-chat",
+        claimedModel: "true-small-k",
+        depth: "quick",
+        samplesPerCell: 4,
+        sprtEnabled: false,
+        seed: 7,
+        contextDepths: [500],
+        batchConsistencyRuns: 2,
+        registry: crossKReg,
+      },
+      claimedProfile: crossKReg.find("true-small-k"),
+      flags: [],
+      send: async (req) => {
+        const prompt = String(req.messages[0]?.content ?? "");
+        const text = prompt.includes("color")
+          ? draws[dIdx++ % draws.length]!
+          : "42";
+        return makeOkResponse(req, { text });
+      },
+      snapWires: () => [],
+    });
+    expect(crossKL3.singleTokenCandidates[0]?.modelId).toBe("true-small-k");
+
+    // SPRT sigma scaling: substituted model with disjoint answers at standard depth reaches reject_different
+    const sprtSubL3 = await runSingleTokenLayer({
+      options: {
+        baseUrl: "http://localhost",
+        apiKey: "sk-test",
+        protocol: "openai-chat",
+        claimedModel: "uniform-12-model",
+        depth: "standard",
+        samplesPerCell: 4,
+        sprtEnabled: true,
+        seed: 42,
+        contextDepths: [500],
+        batchConsistencyRuns: 2,
+        registry: reg,
+      },
+      claimedProfile: reg.find("uniform-12-model"),
+      flags: [],
+      send: async (req) => makeOkResponse(req, { text: "99" }),
+      snapWires: () => [],
+    });
+    expect(sprtSubL3.sprtDecision).toBe("reject_different");
+
+    // M10: out_of_bank sequence Top-1 (sim=1.0, no L0 logprobs) must NOT beat calibrated auxiliary match
+    // EVEN WHEN the bank model is also present in `params.profiles` (Loop 1)!
+    const calibratedProfile = {
+      schemaVersion: 2 as const,
+      modelId: "calibrated-official",
+      family: "official",
+      aliases: [],
+      source: "calibrated-official" as const,
+      version: "1.0.0",
+      supportsCryptoSignature: false,
+      singleTokenCells: {},
+      updatedAt: new Date().toISOString(),
+    };
+    const bankProfile = {
+      ...calibratedProfile,
+      modelId: "unrelated-bank-model",
+      family: "other",
+    };
+    const ranked = rankCandidatesMultiEngine({
+      profiles: [calibratedProfile, bankProfile],
+      logprobScores: new Map(),
+      singleTokenScores: new Map([
+        ["calibrated-official", 0.85],
+        ["unrelated-bank-model", 0.65],
+      ]),
+      singleTokenJsdByModel: new Map([
+        ["calibrated-official", 0.08],
+        ["unrelated-bank-model", 0.35],
+      ]),
+      sequenceScores: new Map([["unrelated-bank-model", 1.0]]),
+      sequenceCandidates: [
+        {
+          modelId: "unrelated-bank-model",
+          displayName: "Unrelated Bank Model",
+          family: "other",
+          familyName: "Other",
+          score: 1.0,
+          similarity: 1.0,
+        },
+      ],
+      sequenceDecision: "out_of_bank",
+      sequenceBankIsReal: true,
+      behavioralScores: new Map([["calibrated-official", 0.9]]),
+      tokenizerScores: new Map([["calibrated-official", 0.9]]),
+    });
+    expect(ranked[0]?.modelId).toBe("calibrated-official");
+    expect(ranked[0]!.posteriorProbability!).toBeGreaterThan(
+      ranked[1]!.posteriorProbability!,
+    );
+
+    // MINOR-5: EWMA/CUSUM unrounded boundary breach (sNeg=0.00004 >= thresholdH=0.000035 while round4(sNeg)===0)
+    const cusumBoundary = computeEwmaCusum([99.49996], {
+      baselineMean: 100,
+      baselineStd: 1,
+      k: 0.5,
+      h: 0.000035,
+    });
+    expect(cusumBoundary.driftDetected).toBe(true);
+    expect(cusumBoundary.currentlyDrifted).toBe(true);
+    expect(cusumBoundary.firstBreachIndex).toBe(0);
+
+    const regClean = computeLinearRegression([
+      { x: 100, y: 100 },
+      { x: Number.NaN, y: 9999 },
+      { x: 200, y: 200 },
+      { x: 300, y: Number.POSITIVE_INFINITY },
+      { x: 400, y: 400 },
+    ]);
+    expect(regClean).toBeDefined();
+    expect(regClean!.slope).toBe(1);
+    expect(regClean!.r2).toBe(1);
+
+    // MINOR-6: behavioral omits empty probe keys; l4-needles ignores non-2xx HTTP errors for truncationMode
+    const partialBeh = extractBehavioralFeatures({ P5: "- item 1\n- item 2" });
+    expect(partialBeh.md_dash_bullet).toBeDefined();
+    expect(partialBeh.trap_r_count_exact).toBeUndefined();
+    expect(partialBeh.cjk_ascii_spacing_rate).toBeUndefined();
+    expect(partialBeh.clarification_question_rate).toBeUndefined();
+
+    const needleRes = await runNeedleAudit(
+      {
+        options: {
+          baseUrl: "http://localhost",
+          apiKey: "sk-test",
+          protocol: "openai-chat",
+          claimedModel: "uniform-12-model",
+          depth: "quick",
+          samplesPerCell: 2,
+          contextDepths: [500],
+          batchConsistencyRuns: 1,
+          registry: reg,
+        },
+        claimedProfile: undefined,
+        flags: [],
+        send: async (req) => ({
+          ...makeOkResponse(req, { text: "" }),
+          ok: false,
+          statusCode: 503,
+        }),
+        snapWires: () => [],
+      },
+      123,
+    );
+    expect(needleRes.truncationMode).toBe("none");
+    expect(needleRes.needleResults[0]?.httpOk).toBe(false);
+  });
 });

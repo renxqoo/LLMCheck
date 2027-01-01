@@ -5,8 +5,8 @@ import { version as WEB_VERSION } from "../package.json";
 import { api } from "./api/index.ts";
 import type { HomeQuickLaunchOptions } from "./features/home/HomeView.tsx";
 import { useWorkspaceData } from "./hooks/index.ts";
-import {ConcurrencyProvider} from "./shared/ui/ConcurrencyField.tsx";
-import { useI18n } from "./shared/i18n/index.tsx";
+import { ConcurrencyProvider } from "./shared/ui/ConcurrencyField.tsx";
+import { formatStatus, useI18n } from "./shared/i18n/index.tsx";
 import {
   AlertBanner,
   EmptyState,
@@ -138,7 +138,7 @@ function readInitialRoute() {
 }
 
 export function App() {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const {
     health,
     drivers,
@@ -186,6 +186,22 @@ export function App() {
   );
   const [tokenDraft, setTokenDraft] = useState(() => api.getToken());
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [cmdOpen, setCmdOpen] = useState(false);
+  const [cmdQuery, setCmdQuery] = useState("");
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setCmdOpen((v) => !v);
+        setCmdQuery("");
+      } else if (e.key === "Escape") {
+        setCmdOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   const syncHash = useCallback((nextTab: TabId, nextRunId: string | null) => {
     if (typeof window === "undefined") return;
@@ -287,6 +303,87 @@ export function App() {
 
   const runningRuns = runs.filter((r) => isRunActive(r.status));
   const availableDriverCount = drivers.filter((d) => d.available).length;
+  const recentIssueCount = runs
+    .slice(0, 10)
+    .filter((r) => r.status === "failed" || r.caseFailed > 0).length;
+
+  const cmdMatches = React.useMemo(() => {
+    if (!cmdOpen) return { views: [], targets: [], runs: [] };
+    const q = cmdQuery.trim().toLowerCase();
+    const allViews: Array<{ id: TabId; label: string; desc: string }> = [
+      {
+        id: "home",
+        label: t("首页 · 快速体检", "Home & Quick Check"),
+        desc: t("30 秒快速测活与健康总览", "30s quick check & pulse"),
+      },
+      {
+        id: "detector",
+        label: t("模型验真", "Model Authenticity"),
+        desc: t("API 验真与免 Key 盲测", "API check & keyless blind test"),
+      },
+      {
+        id: "workbench",
+        label: t("综合体检", "Audit Workbench"),
+        desc: t("标准 / 专家审计工作台", "Standard & Expert workbench"),
+      },
+      {
+        id: "checks",
+        label: t("渠道 PK 验收", "Channel PK"),
+        desc: t("多渠道横向对比选主力", "Head-to-head relay compare"),
+      },
+      {
+        id: "runs",
+        label: t("体检报告与取证", "Reports & Forensics"),
+        desc: t("错误归因、瀑布图与抓包", "Errors, waterfalls & wires"),
+      },
+      {
+        id: "targets",
+        label: t("渠道配置", "Channels"),
+        desc: t("中转站密钥管理与测活", "Saved endpoints & ping"),
+      },
+      {
+        id: "monitors",
+        label: t("定时巡检与 SLA", "Monitors & SLA"),
+        desc: t("可用率热力图与漂移告警", "Uptime heatmaps & drift"),
+      },
+      {
+        id: "testsets",
+        label: t("测试方案库", "Test Playbooks"),
+        desc: t("自定义业务题与验收门禁", "Custom prompts & pass gates"),
+      },
+      {
+        id: "standards",
+        label: t("规范与排障字典", "Standards & Error Catalog"),
+        desc: t("评分卡、指标与 22 类错误排障", "Rubrics, metrics & 22 errors"),
+      },
+    ];
+    return {
+      views: allViews.filter(
+        (v) =>
+          !q ||
+          v.label.toLowerCase().includes(q) ||
+          v.desc.toLowerCase().includes(q) ||
+          v.id.includes(q),
+      ),
+      targets: targets
+        .filter(
+          (tg) =>
+            !q ||
+            tg.name.toLowerCase().includes(q) ||
+            tg.baseUrl.toLowerCase().includes(q),
+        )
+        .slice(0, 5),
+      runs: runs
+        .filter(
+          (r) =>
+            !q ||
+            r.id.toLowerCase().includes(q) ||
+            r.targetName.toLowerCase().includes(q) ||
+            r.models.some((m) => m.toLowerCase().includes(q)),
+        )
+        .slice(0, 6),
+    };
+  }, [cmdOpen, cmdQuery, targets, runs, t]);
 
   const navGroups: NavGroup[] = [
     {
@@ -421,6 +518,23 @@ export function App() {
               </button>
             </div>
 
+            <div className="sidebar-cmd-wrap">
+              <button
+                type="button"
+                className="sidebar-cmd-trigger"
+                onClick={() => {
+                  setCmdQuery("");
+                  setCmdOpen(true);
+                }}
+              >
+                <span className="row gap-xs muted">
+                  <Icons.Search size={13} />
+                  <span>{t("快速跳转…", "Quick jump…")}</span>
+                </span>
+                <kbd className="cmd-kbd mono">⌘K</kbd>
+              </button>
+            </div>
+
             {navGroups.map((group) => (
               <nav
                 key={group.label}
@@ -440,9 +554,20 @@ export function App() {
                       {item.icon}
                       <span>{item.label}</span>
                     </span>
-                    {item.badge !== undefined && item.badge > 0 && (
-                      <span className="nav-count">{item.badge}</span>
-                    )}
+                    <span className="row gap-xs shrink-0">
+                      {item.id === "runs" && recentIssueCount > 0 && (
+                        <span
+                          className="status-dot err"
+                          title={t(
+                            `近 10 次中有 ${recentIssueCount} 份报告含异常`,
+                            `${recentIssueCount} recent run(s) with issues`,
+                          )}
+                        />
+                      )}
+                      {item.badge !== undefined && item.badge > 0 && (
+                        <span className="nav-count">{item.badge}</span>
+                      )}
+                    </span>
                   </button>
                 ))}
               </nav>
@@ -481,15 +606,12 @@ export function App() {
                 onClick={() => selectTab("standards")}
               >
                 <span className="nav-item-left">
-                  <Icons.BookOpen size={15} />
+                  <Icons.BookOpen size={16} />
                   <span>{t("评测规范与指标", "Standards & Metrics")}</span>
                 </span>
               </button>
 
-              <div
-                className="sidebar-footer-row"
-                style={{ padding: "8px 4px 0" }}
-              >
+              <div className="sidebar-footer-row">
                 <span
                   className="row gap-xs"
                   title={
@@ -764,6 +886,129 @@ export function App() {
           </span>
           <Icons.ArrowRight size={14} />
         </button>
+      )}
+
+      {cmdOpen && (
+        <div
+          className="cmd-palette-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label={t("快速跳转命令面板", "Quick Jump Command Palette")}
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setCmdOpen(false);
+          }}
+        >
+          <div className="cmd-palette-dialog">
+            <div className="cmd-palette-input-row">
+              <Icons.Search size={15} className="muted shrink-0" />
+              <input
+                type="search"
+                autoFocus
+                className="cmd-palette-input"
+                value={cmdQuery}
+                onChange={(e) => setCmdQuery(e.target.value)}
+                placeholder={t(
+                  "输入页面名称、渠道名、模型或 Run ID 快速跳转…",
+                  "Jump to page, channel, model, or run ID…",
+                )}
+              />
+              <kbd className="cmd-kbd mono">ESC</kbd>
+            </div>
+            <div className="cmd-palette-list">
+              {cmdMatches.views.length > 0 && (
+                <div className="cmd-group">
+                  <div className="cmd-group-label">
+                    {t("功能页面", "Views")}
+                  </div>
+                  {cmdMatches.views.map((v) => (
+                    <button
+                      key={v.id}
+                      type="button"
+                      className="cmd-palette-item"
+                      onClick={() => {
+                        setCmdOpen(false);
+                        selectTab(v.id);
+                      }}
+                    >
+                      <span className="fw-medium">{v.label}</span>
+                      <span className="muted text-xs">{v.desc}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {cmdMatches.targets.length > 0 && (
+                <div className="cmd-group">
+                  <div className="cmd-group-label">
+                    {t("去体检已保存渠道", "Audit Saved Channels")}
+                  </div>
+                  {cmdMatches.targets.map((tg) => (
+                    <button
+                      key={tg.id}
+                      type="button"
+                      className="cmd-palette-item"
+                      onClick={() => {
+                        setCmdOpen(false);
+                        handleHomeNavigate("workbench", {
+                          targetName: tg.name,
+                        });
+                      }}
+                    >
+                      <span className="mono fw-medium">{tg.name}</span>
+                      <span className="muted text-xs mono truncate">
+                        {tg.baseUrl}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {cmdMatches.runs.length > 0 && (
+                <div className="cmd-group">
+                  <div className="cmd-group-label">
+                    {t("最近体检报告", "Recent Reports")}
+                  </div>
+                  {cmdMatches.runs.map((r) => (
+                    <button
+                      key={r.id}
+                      type="button"
+                      className="cmd-palette-item"
+                      onClick={() => {
+                        setCmdOpen(false);
+                        openRunDetail(r.id);
+                      }}
+                    >
+                      <span className="row gap-xs min-w-0">
+                        <span
+                          className={`status-dot ${r.caseFailed > 0 || r.status === "failed" ? "err" : "ok"}`}
+                        />
+                        <span className="fw-medium truncate">
+                          {r.targetName}
+                        </span>
+                        <span className="mono text-xs muted truncate">
+                          {r.models.join(", ")}
+                        </span>
+                      </span>
+                      <span className="mono text-xs muted shrink-0">
+                        {r.scorecard.grade !== "N/A"
+                          ? `${r.scorecard.grade} · ${r.scorecard.overall}`
+                          : formatStatus(r.status, locale)}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {cmdMatches.views.length === 0 &&
+                cmdMatches.targets.length === 0 &&
+                cmdMatches.runs.length === 0 && (
+                  <div className="muted text-sm text-center p-md">
+                    {t("未找到匹配的页面、渠道或报告", "No matching items")}
+                  </div>
+                )}
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

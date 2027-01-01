@@ -1,4 +1,4 @@
-import {ConcurrencySelect} from "../../shared/ui/ConcurrencyField.tsx";
+import { ConcurrencySelect } from "../../shared/ui/ConcurrencyField.tsx";
 import React, {
   useCallback,
   useEffect,
@@ -1036,13 +1036,15 @@ export function TestSetsView({
                         </div>
                         <div className="ts-list-desc">{meta.description}</div>
                         <div className="row-between gap-xs text-xs muted">
-                          <span>
+                          <span className="nowrap">
                             {t(
-                              `${tpl.probeCount} 探针 · ${tpl.caseCount} 题 · ${tpl.ruleCount} 规则`,
+                              `${tpl.probeCount}探针 · ${tpl.caseCount}题 · ${tpl.ruleCount}规则`,
                               `${tpl.probeCount}P · ${tpl.caseCount}C · ${tpl.ruleCount}R`,
                             )}
                           </span>
-                          <span className="pill text-xs">{meta.badge}</span>
+                          <span className="pill text-xs shrink-0">
+                            {meta.badge}
+                          </span>
                         </div>
                       </button>
                     );
@@ -1931,12 +1933,21 @@ export function TestSetsView({
 
                     <div className="field-row-3 mb-0">
                       <label className="field">
-                        {t("方案默认并发数","Default concurrency")}
+                        {t("方案默认并发数", "Default concurrency")}
                         <ConcurrencySelect
                           value={defaults.concurrency}
-                          onChange={(value)=>patchDraft(prev=>({
-                            ...prev,definition:{...prev.definition,defaults:{...prev.definition.defaults,concurrency:value!}}
-                          }))}
+                          onChange={(value) =>
+                            patchDraft((prev) => ({
+                              ...prev,
+                              definition: {
+                                ...prev.definition,
+                                defaults: {
+                                  ...prev.definition.defaults,
+                                  concurrency: value!,
+                                },
+                              },
+                            }))
+                          }
                         />
                       </label>
                       <label className="field">

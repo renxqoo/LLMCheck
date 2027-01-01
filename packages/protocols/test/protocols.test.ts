@@ -341,7 +341,13 @@ describe("@llmcheck/protocols", () => {
         inputTokens: 1000,
         outputTokens: 1000,
       }),
-    ).toBeGreaterThan(0.08);
+    ).toBe(0.03);
+    expect(
+      estimateCostUsd("claude-opus-4-1", {
+        inputTokens: 1000,
+        outputTokens: 1000,
+      }),
+    ).toBe(0.09);
   });
 
   test("enforces Anthropic max_tokens > budget_tokens, uncapped >500-frame SSE, and SSRF guard", async () => {

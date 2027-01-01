@@ -1,8 +1,27 @@
 import { SseDecoder, classifyRunOutcome } from "@llmcheck/spec";
 import { afterEach, describe, expect, test } from "bun:test";
-import { RunStatusSchema, type RunEvent } from "@llmcheck/spec";
+import type { CaseResult, ErrorDiagnostic, RunEvent } from "@llmcheck/spec";
+import {
+  RunStatusSchema,
+  AttributionOwnerSchema,
+  ErrorCategorySchema,
+  FailureStageSchema,
+} from "@llmcheck/spec";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+import { CasesDiagnosticsTab } from "../src/features/runs/CasesDiagnosticsTab.tsx";
+import { ErrorDiagnosticCard } from "../src/shared/ui/index.ts";
+import {
+  ALL_ERROR_CATEGORIES,
+  ATTRIBUTION_OWNER_META,
+  buildIncidentTicketText,
+  extractDiagnosticContextChips,
+  FAILURE_STAGE_PIPELINE,
+  localizeDiagnosticRemediation,
+  localizeDiagnosticWhy,
+  parseUpstreamErrorBody,
+} from "../src/shared/utils/errorDiagnostics.ts";
+import { localizeFingerprintLayerSummary } from "../src/shared/i18n/index.tsx";
 import {
   ApiError,
   api,
@@ -33,7 +52,10 @@ import {
   LOCALE_STORAGE_KEY,
   useI18n,
 } from "../src/shared/i18n/index.tsx";
-import { formatFriendlyCaseTitle } from "../src/features/runs/runDiagnosisHelper.ts";
+import {
+  classifyRunFilterBucket,
+  formatFriendlyCaseTitle,
+} from "../src/features/runs/runDiagnosisHelper.ts";
 import {
   classifyTimelineCategory,
   describeTimelineEvent,
@@ -1061,6 +1083,15 @@ describe("toneForStatus, CONTEXT_DEPTHS, utils & router", () => {
     expect(classifyRunOutcome({ ...baseRun, status: "cancelled" })).toBe(
       "cancelled",
     );
+    expect(classifyRunFilterBucket({ ...baseRun, status: "running" })).toBe(
+      "pending",
+    );
+    expect(
+      classifyRunFilterBucket({
+        ...baseRun,
+        scorecard: { ...baseRun.scorecard, grade: "N/A" },
+      }),
+    ).toBe("pending");
 
     // Timeline visual categorization & descriptions
     expect(classifyTimelineCategory("wire.captured")).toBe("wire");
@@ -1226,4 +1257,200 @@ test("missing calibration jobs terminate immediately with 404 over HTTP or SSE",
       code: "CALIBRATION_NOT_FOUND",
     });
   }
+});
+
+describe("Error Diagnostics Engine & Progressive Forensics UI", () => {
+  test("covers 100% of @llmcheck/spec failure stages, error categories, and attribution owners", () => {
+    expect(FAILURE_STAGE_PIPELINE.map((s) => s.id)).toEqual(
+      FailureStageSchema.options,
+    );
+    expect(ALL_ERROR_CATEGORIES.map((c) => c.id)).toEqual(
+      ErrorCategorySchema.options,
+    );
+    expect(Object.keys(ATTRIBUTION_OWNER_META).sort()).toEqual(
+      [...AttributionOwnerSchema.options].sort(),
+    );
+  });
+
+  test("parses OpenAI/Anthropic/One-API JSON and Cloudflare HTML upstream error payloads", () => {
+    const parsed = parseUpstreamErrorBody({
+      bodyPreview: JSON.stringify({
+        error: {
+          message: "请求无效。请检查模型和请求参数。",
+          type: "invalid_request_error",
+          param: "tools",
+          code: "invalid_request",
+        },
+        request_id: "a4cdd1be-2cdc-44b4-a293-4b086b06b67c",
+      }),
+    });
+    expect(parsed).toEqual({
+      message: "请求无效。请检查模型和请求参数。",
+      type: "invalid_request_error",
+      param: "tools",
+      code: "invalid_request",
+      requestId: "a4cdd1be-2cdc-44b4-a293-4b086b06b67c",
+      rawPreview: expect.any(String),
+    });
+
+    const htmlParsed = parseUpstreamErrorBody({
+      bodyPreview:
+        "<!DOCTYPE html><html><head><title>Just a moment...</title></head></html>",
+    });
+    expect(htmlParsed?.isHtml).toBe(true);
+    expect(htmlParsed?.message).toBe("Just a moment...");
+  });
+
+  test("localizes diagnostics, extracts context chips, generates vendor incident ticket, and renders 3-layer card", () => {
+    const diag: ErrorDiagnostic = {
+      stage: "http_headers",
+      category: "PARAM_INCOMPATIBLE",
+      owner: "protocol_translator",
+      statusCode: 400,
+      why: "HTTP 400: Parameter or schema mismatch rejected by relay/upstream.",
+      remediation:
+        "Check protocol translation rules for max_tokens, reasoning_effort, tools, and response_format.",
+      evidence: {
+        vendorHint: "One-API / New-API relay gateway",
+        bodyPreview:
+          '{"error":{"message":"请求无效。请检查模型和请求参数。","type":"invalid_request_error","code":"invalid_request"},"request_id":"req_123"}',
+      },
+      linkedWireId: "wire_abc",
+      faultFrameSeq: 4,
+      reproCurl: "curl -sS https://relay.example.com/v1/chat/completions",
+    };
+
+    expect(localizeDiagnosticWhy(diag, "zh")).toContain("返回 HTTP 400");
+    expect(localizeDiagnosticRemediation(diag, "zh")).toContain("协议转换");
+
+    const chips = extractDiagnosticContextChips(diag, "zh");
+    expect(
+      chips.some((c) => c.value === "One-API / New-API relay gateway"),
+    ).toBe(true);
+    expect(chips.some((c) => c.value === "#4")).toBe(true);
+
+    const sampleCase: CaseResult = {
+      id: "c-1",
+      runId: "run-1",
+      seq: 0,
+      ruleId: "LC-PROTO-003",
+      suiteId: "protocol",
+      caseId: "protocol.openai-chat.parallel_tools",
+      title: "Streaming parallel tool calls & JSON integrity",
+      protocol: "openai-chat",
+      driver: "raw",
+      model: "gpt-6-luna",
+      status: "failed",
+      attempts: 1,
+      severity: "error",
+      durationMs: 2610,
+      diagnostics: [diag],
+      assertions: [
+        {
+          id: "tool_invoked",
+          name: "Tool calls emitted",
+          passed: false,
+          severity: "error",
+          expected: ">=1 tool call",
+          actual: "0 tool call(s)",
+          message: "No tool calls returned",
+        },
+      ],
+      metrics: {},
+      wireIds: ["wire_abc"],
+      createdAt: "2026-12-30T10:35:29.000Z",
+    };
+
+    const ticket = buildIncidentTicketText({
+      targetName: "jyzstoken",
+      runId: "run-1",
+      caseItem: sampleCase,
+      diagnostic: diag,
+      locale: "zh",
+    });
+    expect(ticket).toContain("jyzstoken");
+    expect(ticket).toContain("req_123");
+    expect(ticket).toContain("PARAM_INCOMPATIBLE");
+    expect(ticket).toContain("curl -sS");
+
+    setGlobalStorage("localStorage", createMemoryStorage());
+    setGlobalNavigator({ language: "zh-CN" });
+    const cardHtml = renderToStaticMarkup(
+      React.createElement(
+        I18nProvider,
+        null,
+        React.createElement(ErrorDiagnosticCard, {
+          diagnostic: diag,
+          caseItem: sampleCase,
+          targetName: "jyzstoken",
+          runId: "run-1",
+          onJumpToWire: () => undefined,
+        }),
+      ),
+    );
+    expect(cardHtml).toContain("HTTP 400 · invalid_request");
+    expect(cardHtml).toContain("协议转换层");
+    expect(cardHtml).toContain("req_123");
+    expect(cardHtml).toContain("定位帧 #4");
+  });
+
+  test("skipped/timed-out case with error never renders misleading passed badge and localizes fingerprint layers", () => {
+    setGlobalStorage("localStorage", createMemoryStorage());
+    setGlobalNavigator({ language: "zh-CN" });
+
+    const skippedTimeoutCase: CaseResult = {
+      id: "c-skip",
+      runId: "run-skip",
+      seq: 0,
+      ruleId: "LC-FP-001",
+      suiteId: "fingerprint",
+      caseId: "fingerprint.openai-responses.five_layer",
+      title: "Six-engine model authenticity",
+      protocol: "openai-responses",
+      driver: "raw",
+      model: "gpt-6-astra",
+      status: "skipped",
+      attempts: 1,
+      severity: "error",
+      durationMs: 300006,
+      diagnostics: [],
+      assertions: [
+        {
+          id: "a1",
+          name: "Case execution completed",
+          passed: true,
+          severity: "info",
+          message: "Run timed out after 300000ms",
+        },
+      ],
+      metrics: {},
+      wireIds: [],
+      error: {
+        code: "CANCELLED",
+        message: "Run timed out after 300000ms",
+      },
+      createdAt: "2026-12-30T10:11:14.000Z",
+    };
+
+    const html = renderToStaticMarkup(
+      React.createElement(
+        I18nProvider,
+        null,
+        React.createElement(CasesDiagnosticsTab, {
+          cases: [skippedTimeoutCase],
+          onCopyError: () => undefined,
+        }),
+      ),
+    );
+    expect(html).not.toContain("1/1 通过");
+    expect(html).toContain("中断 · CANCELLED");
+    expect(html).toContain("任务超时中断");
+
+    expect(
+      localizeFingerprintLayerSummary(
+        "CRITICAL: Tampered reasoning signature was accepted with HTTP 200 (relay stripped signature or spoofed backend)",
+        "zh",
+      ),
+    ).toContain("严重异常");
+  });
 });

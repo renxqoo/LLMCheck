@@ -29,6 +29,7 @@ export {
   formatVerdict,
   localizeAbilitySummary,
   localizeDetectorEvidence,
+  localizeFingerprintLayerSummary,
   localizeRunText,
   type Locale,
 } from "./formatters.ts";

@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { AssertionResult, ProtocolId, UsageMetrics } from "@llmcheck/spec";
 import {
+  computeVerifiedCacheSavingsPct,
   countTokensForModel,
   effectiveInputTokens,
   mergeUsage,
@@ -24,6 +25,7 @@ export function buildPromptCacheCase(
     driver: "raw",
     model,
     estimatedTokens: 9000,
+    estimatedOutputTokens: 120,
     run: async (ctx) => {
       const sessionSalt = createHash("sha256")
         .update(
@@ -88,14 +90,14 @@ export function buildPromptCacheCase(
       const turn2 = turns[1]!;
       const turn3 = turns[2]!;
       const allTurnsOk = turns.every((t) => t.ok);
+      const turnTtft = (t: NormalizedResponse): number =>
+        t.waterfall?.ttftMs ?? t.ttftMs ?? t.totalMs;
       const bestWarmTurn = [turn2, turn3].reduce((best, cur) => {
         if (cur.ok !== best.ok) return cur.ok ? cur : best;
         const bestRead = best.usage.cacheReadInputTokens ?? 0;
         const curRead = cur.usage.cacheReadInputTokens ?? 0;
         if (curRead !== bestRead) return curRead > bestRead ? cur : best;
-        const bestMetric = best.ttftMs ?? best.totalMs;
-        const curMetric = cur.ttftMs ?? cur.totalMs;
-        return curMetric < bestMetric ? cur : best;
+        return turnTtft(cur) < turnTtft(best) ? cur : best;
       });
       const localSys = countTokensForModel(sharedSystem, ctx.model);
       const turn1CacheRead = turn1.usage.cacheReadInputTokens ?? 0;
@@ -115,8 +117,8 @@ export function buildPromptCacheCase(
         turn3.usage.cacheReadInputTokens ?? 0,
       );
       const cacheHitObserved = allTurnsOk && cacheReadTokens > 0;
-      const t1Metric = turn1.ttftMs ?? turn1.totalMs;
-      const bestWarmMetric = bestWarmTurn.ttftMs ?? bestWarmTurn.totalMs;
+      const t1Metric = turnTtft(turn1);
+      const bestWarmMetric = turnTtft(bestWarmTurn);
       const speedupRatio =
         cacheHitObserved &&
         !coldTurnCacheSuspicious &&
@@ -133,21 +135,37 @@ export function buildPromptCacheCase(
         speedupRatio < minSpeedup;
       const cacheAuthentic =
         cacheHitObserved && !fakeCacheSuspected && !coldTurnCacheSuspicious;
-      const warmTotalInput = Math.max(
+      const allTurns = [turn1, turn2, turn3];
+      const totalEffectiveInput = Math.max(
         1,
-        effectiveInputTokens(bestWarmTurn.usage, ctx.protocol) ||
-          localSys.tokens,
+        allTurns.reduce(
+          (sum, t) =>
+            sum +
+            (effectiveInputTokens(t.usage, ctx.protocol) || localSys.tokens),
+          0,
+        ),
       );
-      const cacheSavingsPct = cacheAuthentic
-        ? Math.min(
-            90,
-            Math.round(
-              (Math.min(cacheReadTokens, warmTotalInput) / warmTotalInput) *
-                90 *
-                10,
-            ) / 10,
-          )
-        : 0;
+      const totalReportedRead = allTurns.reduce(
+        (sum, t) => sum + Math.max(0, t.usage.cacheReadInputTokens ?? 0),
+        0,
+      );
+      const totalCacheCreation = allTurns.reduce(
+        (sum, t) => sum + Math.max(0, t.usage.cacheCreationInputTokens ?? 0),
+        0,
+      );
+      const cacheSavingsPct = computeVerifiedCacheSavingsPct(
+        [
+          {
+            model: ctx.model,
+            protocol: ctx.protocol,
+            effectiveInputTokens: totalEffectiveInput,
+            verifiedCacheReadTokens: cacheAuthentic ? totalReportedRead : 0,
+            reportedCacheReadTokens: totalReportedRead,
+            cacheCreationTokens: totalCacheCreation,
+          },
+        ],
+        ctx.pricingContext,
+      );
       const anomalies: string[] = [];
       if (coldTurnCacheSuspicious) {
         anomalies.push(
@@ -231,7 +249,7 @@ export function buildPromptCacheCase(
           .map((t) => t.diagnostic)
           .filter((d): d is NonNullable<typeof d> => Boolean(d)),
         usage: turns.reduce<UsageMetrics>(
-          (acc, r) => mergeUsage(acc, r.usage),
+          (acc, r) => mergeUsage(acc, r.usage, ctx.protocol),
           {},
         ),
         metrics: {
@@ -239,9 +257,7 @@ export function buildPromptCacheCase(
           coldTtftMs: Math.round(t1Metric * 100) / 100,
           warmTtftMs: Math.round(bestWarmMetric * 100) / 100,
           turn1CacheReadTokens: turn1CacheRead,
-          turnTtftMs: turns.map(
-            (t) => Math.round((t.ttftMs ?? t.totalMs) * 100) / 100,
-          ),
+          turnTtftMs: turns.map((t) => Math.round(turnTtft(t) * 100) / 100),
           turnCacheReadTokens: turns.map(
             (t) => t.usage.cacheReadInputTokens ?? 0,
           ),

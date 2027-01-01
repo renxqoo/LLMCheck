@@ -441,6 +441,22 @@ export function trainSequenceDetectorBank(
     return Math.max(1e-6, vecMedian(loo));
   });
 
+  // Union-find merges transitive bridge pairs cleanly without leaving stale group IDs
+  const parent = new Map<string, string>();
+  const findRoot = (id: string): string => {
+    const p = parent.get(id);
+    if (!p || p === id) return id;
+    const root = findRoot(p);
+    parent.set(id, root);
+    return root;
+  };
+  const unionIds = (idA: string, idB: string): void => {
+    const rA = findRoot(idA);
+    const rB = findRoot(idB);
+    if (rA !== rB) parent.set(rB, rA);
+  };
+  const touchedMerged = new Set<string>();
+
   for (let a = 0; a < validDatasets.length; a++) {
     for (let b = a + 1; b < validDatasets.length; b++) {
       const distAB =
@@ -466,24 +482,30 @@ export function trainSequenceDetectorBank(
       if (Math.min(distAB, distBA) < 1.12) {
         const idA = validDatasets[a]!.modelId;
         const idB = validDatasets[b]!.modelId;
-        const existingId = modelToGroup.get(idA) ?? modelToGroup.get(idB);
-        if (existingId) {
-          const grp = mergedGroups.find((g) => g.id === existingId)!;
-          grp.members = Array.from(new Set([...grp.members, idA, idB]));
-          grp.label = `${grp.members.join(" / ")} (merged reference group)`;
-          modelToGroup.set(idA, existingId);
-          modelToGroup.set(idB, existingId);
-        } else {
-          const gid = idA;
-          mergedGroups.push({
-            id: gid,
-            members: [idA, idB],
-            label: `${idA} / ${idB} (merged reference group)`,
-          });
-          modelToGroup.set(idA, gid);
-          modelToGroup.set(idB, gid);
-        }
+        touchedMerged.add(idA);
+        touchedMerged.add(idB);
+        unionIds(idA, idB);
       }
+    }
+  }
+
+  const groupMembersByRoot = new Map<string, string[]>();
+  for (const d of validDatasets) {
+    if (!touchedMerged.has(d.modelId)) continue;
+    const root = findRoot(d.modelId);
+    const list = groupMembersByRoot.get(root) ?? [];
+    list.push(d.modelId);
+    groupMembersByRoot.set(root, list);
+  }
+  for (const [gid, members] of groupMembersByRoot.entries()) {
+    if (members.length < 2) continue;
+    mergedGroups.push({
+      id: gid,
+      members,
+      label: `${members.join(" / ")} (merged reference group)`,
+    });
+    for (const id of members) {
+      modelToGroup.set(id, gid);
     }
   }
 
@@ -499,25 +521,49 @@ export function trainSequenceDetectorBank(
       : {}),
   }));
 
-  // Fit closed-set calibration temperature tau on leave-one-out margin separation
+  // Fit closed-set calibration temperature tau across all responses using LOO positional centroids
   const marginSamples: number[] = [];
   for (let mIdx = 0; mIdx < validDatasets.length; mIdx++) {
-    const sample = perModelFull[mIdx]![0]!;
-    const head = perModelHead[mIdx]![0]!;
-    const hVec = transformPairBlocks(head, headParams);
-    const ldaS = vecZScore(
-      ldaWeights.map((row, i) => vecDot(row, hVec) + ldaBias[i]!),
+    const modelSamples = perModelFull[mIdx]!;
+    const modelHeads = perModelHead[mIdx]!;
+    const posVectors = modelSamples.map((s) =>
+      vecNorm(transformPositionalBlocks(s, posBlockParams)),
     );
-    const posVec = vecNorm(transformPositionalBlocks(sample, posBlockParams));
-    const posS = vecZScore(posCentroids.map((c) => vecDot(posVec, c)));
-    const combined = ldaS.map((v, i) => 0.65 * v + 0.35 * posS[i]!);
-    const ownScore = combined[mIdx]!;
-    let bestOther = Number.NEGATIVE_INFINITY;
-    for (let j = 0; j < combined.length; j++) {
-      if (j !== mIdx && combined[j]! > bestOther) bestOther = combined[j]!;
+    const dim = posVectors[0]?.length ?? 0;
+    const sumPos = new Array<number>(dim).fill(0);
+    for (const pv of posVectors) {
+      for (let d = 0; d < dim; d++) sumPos[d] = sumPos[d]! + pv[d]!;
     }
-    if (Number.isFinite(bestOther)) {
-      marginSamples.push(Math.max(0.1, ownScore - bestOther));
+    const maxEval = Math.min(modelSamples.length, 8);
+    for (let sIdx = 0; sIdx < maxEval; sIdx++) {
+      const head = modelHeads[sIdx]!;
+      const hVec = transformPairBlocks(head, headParams);
+      const ldaS = vecZScore(
+        ldaWeights.map((row, i) => vecDot(row, hVec) + ldaBias[i]!),
+      );
+      const posVec = posVectors[sIdx]!;
+      const looOwnCentroid =
+        posVectors.length > 1
+          ? vecNorm(
+              sumPos.map(
+                (tot, d) => (tot - posVec[d]!) / (posVectors.length - 1),
+              ),
+            )
+          : posCentroids[mIdx]!;
+      const posS = vecZScore(
+        posCentroids.map((c, i) =>
+          vecDot(posVec, i === mIdx ? looOwnCentroid : c),
+        ),
+      );
+      const combined = ldaS.map((v, i) => 0.65 * v + 0.35 * posS[i]!);
+      const ownScore = combined[mIdx]!;
+      let bestOther = Number.NEGATIVE_INFINITY;
+      for (let j = 0; j < combined.length; j++) {
+        if (j !== mIdx && combined[j]! > bestOther) bestOther = combined[j]!;
+      }
+      if (Number.isFinite(bestOther)) {
+        marginSamples.push(Math.max(0.1, ownScore - bestOther));
+      }
     }
   }
   const medMargin = Math.max(0.25, vecMedian(marginSamples));

@@ -1,5 +1,4 @@
 import type {
-  LatencyDistribution,
   LatencyWaterfall,
   ProtocolId,
   UsageMetrics,
@@ -79,30 +78,7 @@ export function p95Defined(
   return percentile(valid, 95);
 }
 
-export function computeLatencyDistribution(
-  samples: readonly number[],
-): LatencyDistribution {
-  const clean = samples
-    .filter((v) => Number.isFinite(v) && v >= 0)
-    .sort((a, b) => a - b);
-  if (clean.length === 0) return { count: 0 };
-
-  const pct = (p: number) => percentile(clean, p);
-  const avg = clean.reduce((s, v) => s + v, 0) / clean.length;
-  const variance = clean.reduce((s, v) => s + (v - avg) ** 2, 0) / clean.length;
-
-  return {
-    count: clean.length,
-    minMs: round(clean[0]!),
-    avgMs: round(avg),
-    p50Ms: pct(50),
-    p90Ms: pct(90),
-    p95Ms: pct(95),
-    p99Ms: pct(99),
-    maxMs: round(clean[clean.length - 1]!),
-    stddevMs: round(Math.sqrt(variance)),
-  };
-}
+export { computeLatencyDistribution } from "@llmcheck/spec";
 
 export function isSuccessfulWire(w: WireExchange): boolean {
   return (

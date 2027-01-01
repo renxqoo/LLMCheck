@@ -56,6 +56,7 @@ export interface MonitorServiceOptions {
     | "getMonitorById"
     | "listMonitors"
     | "deleteMonitor"
+    | "updateMonitorBaseline"
     | "recordMonitorTick"
     | "getRecentTicks"
     | "getMonitorHeatmap"
@@ -77,6 +78,8 @@ interface FullBloodDriftEvaluation {
   readonly ewmaScore: number;
   readonly cusumNeg: number;
   readonly driftDetected: boolean;
+  readonly nextBaselineMean?: number;
+  readonly nextBaselineSampleCount?: number;
 }
 
 function buildMonitorTickPlan(
@@ -149,7 +152,7 @@ function buildMonitorTickPlan(
   };
 }
 
-function evaluateFullBloodDrift(
+export function evaluateFullBloodDrift(
   monitor: MonitorRecord,
   fpReport: FingerprintReport,
   historyDesc: readonly MonitorTick[],
@@ -179,8 +182,8 @@ function evaluateFullBloodDrift(
     Math.max(0, monitor.driftAlertThreshold ?? DRIFT_DEFAULT_THRESHOLD),
   );
 
-  // Compute baseline strictly from non-drifted healthy ticks above driftThreshold,
-  // never inflating above 100 or above observed healthy ticks.
+  // Anchor baseline strictly on persisted healthy baseline (immune to 28+ drifted tick rollover),
+  // bootstrapping from early non-drifted healthy ticks for legacy monitors.
   const healthyWindow = historyAscTicks
     .filter(
       (t) =>
@@ -191,8 +194,15 @@ function evaluateFullBloodDrift(
     .slice(0, DRIFT_HEALTHY_WINDOW_SIZE)
     .map((t) => t.fullBloodScore!);
 
-  const baselineMean =
-    healthyWindow.length >= DRIFT_MIN_HEALTHY_SAMPLES
+  const persistedCount = monitor.baselineSampleCount ?? 0;
+  const hasPersistedAnchor =
+    monitor.baselineFullBloodMean !== undefined &&
+    Number.isFinite(monitor.baselineFullBloodMean) &&
+    persistedCount >= DRIFT_MIN_HEALTHY_SAMPLES;
+
+  const baselineMean = hasPersistedAnchor
+    ? Math.min(100, Math.max(driftThreshold, monitor.baselineFullBloodMean!))
+    : healthyWindow.length >= DRIFT_MIN_HEALTHY_SAMPLES
       ? Math.min(
           100,
           Math.max(
@@ -217,6 +227,38 @@ function evaluateFullBloodDrift(
     fullBloodScore < driftThreshold ||
     fpReport.verdict === "confirmed_tampered_or_substituted";
 
+  // Persist/refine the healthy anchor baseline ONLY on non-drifted healthy ticks up to DRIFT_HEALTHY_WINDOW_SIZE.
+  let nextBaselineMean: number | undefined;
+  let nextBaselineSampleCount: number | undefined;
+  if (!driftDetected && fullBloodScore >= driftThreshold) {
+    if (persistedCount === 0 && healthyWindow.length > 0) {
+      const combined = [...healthyWindow, fullBloodScore].slice(
+        0,
+        DRIFT_HEALTHY_WINDOW_SIZE,
+      );
+      nextBaselineSampleCount = combined.length;
+      nextBaselineMean =
+        Math.round(
+          (combined.reduce((a, b) => a + b, 0) / combined.length) * 100,
+        ) / 100;
+    } else if (persistedCount < DRIFT_HEALTHY_WINDOW_SIZE) {
+      const prevSum =
+        (monitor.baselineFullBloodMean ?? 0) * Math.max(0, persistedCount);
+      nextBaselineSampleCount = persistedCount + 1;
+      nextBaselineMean =
+        Math.round(
+          ((prevSum + fullBloodScore) / nextBaselineSampleCount) * 100,
+        ) / 100;
+    }
+  } else if (
+    !hasPersistedAnchor &&
+    healthyWindow.length >= DRIFT_MIN_HEALTHY_SAMPLES
+  ) {
+    // Lock in existing healthy window before prolonged drift pushes it out of the 29-tick ring
+    nextBaselineSampleCount = healthyWindow.length;
+    nextBaselineMean = Math.round(baselineMean * 100) / 100;
+  }
+
   return {
     fullBloodScore,
     fingerprintJsd,
@@ -224,6 +266,8 @@ function evaluateFullBloodDrift(
     ewmaScore: cusum.currentEwma,
     cusumNeg: cusum.currentCusumNeg,
     driftDetected,
+    nextBaselineMean,
+    nextBaselineSampleCount,
   };
 }
 
@@ -374,9 +418,15 @@ export class MonitorService {
         return null;
       }
       const detail = this.store.getRunDetail(summary.id);
-      const firstTtft = detail?.cases.find(
-        (c) => c.ttftMs !== undefined,
-      )?.ttftMs;
+      const firstCaseWithTtft = detail?.cases.find(
+        (c) => (c.ttftMs ?? c.waterfall?.ttftMs) !== undefined,
+      );
+      const representativeTtft =
+        detail?.ttftDistribution?.p50Ms ??
+        detail?.ttftDistribution?.avgMs ??
+        (firstCaseWithTtft
+          ? (firstCaseWithTtft.ttftMs ?? firstCaseWithTtft.waterfall?.ttftMs)
+          : undefined);
       const decodeTps = detail?.economics?.avgDecodeTps;
       const fpReport = detail?.fingerprintReports.find(
         (report) =>
@@ -392,6 +442,16 @@ export class MonitorService {
               this.store.getRecentTicks(monitor.id, DRIFT_HISTORY_LIMIT),
             )
           : undefined;
+      if (
+        drift?.nextBaselineMean !== undefined &&
+        drift.nextBaselineSampleCount !== undefined
+      ) {
+        this.store.updateMonitorBaseline?.(
+          monitor.id,
+          drift.nextBaselineMean,
+          drift.nextBaselineSampleCount,
+        );
+      }
 
       const missingDrift = isFullBloodMode && !drift;
       const available =
@@ -401,13 +461,25 @@ export class MonitorService {
           ? summary.evaluation.verdict !== "fail"
           : isFullBloodMode || summary.caseFailed === 0);
 
+      const caseDurations = (detail?.cases ?? [])
+        .map((c) => c.durationMs)
+        .filter((d): d is number => Number.isFinite(d) && d > 0);
+      const representativeLatencyMs =
+        caseDurations.length > 0
+          ? Math.round(
+              (caseDurations.reduce((a, b) => a + b, 0) /
+                caseDurations.length) *
+                100,
+            ) / 100
+          : Math.round((performance.now() - started) * 100) / 100;
+
       const tick: MonitorTick = {
         id: `tick_${randomUUID().slice(0, 10)}`,
         monitorId: monitor.id,
         runId: summary.id,
         available,
-        ttftMs: firstTtft,
-        latencyMs: Math.round((performance.now() - started) * 100) / 100,
+        ttftMs: representativeTtft,
+        latencyMs: representativeLatencyMs,
         score: summary.evaluation?.customScore ?? summary.scorecard.overall,
         fullBloodScore: drift?.fullBloodScore,
         fingerprintJsd: drift?.fingerprintJsd,

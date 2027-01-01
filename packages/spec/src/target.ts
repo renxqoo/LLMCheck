@@ -4,6 +4,7 @@ import {
   HttpUrlSchema,
   ProtocolIdSchema,
 } from "./protocols.ts";
+import { PricingConfigSchema } from "./pricing.ts";
 
 const TargetConnectionFields = z.object({
   targetName: z.string().min(1).optional(),
@@ -48,6 +49,7 @@ export const TargetCreateInputSchema = z.object({
   defaultModel: z.string().min(1).optional(),
   headers: z.record(z.string(), z.string()).optional(),
   queryParams: z.record(z.string(), z.string()).optional(),
+  pricing: PricingConfigSchema.optional(),
   notes: z.string().max(500).optional(),
 });
 export type TargetCreateInput = z.infer<typeof TargetCreateInputSchema>;
@@ -83,6 +85,7 @@ export const TargetRecordSchema = z.object({
   defaultModel: z.string().optional(),
   headers: z.record(z.string(), z.string()).default({}),
   queryParams: z.record(z.string(), z.string()).default({}),
+  pricing: PricingConfigSchema.optional(),
   notes: z.string().optional(),
   createdAt: z.string(),
   updatedAt: z.string(),

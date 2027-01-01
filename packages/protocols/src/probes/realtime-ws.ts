@@ -24,6 +24,7 @@ export type RealtimeProbeResult = {
 interface RealtimeSessionController {
   send(payload: Record<string, unknown>): void;
   recordEvent(eventType: string): void;
+  markPromptSent(): void;
   markModelResponse(): void;
   hasModelResponse(): boolean;
   hasEvent(eventType: string): boolean;
@@ -76,6 +77,7 @@ function runRealtimeWebSocketLifecycle(
     let settled = false;
     let connected = false;
     let receivedModelResponse = false;
+    let promptSentAtMs: number | undefined;
     let ttftMs: number | undefined;
     const timerRef: { id?: ReturnType<typeof setTimeout> } = {};
     let ws: WebSocket | undefined;
@@ -129,7 +131,19 @@ function runRealtimeWebSocketLifecycle(
     const ctrl: RealtimeSessionController = {
       send: (payload) => ws?.send(JSON.stringify(payload)),
       recordEvent: (eventType) => eventTypes.push(eventType),
+      markPromptSent: () => {
+        if (promptSentAtMs === undefined) {
+          promptSentAtMs = performance.now();
+        }
+      },
       markModelResponse: () => {
+        if (ttftMs === undefined) {
+          ttftMs =
+            Math.round(
+              Math.max(0, performance.now() - (promptSentAtMs ?? started)) *
+                100,
+            ) / 100;
+        }
         receivedModelResponse = true;
       },
       hasModelResponse: () => receivedModelResponse,
@@ -144,7 +158,6 @@ function runRealtimeWebSocketLifecycle(
     });
 
     ws.addEventListener("message", async (event) => {
-      if (ttftMs === undefined) ttftMs = performance.now() - started;
       const rawPayload = await decodeWsPayload(event.data);
       const parsed = parseJsonObject(rawPayload);
       if (!parsed) {
@@ -208,6 +221,7 @@ export function runGeminiLiveSession(
         }
         if ("setupComplete" in parsed) {
           ctrl.recordEvent("setupComplete");
+          ctrl.markPromptSent();
           ctrl.send({
             clientContent: {
               turns: [{ role: "user", parts: [{ text: "Say OK" }] }],
@@ -258,6 +272,7 @@ export function runOpenAiRealtimeSession(
           audio: pcmFrame,
         });
         ctrl.send({ type: "input_audio_buffer.commit" });
+        ctrl.markPromptSent();
         ctrl.send({
           type: "response.create",
           response: { instructions: "Say OK" },
@@ -275,7 +290,15 @@ export function runOpenAiRealtimeSession(
           ctrl.finish(errMsg);
           return;
         }
-        if (t.startsWith("response.")) {
+        // Only timestamp model response on actual content/terminal events (not `response.created` control ack)
+        if (
+          t === "response.text.delta" ||
+          t === "response.audio.delta" ||
+          t === "response.audio_transcript.delta" ||
+          t === "response.content_part.added" ||
+          t === "response.output_item.done" ||
+          t === "response.done"
+        ) {
           ctrl.markModelResponse();
         }
         if (t === "response.audio.delta" && !ctrl.hasEvent("barge_in_sent")) {

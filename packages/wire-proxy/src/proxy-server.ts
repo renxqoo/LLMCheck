@@ -21,6 +21,8 @@ export interface ProxyRouteConfig {
   readonly rewriteRequestBody?: RequestBodyRewriter;
   /** Maximum byte size buffered for non-SSE HTTP responses (defaults to 128 MiB). */
   readonly maxResponseBytes?: number;
+  /** Optional SSE stall threshold in milliseconds aligned with active rubric `maxStallMs`. */
+  readonly stallThresholdMs?: number;
   readonly signal?: AbortSignal;
   readonly runId: string;
   readonly caseId: string;

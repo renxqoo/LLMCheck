@@ -65,6 +65,12 @@ export const runInputSchema = z.object({
   suites: z.string().optional().describe("Comma-separated suites override"),
   concurrency: z.number().int().min(1).max(20).optional(),
   maxBudgetUsd: z.number().positive().optional(),
+  priceMultiplier: z
+    .number()
+    .positive()
+    .max(1000)
+    .optional()
+    .describe("Pricing multiplier override for this run (e.g. 0.5 or 1.5)"),
   maxTokens: z
     .number()
     .int()
@@ -167,6 +173,9 @@ export function toRunRequest(
               : {}),
           }
         : undefined,
+    ...(input.priceMultiplier !== undefined
+      ? { pricing: { multiplier: input.priceMultiplier } }
+      : {}),
     modelParams:
       input.temperature !== undefined || input.maxOutputTokens !== undefined
         ? { temperature: input.temperature, maxTokens: input.maxOutputTokens }

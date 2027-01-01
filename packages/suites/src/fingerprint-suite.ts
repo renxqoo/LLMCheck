@@ -1,5 +1,5 @@
-import { mergeUsage } from "@llmcheck/protocols";
-import type { AssertionResult, ProtocolId, UsageMetrics } from "@llmcheck/spec";
+import { mergeUsage, type UsageMetrics } from "@llmcheck/spec";
+import type { AssertionResult, ProtocolId } from "@llmcheck/spec";
 import { runFingerprintForensics } from "@llmcheck/fingerprint";
 import {
   deriveStatusFromAssertions,
@@ -54,7 +54,7 @@ export function buildFingerprintSuiteCases(params: {
           dataDir: ctx.dataDir,
           signal: ctx.signal,
           onUsage: (u) => {
-            totalUsage = mergeUsage(totalUsage, u);
+            totalUsage = mergeUsage(totalUsage, u, ctx.protocol);
             ctx.recordUsage?.(ctx.model, u);
           },
           onLayerProgress: ({ stepIndex, evidence, durationMs }) => {
@@ -135,7 +135,7 @@ export function buildFingerprintSuiteCases(params: {
           status: deriveStatusFromAssertions(assertions),
           ruleId: "LC-FP-001",
           assertions,
-          usage: (totalUsage.totalTokens ?? 0) > 0 ? totalUsage : undefined,
+          usage: Object.keys(totalUsage).length > 0 ? totalUsage : undefined,
           fingerprintReport: report,
           metrics: {
             verdict: report.verdict,

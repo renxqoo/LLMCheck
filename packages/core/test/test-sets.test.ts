@@ -1245,7 +1245,97 @@ definition:
         .success,
     ).toBe(true);
 
-    // Engine regressions: examples/custom-testset-bar.yaml import, clone reserved names,
+    // 7e. all_hard_pass with 0 summary rules fails when cases fail and passes when cases pass
+    const compareTpl = BUILTIN_TEST_SET_TEMPLATES.find(
+      (t) => t.name === "tpl-param-matrix-compare",
+    )!;
+    const makeEvalCase = (status: "passed" | "failed") => ({
+      id: `c_${status}`,
+      runId: "r1",
+      seq: 1,
+      suiteId: "scenario" as const,
+      caseId: "scenario.openai-chat.raw.reasoning-compare.json",
+      title: "Compare",
+      protocol: "openai-chat" as const,
+      driver: "raw" as const,
+      model: "gpt-5",
+      status,
+      severity: status === "failed" ? ("error" as const) : ("info" as const),
+      attempts: 1,
+      durationMs: 10,
+      assertions: [],
+      diagnostics: [],
+      metrics: {},
+      wireIds: [],
+      createdAt: new Date().toISOString(),
+    });
+    const dummyScorecard = {
+      overall: 0,
+      grade: "F" as const,
+      stability: {
+        score: 0,
+        testedCount: 1,
+        passedCount: 0,
+        highlights: [],
+      },
+      protocolCompliance: {
+        score: 0,
+        testedCount: 0,
+        passedCount: 0,
+        highlights: [],
+      },
+      billingIntegrity: {
+        score: 0,
+        testedCount: 0,
+        passedCount: 0,
+        highlights: [],
+      },
+      modelAuthenticity: {
+        score: 0,
+        testedCount: 0,
+        passedCount: 0,
+        highlights: [],
+      },
+    };
+    const emptySummaryMetrics = {
+      economics: {
+        totalEstimatedCostUsd: 0,
+        targetCostUsd: 0,
+        validOutputTokens: 0,
+      },
+      errorBreakdown: {},
+    };
+    const failedEval = evaluateTestSetStandard({
+      snapshot: {
+        id: compareTpl.id,
+        name: compareTpl.name,
+        title: compareTpl.title,
+        version: compareTpl.version,
+        definition: compareTpl.definition,
+      },
+      cases: [makeEvalCase("failed")],
+      summaryMetrics: emptySummaryMetrics,
+      scorecard: dummyScorecard,
+      fingerprintReports: [],
+    });
+    expect(failedEval.verdict).toBe("fail");
+
+    const passedEval = evaluateTestSetStandard({
+      snapshot: {
+        id: compareTpl.id,
+        name: compareTpl.name,
+        title: compareTpl.title,
+        version: compareTpl.version,
+        definition: compareTpl.definition,
+      },
+      cases: [makeEvalCase("passed")],
+      summaryMetrics: emptySummaryMetrics,
+      scorecard: { ...dummyScorecard, overall: 100, grade: "A" },
+      fingerprintReports: [],
+    });
+    expect(passedEval.verdict).toBe("pass");
+
+    // 7f. Engine regressions: examples/custom-testset-bar.yaml import, clone reserved names,
     //     pre-parsed RunPlanInput inheritance, aiReview without explicit rule, toolChoice=required,
     //     missingPolicy="warn" on hard_fail case rule, prompt-cache 3-turn hitRatePct >= 40,
     //     non-adaptive Anthropic thinking in tpl-param-matrix-compare, and standalone HTML evaluation rendering
@@ -1885,7 +1975,11 @@ describe("TestSet evaluation regressions", () => {
   )!;
   const defaults = {
     summaryMetrics: {
-      economics: { totalEstimatedCostUsd: 0, validOutputTokens: 0 },
+      economics: {
+        totalEstimatedCostUsd: 0,
+        targetCostUsd: 0,
+        validOutputTokens: 0,
+      },
       errorBreakdown: {},
     },
     scorecard: emptyScorecard(),

@@ -45,6 +45,11 @@ export function AddTargetCard({
   const [authScheme, setAuthScheme] = useState<AuthScheme | "" | "keep">(
     isEditing ? "keep" : "",
   );
+  const [priceMultiplier, setPriceMultiplier] = useState(
+    editingTarget?.pricing?.multiplier !== undefined
+      ? String(editingTarget.pricing.multiplier)
+      : "",
+  );
   const [queryParamsText, setQueryParamsText] = useState("");
   const [replaceQuery, setReplaceQuery] = useState(false);
   const [notes, setNotes] = useState(editingTarget?.notes ?? "");
@@ -74,8 +79,34 @@ export function AddTargetCard({
           );
         queryParams[key] = pair.slice(idx + 1).trim();
       }
+      let parsedMultiplier: number | undefined;
+      if (priceMultiplier.trim()) {
+        const num = Number(priceMultiplier.trim());
+        if (!Number.isFinite(num) || num <= 0 || num > 1000) {
+          onError(
+            t(
+              "定价倍率必须为 (0, 1000] 之间的正数。",
+              "Price multiplier must be a positive number up to 1000.",
+            ),
+          );
+          return;
+        }
+        parsedMultiplier = num;
+      }
+      const pricing =
+        parsedMultiplier !== undefined
+          ? {
+              ...(editingTarget?.pricing?.models
+                ? { models: editingTarget.pricing.models }
+                : {}),
+              multiplier: parsedMultiplier,
+            }
+          : editingTarget?.pricing?.models
+            ? { models: editingTarget.pricing.models }
+            : undefined;
       const options = {
         protocols,
+        pricing: pricing ?? (editingTarget?.pricing ? {} : undefined),
         authOverrides:
           authScheme === "keep"
             ? undefined
@@ -326,6 +357,19 @@ export function AddTargetCard({
               placeholder="claude-opus-4-6"
               value={defaultModel}
               onChange={(e) => setDefaultModel(e.target.value)}
+            />
+          </label>
+          <label className="field">
+            {t("定价倍率（相对官价）", "Price Multiplier")}
+            <input
+              type="number"
+              min="0.01"
+              max="1000"
+              step="0.05"
+              className="mono"
+              placeholder="1.0"
+              value={priceMultiplier}
+              onChange={(e) => setPriceMultiplier(e.target.value)}
             />
           </label>
           <label className="field">

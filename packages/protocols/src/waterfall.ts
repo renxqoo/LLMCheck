@@ -1,15 +1,16 @@
-import type {
-  LatencyWaterfall,
-  ProtocolId,
-  UsageMetrics,
-  WireSseFrame,
+import {
+  computeLatencyDistribution,
+  effectiveInputTokens,
+  effectiveOutputTokens,
+  type LatencyWaterfall,
+  type ProtocolId,
+  type UsageMetrics,
+  type WireSseFrame,
 } from "@llmcheck/spec";
 import { getProtocolAdapter } from "./adapters/registry.ts";
 import { parseJsonObject } from "./json.ts";
-import {
-  effectiveOutputTokens,
-  effectiveInputTokens,
-} from "./usage/accounting.ts";
+
+export { computeLatencyDistribution };
 
 function round2(v: number): number {
   return Math.round(v * 100) / 100;
@@ -172,7 +173,9 @@ export function computeLatencyWaterfall(params: {
   const earliestToken =
     ttfrMs !== undefined && ttfcMs !== undefined
       ? Math.min(ttfrMs, ttfcMs)
-      : (ttfrMs ?? ttfcMs ?? clampStageMs(params.ttftMs));
+      : (ttfrMs ??
+        ttfcMs ??
+        (!hasFrames ? clampStageMs(params.ttftMs) : undefined));
   const ttftMs =
     earliestToken !== undefined
       ? round2(Math.min(totalMs, Math.max(floorMs, earliestToken)))
@@ -199,26 +202,46 @@ export function computeLatencyWaterfall(params: {
       : 0;
   const inTokens = effectiveInputTokens(params.usage, params.protocol);
 
-  // When thinking duration is separated from decode duration, use visible output tokens for decode TPS
-  const visibleDecodeTokens =
-    thinkingDurationMs !== undefined &&
-    reasoningTokens > 0 &&
-    outTokens > reasoningTokens
-      ? outTokens - reasoningTokens
-      : outTokens;
-
-  // Only compute streaming decodeTps / tpotMs when there is a genuine multi-frame streaming
-  // decode window (>= 2 frames in the measured decode phase and >= 5ms elapsed after decodeStart).
-  const decodePhaseFrames =
+  // Align decode throughput tokens & window to prevent 10x-50x inflation on reasoning models:
+  // 1. When reasoningTokens is explicitly reported alongside visible output (whether thinking
+  //    frames were streamed like Gemini/DeepSeek OR opaque like OpenAI o1/o3/gpt-5), measure
+  //    visible-only decode tokens (outTokens - reasoningTokens) over post-thinking decodeDurationMs.
+  // 2. When thinking frames were streamed (thinkingDurationMs !== undefined) but the provider
+  //    omits reasoningTokens (e.g. Anthropic extended thinking bundling thinking in output_tokens),
+  //    never divide combined thinking+visible tokens by post-thinking decodeDurationMs; measure
+  //    combined generation throughput over totalMs - ttfrMs across all content frames instead.
+  let decodeMetricTokens = outTokens;
+  let decodeMetricWindowMs = rawDecodeDurationMs;
+  let decodeMetricFrames =
     thinkingDurationMs !== undefined
       ? stage.visibleFrames
       : stage.contentFrames;
+
+  if (ttfcMs !== undefined && reasoningTokens > 0) {
+    if (outTokens > reasoningTokens) {
+      decodeMetricTokens = outTokens - reasoningTokens;
+      decodeMetricFrames = stage.visibleFrames;
+      decodeMetricWindowMs = rawDecodeDurationMs;
+    } else {
+      decodeMetricTokens = 0;
+    }
+  } else if (thinkingDurationMs !== undefined && ttfrMs !== undefined) {
+    decodeMetricTokens = outTokens;
+    decodeMetricFrames = stage.contentFrames;
+    decodeMetricWindowMs = Math.max(0, totalMs - ttfrMs);
+  }
+
+  // Only compute streaming decodeTps / tpotMs when there is a genuine multi-frame streaming
+  // decode window (>= 2 frames in the measured decode phase and >= 5ms elapsed).
   const hasMeasurableDecode =
-    hasFrames && decodePhaseFrames >= 2 && rawDecodeDurationMs >= 5;
+    hasFrames && decodeMetricFrames >= 2 && decodeMetricWindowMs >= 5;
+  const clampedDecodeMetricMs = round2(
+    Math.min(totalMs, Math.max(0.01, decodeMetricWindowMs)),
+  );
 
   const decodeTps =
-    hasMeasurableDecode && visibleDecodeTokens > 0
-      ? round2(visibleDecodeTokens / (decodeDurationMs / 1000))
+    hasMeasurableDecode && decodeMetricTokens > 0
+      ? round2(decodeMetricTokens / (clampedDecodeMetricMs / 1000))
       : undefined;
   const e2eTps =
     outTokens > 0 ? round2(outTokens / (totalMs / 1000)) : undefined;
@@ -227,8 +250,8 @@ export function computeLatencyWaterfall(params: {
       ? round2(inTokens / (ttftMs / 1000))
       : undefined;
   const tpotMs =
-    hasMeasurableDecode && visibleDecodeTokens > 1
-      ? round2(decodeDurationMs / (visibleDecodeTokens - 1))
+    hasMeasurableDecode && decodeMetricTokens > 0
+      ? round2(clampedDecodeMetricMs / decodeMetricTokens)
       : undefined;
 
   const frameCount = hasFrames

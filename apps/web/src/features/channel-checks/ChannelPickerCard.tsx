@@ -236,7 +236,7 @@ export function ChannelPickerCard({
         />
       </label>
 
-      <div className="inset-grid mt-md">
+      <div className="inset-grid" style={{ marginTop: "auto", paddingTop: 16 }}>
         <InsetTile
           label={t("已就绪渠道", "Ready Channels")}
           value={effectiveReadyChannels}

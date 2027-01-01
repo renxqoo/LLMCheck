@@ -4,6 +4,7 @@ import {
   assistantMessage,
   diagnoseResponseIssue,
   effectiveInputTokens,
+  effectiveOutputTokens,
   estimateTokensLocal,
   mergeUsage,
   streamFailure,
@@ -152,19 +153,18 @@ export function buildScenarioCases(
     const hasAiReview = Boolean(
       item.aiReview && item.aiReview.enabled !== false,
     );
-    const totalSteps = item.calls.length + 1 + (hasAiReview ? 1 : 0);
+    const candidateSteps = item.calls.length + 1;
+    const totalSteps = candidateSteps + (hasAiReview ? 1 : 0);
     const promptPreviewText =
       (item.system ?? "") +
       (item.prompt ?? "") +
       JSON.stringify(item.messages ?? []);
-    const estimatedInputTokens =
-      totalSteps *
-      estimateTokensLocal(
-        promptPreviewText +
-          JSON.stringify(item.useTools ? options.tools : []) +
-          JSON.stringify(item.calls),
-      );
-
+    const basePromptTokens = estimateTokensLocal(
+      promptPreviewText +
+        JSON.stringify(item.useTools ? options.tools : []) +
+        JSON.stringify(item.calls),
+      model,
+    );
     const variants = expandCaseVariants(item, extras.defaultMatrix);
     const judgeRef =
       item.aiReview && item.aiReview.enabled !== false
@@ -190,9 +190,20 @@ export function buildScenarioCases(
         const maxTokens =
           requested ??
           (thinkingBudget === undefined ? 768 : thinkingBudget + 512);
-        const estimatedOutputTokens =
-          maxTokens * (item.calls.length + 1) +
-          (hasAiReview ? (judgeRef?.maxTokens ?? 512) : 0);
+        const estimatedInputTokens = candidateSteps * basePromptTokens;
+        const estimatedOutputTokens = candidateSteps * maxTokens;
+        const estimatedJudge = hasAiReview
+          ? {
+              model: judgeRef?.model,
+              mode:
+                judgeRef?.mode ?? (judgeRef?.targetName ? "target" : "self"),
+              targetName: judgeRef?.targetName,
+              protocol: judgeRef?.protocol,
+              inputTokens: basePromptTokens + maxTokens + 300,
+              outputTokens: judgeRef?.maxTokens ?? 512,
+            }
+          : undefined;
+
         cases.push({
           suiteId: "scenario",
           scenarioId: item.id,
@@ -207,6 +218,7 @@ export function buildScenarioCases(
           totalSteps,
           estimatedTokens: estimatedInputTokens + estimatedOutputTokens,
           estimatedOutputTokens,
+          estimatedJudge,
           maxOutputTokens: maxTokens,
           required: item.required,
           weight: item.weight,
@@ -384,7 +396,10 @@ async function executeTurn(
   let response: NormalizedResponse;
   let failure: string | undefined;
   try {
-    response = await driver.executePrompt({ ...ctx, signal }, request);
+    response = await driver.executePrompt(
+      { ...ctx, stallThresholdMs: ctx.rubric.thresholds.maxStallMs, signal },
+      request,
+    );
     if (
       request.stream &&
       response.ok &&
@@ -571,10 +586,20 @@ async function runScenario(
           : "Response completed");
     const durationMs = Math.round(response.totalMs);
     totalLatencyMs += durationMs;
-    usage = mergeUsage(usage, response.usage);
+    usage = mergeUsage(usage, response.usage, ctx.protocol);
     if (index === 0) {
       waterfall = response.waterfall;
       ttftMs = waterfall?.ttftMs ?? response.ttftMs;
+    } else if (
+      waterfall &&
+      waterfall.decodeTps === undefined &&
+      response.waterfall?.decodeTps !== undefined
+    ) {
+      waterfall = {
+        ...waterfall,
+        decodeTps: response.waterfall.decodeTps,
+        tpotMs: response.waterfall.tpotMs,
+      };
     }
     finalResponseText = response.text;
     if (response.thinkingText?.trim()) {
@@ -785,7 +810,10 @@ async function runScenario(
       usage.cacheCreationInputTokens !== undefined
         ? effectiveInputTokens(usage, ctx.protocol)
         : undefined,
-    "tokens.output": usage.outputTokens,
+    "tokens.output":
+      usage.outputTokens !== undefined || usage.reasoningTokens !== undefined
+        ? effectiveOutputTokens(usage, ctx.protocol)
+        : undefined,
     "tokens.reasoning": usage.reasoningTokens,
     "tokens.cacheRead": usage.cacheReadInputTokens,
     stepsExecuted: reasoningTokensByTurn.length,

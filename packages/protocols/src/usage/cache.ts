@@ -1,12 +1,8 @@
-import type { CaseResult } from "@llmcheck/spec";
+import { isFakeCacheAnomalies, type CaseResult } from "@llmcheck/spec";
 import { effectiveInputTokens } from "./accounting.ts";
 
 export function hasFakeCache(c: Pick<CaseResult, "usageAudit">): boolean {
-  return (
-    c.usageAudit?.anomalies?.some((a) =>
-      /(?:fake|fabricated).*cache/i.test(a),
-    ) ?? false
-  );
+  return isFakeCacheAnomalies(c.usageAudit?.anomalies);
 }
 
 /** Preserve raw reads for inspection. Only credible reads contribute to savings. */
@@ -49,6 +45,7 @@ export function summarizeCache(cases: readonly CaseResult[], billedInput = 0) {
   return {
     input,
     read,
+    verified,
     created,
     suspicious,
     hitRatePct,

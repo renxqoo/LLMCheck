@@ -403,6 +403,15 @@ export function renderShareCardCanvas(
   if (hasCaseBar && data.caseBreakdown) {
     const cb = data.caseBreakdown;
     const denom = Math.max(1, cb.total);
+    const skipped = Math.max(
+      0,
+      cb.total - cb.passed - cb.warned - cb.flaky - cb.failed,
+    );
+    const actionable = Math.max(0, cb.total - skipped);
+    const passRatePct =
+      actionable > 0
+        ? Math.round(((cb.passed + cb.flaky) / actionable) * 100)
+        : 0;
     ctx.fillStyle = palette.muted;
     ctx.font = `600 11.5px ${sans}`;
     ctx.fillText(options.caseBarLabel, 52, cursorY + 8);
@@ -410,7 +419,7 @@ export function renderShareCardCanvas(
     ctx.fillStyle = palette.ink;
     ctx.font = `700 12px ${mono}`;
     ctx.fillText(
-      `${Math.round((cb.passed / denom) * 100)}% (${cb.passed}/${cb.total})`,
+      `${passRatePct}% (${cb.passed + cb.flaky}/${actionable > 0 ? actionable : cb.total})`,
       width - 52,
       cursorY + 8,
     );

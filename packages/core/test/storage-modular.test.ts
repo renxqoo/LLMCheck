@@ -180,6 +180,43 @@ describe("modular storage layer & test-fixtures integration", () => {
     });
   });
 
+  test("merges both v5 schemas and upstream v6 without overwriting existing monitor or pricing settings", () => {
+    for (const schema of ["local-v5", "upstream-v5", "upstream-v6"]) {
+      const db = new Database(":memory:");
+      try {
+        const local = schema === "local-v5";
+        const baseline = schema === "upstream-v6";
+        db.exec(`
+          CREATE TABLE targets (id INTEGER${local ? "" : ", pricing_json TEXT"});
+          CREATE TABLE monitors (id INTEGER${local ? ", concurrency INTEGER" : ""}
+            ${baseline ? ", baseline_full_blood_mean REAL, baseline_sample_count INTEGER" : ""});
+          INSERT INTO targets VALUES (1${local ? "" : `, '{"multiplier":3}'`});
+          INSERT INTO monitors VALUES (1${local ? ", 4" : baseline ? ", 85, 8" : ""});
+          INSERT INTO monitors (id) VALUES (2);
+          PRAGMA user_version = ${baseline ? 6 : 5};
+        `);
+        expect(migrateSqliteDatabase(db).currentVersion).toBe(SCHEMA_VERSION);
+        expect(db.query("SELECT pricing_json FROM targets").get()).toEqual({
+          pricing_json: local ? null : '{"multiplier":3}',
+        });
+        expect(db.query("SELECT * FROM monitors WHERE id = 1").get()).toEqual({
+          id: 1,
+          concurrency: local ? 4 : 2,
+          baseline_full_blood_mean: baseline ? 85 : null,
+          baseline_sample_count: baseline ? 8 : 0,
+        });
+        expect(
+          db.query("SELECT concurrency FROM monitors WHERE id = 2").get(),
+        ).toEqual({
+          concurrency: local ? null : 2,
+        });
+        expect(migrateSqliteDatabase(db).migrated).toBe(false);
+      } finally {
+        db.close();
+      }
+    }
+  });
+
   test("upgrades a legacy database, preserves existing monitor concurrency and skips re-migration on reopen", () => {
     withTempDir((dir) => {
       const dbPath = join(dir, "legacy-v0.db");
@@ -269,10 +306,11 @@ describe("modular storage layer & test-fixtures integration", () => {
         store.close();
       }
 
+      // Inspect raw DB to confirm latest schema version, new columns, index, and idempotent skip
       const verifyDb = new Database(dbPath);
       try {
         expect(getSchemaVersion(verifyDb)).toBe(SCHEMA_VERSION);
-        expect(SCHEMA_VERSION).toBe(5);
+        expect(SCHEMA_VERSION).toBe(7);
 
         const tables = (
           verifyDb
@@ -280,6 +318,13 @@ describe("modular storage layer & test-fixtures integration", () => {
             .all() as Array<{ name: string }>
         ).map((t) => t.name);
         expect(tables).toContain("test_sets");
+
+        const targetCols = (
+          verifyDb.query("PRAGMA table_info(targets)").all() as Array<{
+            name: string;
+          }>
+        ).map((c) => c.name);
+        expect(targetCols).toContain("pricing_json");
 
         const wireCols = (
           verifyDb.query("PRAGMA table_info(wire_exchanges)").all() as Array<{

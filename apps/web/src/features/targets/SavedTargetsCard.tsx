@@ -159,6 +159,12 @@ export function SavedTargetsCard({
               {target.defaultModel && (
                 <span className="pill mono text-xs">{target.defaultModel}</span>
               )}
+              {target.pricing?.multiplier !== undefined &&
+                target.pricing.multiplier !== 1 && (
+                  <span className="pill mono text-xs">
+                    {target.pricing.multiplier}x
+                  </span>
+                )}
             </div>
 
             {target.notes && (
@@ -166,30 +172,27 @@ export function SavedTargetsCard({
             )}
 
             <div className="relay-asset-metrics">
-              <div className="inset-tile" style={{ padding: "8px 10px" }}>
+              <div className="inset-tile">
                 <div className="inset-tile-label">
                   {t("历史体检", "Audits")}
                 </div>
-                <div className="inset-tile-value inset-tile-value-sm mono">
+                <div className="inset-tile-value mono">
                   {stats?.totalRuns ?? 0}
                 </div>
               </div>
-              <div className="inset-tile" style={{ padding: "8px 10px" }}>
+              <div className="inset-tile">
                 <div className="inset-tile-label">
                   {t("最近通过", "Last Pass")}
                 </div>
-                <div className="inset-tile-value inset-tile-value-sm mono">
+                <div className="inset-tile-value mono">
                   {lastRun ? `${lastRun.casePassed}/${lastRun.caseTotal}` : "—"}
                 </div>
               </div>
-              <div className="inset-tile" style={{ padding: "8px 10px" }}>
+              <div className="inset-tile">
                 <div className="inset-tile-label">
                   {t("最近体检", "Last Run")}
                 </div>
-                <div
-                  className="inset-tile-value inset-tile-value-sm"
-                  style={{ fontSize: 12, fontWeight: 500 }}
-                >
+                <div className="inset-tile-value mono">
                   {lastRun
                     ? formatDateTime(lastRun.createdAt, locale, "date")
                     : "—"}
@@ -228,8 +231,17 @@ export function SavedTargetsCard({
               </div>
             )}
 
-            <div className="row-between row-wrap gap-xs pt-xs">
+            <div className="row-between row-wrap gap-xs relay-asset-foot">
               <div className="row row-wrap gap-xs">
+                {onAuditTarget && (
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={() => onAuditTarget(target.name)}
+                  >
+                    <span>{t("去体检", "Audit")}</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   className="btn btn-secondary btn-sm"
@@ -243,15 +255,6 @@ export function SavedTargetsCard({
                       : t("一键测活", "Ping")}
                   </span>
                 </button>
-                {onAuditTarget && (
-                  <button
-                    type="button"
-                    className="btn btn-primary btn-sm"
-                    onClick={() => onAuditTarget(target.name)}
-                  >
-                    <span>{t("去体检", "Audit")}</span>
-                  </button>
-                )}
                 {onEdit && (
                   <button
                     type="button"

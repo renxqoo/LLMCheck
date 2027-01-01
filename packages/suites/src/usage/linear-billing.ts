@@ -5,7 +5,7 @@ import type {
 } from "@llmcheck/spec";
 import { computeLinearRegression } from "@llmcheck/fingerprint";
 import { effectiveInputTokens } from "@llmcheck/protocols";
-import { sendRaw } from "../helpers/raw-client.ts";
+import { createUsageTracker } from "../helpers/raw-client.ts";
 import {
   deriveStatusFromAssertions,
   type SuiteCaseDefinition,
@@ -24,7 +24,9 @@ export function buildLinearBillingAuditCase(
     driver: "raw",
     model,
     estimatedTokens: 1400,
+    estimatedOutputTokens: 96,
     run: async (ctx) => {
+      const tracker = createUsageTracker(ctx);
       const sentence =
         "Audit record: deterministic gateway telemetry verifies UTF-8 streaming frames, tool-call arguments, and accurate billing meters. ";
       const prompts = [
@@ -38,8 +40,6 @@ export function buildLinearBillingAuditCase(
         "calibrated_heuristic";
       let tokenizerConfidence: UsageAuditResult["tokenizerConfidence"] =
         "heuristic";
-      let totalIn = 0;
-      let totalOut = 0;
 
       for (const p of prompts) {
         if (ctx.signal.aborted) break;
@@ -49,8 +49,7 @@ export function buildLinearBillingAuditCase(
         tokenizerMethod = ref.method;
         tokenizerConfidence = ref.confidence;
 
-        const resp = await sendRaw(
-          ctx,
+        const resp = await tracker.send(
           {
             messages: [{ role: "user", content: p }],
             maxTokens: 32,
@@ -60,8 +59,6 @@ export function buildLinearBillingAuditCase(
           { timeoutMs: 30_000 },
         );
         const reportedIn = effectiveInputTokens(resp.usage, ctx.protocol);
-        totalIn += reportedIn;
-        totalOut += resp.usage.outputTokens ?? 0;
         if (resp.ok && reportedIn > 0) {
           points.push({ x: ref.tokens, y: reportedIn });
         }
@@ -154,17 +151,14 @@ export function buildLinearBillingAuditCase(
         },
       ];
 
+      const mergedUsage = tracker.usage();
       return {
         status: deriveStatusFromAssertions(assertions),
         ruleId: "LC-USAGE-003",
         assertions,
-        usage: {
-          inputTokens: totalIn,
-          outputTokens: totalOut,
-          totalTokens: totalIn + totalOut,
-        },
+        usage: mergedUsage,
         usageAudit: {
-          reported: { inputTokens: totalIn, outputTokens: totalOut },
+          reported: mergedUsage,
           estimatedLocalInputTokens: points.reduce((s, p) => s + p.x, 0),
           estimatedLocalOutputTokens: 0,
           tokenizerMethod,

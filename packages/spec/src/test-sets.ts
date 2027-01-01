@@ -1,4 +1,4 @@
-import {ConcurrencySchema, DEFAULT_CONCURRENCY} from "./concurrency.ts";
+import { ConcurrencySchema, DEFAULT_CONCURRENCY } from "./concurrency.ts";
 import { z } from "zod";
 import { StandardRubricSchema } from "./diagnostics.ts";
 import {
@@ -1282,13 +1282,27 @@ export const METRIC_CATALOG: readonly MetricCatalogEntry[] = [
     key: "economics.totalCostUsd",
     category: "economics",
     scopeLevel: "summary",
-    label: "Total Cost",
-    labelZh: "本次总费用",
+    label: "Total Run Cost",
+    labelZh: "本次总费用（含裁判）",
     unit: "USD",
     direction: "lower_is_better",
     valueType: "number",
-    description: "Total estimated cost in USD.",
-    descriptionZh: "本次运行预估总花费（美元）。",
+    description:
+      "Total estimated run cost in USD (target + retries + AI judge).",
+    descriptionZh: "本次运行预估总花费（美元，包含被测目标、重试与 AI 裁判）。",
+  },
+  {
+    key: "economics.targetCostUsd",
+    category: "economics",
+    scopeLevel: "summary",
+    label: "Target Cost",
+    labelZh: "被测目标费用",
+    unit: "USD",
+    direction: "lower_is_better",
+    valueType: "number",
+    description:
+      "Estimated USD spent on the audited target (excluding AI judge).",
+    descriptionZh: "被测目标模型预估费用（美元，不含 AI 裁判）。",
   },
   {
     key: "economics.usdPer1MOutput",

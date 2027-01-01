@@ -1,4 +1,9 @@
-import type { UsageAuditResult, UsageMetrics } from "@llmcheck/spec";
+import {
+  isReasoningExclusiveUsage,
+  type ProtocolId,
+  type UsageAuditResult,
+  type UsageMetrics,
+} from "@llmcheck/spec";
 import {
   callCountTokens,
   countTokensForModel,
@@ -118,7 +123,12 @@ export async function resolveReferenceTokenCount(
 
 /**
  * Estimates local output tokens for reconciliation without falsely flagging reasoning models.
- * Uses exact local BPE (o200k_base / cl100k_base / hf_bpe) when available for the model.
+ * Protocol-aware:
+ * - Reasoning-exclusive protocols (e.g. Gemini `candidatesTokenCount` excludes `thoughtsTokenCount`):
+ *   compares visible local estimate directly against `outputTokens`.
+ * - Reasoning-inclusive protocols (OpenAI / Anthropic): when `reasoningTokens > 0` and either
+ *   thinking text is hidden OR only a brief summary (much smaller than reported `reasoningTokens`),
+ *   subtracts `reasoningTokens` from `outputTokens` and compares visible output.
  */
 export function reconcileOutputTokensLocal(
   resp: {
@@ -127,24 +137,57 @@ export function reconcileOutputTokensLocal(
     usage: UsageMetrics;
   },
   model: string,
+  protocol?: ProtocolId,
 ): { estOut: number; auditedReportedOut: number | undefined } {
   const repOut = resp.usage.outputTokens;
   const visibleEst = countTokensForModel(resp.text, model).tokens;
   if (repOut === undefined) {
     return { estOut: visibleEst, auditedReportedOut: undefined };
   }
-  if (resp.thinkingText && resp.thinkingText.trim().length > 0) {
+
+  // Gemini `candidatesTokenCount` always excludes `thoughtsTokenCount` — even if a relay
+  // strips `thoughtsTokenCount` from usage while streaming visible thought parts. Never
+  // subtract reasoningTokens and never add local thinkingText tokens when auditing `outputTokens`.
+  if (
+    protocol === "gemini-generate" ||
+    isReasoningExclusiveUsage(resp.usage, protocol)
+  ) {
     return {
-      estOut: visibleEst + countTokensForModel(resp.thinkingText, model).tokens,
+      estOut: visibleEst,
       auditedReportedOut: repOut,
     };
   }
-  const opaqueReasoning =
+
+  const reasoningTokens =
     typeof resp.usage.reasoningTokens === "number" &&
-    resp.usage.reasoningTokens > 0 &&
-    repOut > resp.usage.reasoningTokens
+    Number.isFinite(resp.usage.reasoningTokens) &&
+    resp.usage.reasoningTokens > 0
       ? resp.usage.reasoningTokens
       : 0;
+
+  if (resp.thinkingText && resp.thinkingText.trim().length > 0) {
+    const thinkingEst = countTokensForModel(resp.thinkingText, model).tokens;
+    // OpenAI Responses `thinkingText` is ALWAYS a post-hoc `reasoning_summary_text` (not raw
+    // billed `reasoning_tokens`), and any other protocol emitting a brief summary (<50% of
+    // reported reasoningTokens) also bills opaque internal reasoning inside `outputTokens`.
+    if (
+      reasoningTokens > 0 &&
+      repOut > reasoningTokens &&
+      (protocol === "openai-responses" || thinkingEst < reasoningTokens * 0.5)
+    ) {
+      return {
+        estOut: visibleEst,
+        auditedReportedOut: repOut - reasoningTokens,
+      };
+    }
+    return {
+      estOut: visibleEst + thinkingEst,
+      auditedReportedOut: repOut,
+    };
+  }
+
+  const opaqueReasoning =
+    reasoningTokens > 0 && repOut > reasoningTokens ? reasoningTokens : 0;
   return {
     estOut: visibleEst,
     auditedReportedOut: repOut - opaqueReasoning,

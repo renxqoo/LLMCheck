@@ -14,10 +14,22 @@ export {
   type CandidateRankItem,
 } from "./CandidateRankChart.tsx";
 export {
+  FailureStagePipeline,
+  InteractiveTrendChart,
+  LatencyPercentileBar,
   MonochromeBars,
+  ProtocolComparisonChart,
   SparkAreaChart,
+  UptimeHeatmapStrip,
+  type ComparisonBarSeriesItem,
+  type HeatmapBlockItem,
   type MonochromeBarItem,
+  type TrendPoint,
 } from "./Charts.tsx";
+export {
+  ErrorDiagnosticCard,
+  type ErrorDiagnosticCardProps,
+} from "./ErrorDiagnosticCard.tsx";
 export { CopyButton, type CopyButtonProps } from "./CopyButton.tsx";
 export { Icons, type IconProps } from "./Icons.tsx";
 export {

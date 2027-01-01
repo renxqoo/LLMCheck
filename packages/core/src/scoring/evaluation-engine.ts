@@ -1,25 +1,27 @@
 import {
-  computeLatencyDistribution,
-  summarizeCache,
+  computeVerifiedCacheSavingsPct,
+  type CacheSavingsEntry,
+  type PricingContext,
 } from "@llmcheck/protocols";
-import type {
-  CaseResult,
-  EvaluationReport,
-  EvaluationVerdict,
-  FingerprintReport,
-  RuleEvaluationResult,
-  RuleScope,
-  RunDetail,
-  Scorecard,
-  TestSetSnapshot,
-  TestSetStandard,
+import {
+  computeLatencyDistribution,
+  effectiveInputTokens,
+  isFakeCacheAnomalies,
+  round2,
+  round4,
+  type CaseResult,
+  type EvaluationReport,
+  type EvaluationVerdict,
+  type FingerprintReport,
+  type RuleEvaluationResult,
+  type RuleScope,
+  type RunDetail,
+  type Scorecard,
+  type TestSetSnapshot,
+  type TestSetStandard,
 } from "@llmcheck/spec";
 import { evaluateDeclarativeRule } from "@llmcheck/suites";
 import type { RunSummaryMetrics } from "./run-metrics.ts";
-
-function round2(n: number): number {
-  return Math.round(n * 100) / 100;
-}
 
 function mean(values: readonly number[]): number | undefined {
   if (values.length === 0) return undefined;
@@ -91,6 +93,7 @@ export function extractEvaluationMetrics(params: {
   readonly summaryMetrics?: RunSummaryMetrics;
   readonly scorecard?: Scorecard;
   readonly fingerprintReports?: readonly FingerprintReport[];
+  readonly pricingContext?: PricingContext;
   readonly scope?: RuleScope;
 }): Record<string, number | string | boolean | null> {
   const { scope } = params;
@@ -113,6 +116,14 @@ export function extractEvaluationMetrics(params: {
   const maxItls: number[] = [];
   let fakeStreamingCount = 0;
 
+  let totalInput = 0;
+  let totalCacheRead = 0;
+  let verifiedCacheRead = 0;
+  let totalCacheCreate = 0;
+  let hasFakeCacheAnomaly = false;
+  let hasUsageAudit = false;
+  const cacheSpeedups: number[] = [];
+  const cacheEntries: CacheSavingsEntry[] = [];
   const inputDrifts: number[] = [];
   const outputDrifts: number[] = [];
 
@@ -149,6 +160,38 @@ export function extractEvaluationMetrics(params: {
     if (typeof itl === "number") maxItls.push(itl);
     if (c.waterfall?.fakeStreamingDetected) fakeStreamingCount++;
 
+    const fakeCache = isFakeCacheAnomalies(c.usageAudit?.anomalies);
+    if (c.usageAudit) hasUsageAudit = true;
+    if (fakeCache) hasFakeCacheAnomaly = true;
+    if (c.usage) {
+      const effIn = effectiveInputTokens(c.usage, c.protocol);
+      totalInput += effIn;
+      const cacheRead = Math.max(0, c.usage.cacheReadInputTokens ?? 0);
+      const cacheCreate = Math.max(0, c.usage.cacheCreationInputTokens ?? 0);
+      totalCacheRead += cacheRead;
+      if (!fakeCache) {
+        verifiedCacheRead += cacheRead;
+      }
+      totalCacheCreate += cacheCreate;
+      if (effIn > 0 || cacheRead > 0) {
+        cacheEntries.push({
+          model: c.model,
+          protocol: c.protocol,
+          effectiveInputTokens: effIn,
+          verifiedCacheReadTokens: fakeCache ? 0 : cacheRead,
+          reportedCacheReadTokens: cacheRead,
+          cacheCreationTokens: cacheCreate,
+        });
+      }
+    }
+    if (
+      !fakeCache &&
+      c.usageAudit?.cacheReadObserved !== false &&
+      typeof c.usageAudit?.cacheSpeedupRatio === "number" &&
+      c.usageAudit.cacheSpeedupRatio > 0
+    ) {
+      cacheSpeedups.push(c.usageAudit.cacheSpeedupRatio);
+    }
     if (typeof c.usageAudit?.inputDeltaRatio === "number") {
       inputDrifts.push(Math.abs(c.usageAudit.inputDeltaRatio));
     }
@@ -180,7 +223,22 @@ export function extractEvaluationMetrics(params: {
   const isGlobal = !hasActiveScope(scope);
   const econ = isGlobal ? params.summaryMetrics?.economics : undefined;
 
-  const cache = summarizeCache(scopedCases, econ?.totalInputTokens);
+  const scopedHitRatePct =
+    totalInput > 0
+      ? Math.min(100, Math.round((verifiedCacheRead / totalInput) * 1000) / 10)
+      : undefined;
+  // In global scope, align identically with RunSummary.economics (which accounts for retries/fallback)
+  // so EvaluationReport and RunSummary never diverge on cache.hitRatePct or cache.savingsPct.
+  const cacheHitRatePct = econ?.cacheHitRatePct ?? scopedHitRatePct;
+  const cacheSpeedupRatio =
+    mean(cacheSpeedups) ??
+    (isGlobal && verifiedCacheRead > 0 && !hasFakeCacheAnomaly && !hasUsageAudit
+      ? econ?.cacheSpeedupRatio
+      : undefined);
+  const cacheSavingsPct =
+    isGlobal && econ?.cacheSavingsPct !== undefined
+      ? econ.cacheSavingsPct
+      : computeVerifiedCacheSavingsPct(cacheEntries, params.pricingContext);
 
   const hasNonFingerprintScopeFilter = Boolean(
     (scope?.suite && scope.suite !== "fingerprint") ||
@@ -250,11 +308,21 @@ export function extractEvaluationMetrics(params: {
     set("stream.fakeStreamingCount", fakeStreamingCount);
   }
 
-  set("cache.hitRatePct", cache.hitRatePct);
-  set("cache.readTokens", cache.input > 0 ? cache.read : undefined);
-  set("cache.creationTokens", cache.created || undefined);
-  set("cache.speedupRatio", cache.speedupRatio);
-  set("cache.savingsPct", cache.savingsPct);
+  set("cache.hitRatePct", cacheHitRatePct);
+  set(
+    "cache.readTokens",
+    totalInput > 0
+      ? totalCacheRead
+      : isGlobal
+        ? econ?.totalCacheReadTokens
+        : undefined,
+  );
+  set(
+    "cache.creationTokens",
+    totalCacheCreate > 0 ? totalCacheCreate : undefined,
+  );
+  set("cache.speedupRatio", cacheSpeedupRatio);
+  set("cache.savingsPct", cacheSavingsPct);
 
   if (scopedCases.length > 0) {
     set("cases.total", scopedCases.length);
@@ -289,10 +357,10 @@ export function extractEvaluationMetrics(params: {
   }
 
   if (inputDrifts.length > 0) {
-    set("usage.maxInputDriftRatio", round2(Math.max(...inputDrifts)));
+    set("usage.maxInputDriftRatio", round4(Math.max(...inputDrifts)));
   }
   if (outputDrifts.length > 0) {
-    set("usage.maxOutputDriftRatio", round2(Math.max(...outputDrifts)));
+    set("usage.maxOutputDriftRatio", round4(Math.max(...outputDrifts)));
   }
 
   if (scopedFingerprints.length > 0) {
@@ -310,6 +378,7 @@ export function extractEvaluationMetrics(params: {
 
   if (econ) {
     set("economics.totalCostUsd", econ.totalEstimatedCostUsd);
+    set("economics.targetCostUsd", econ.targetCostUsd);
     set("economics.usdPer1MOutput", econ.effectiveUsdPer1MOutput);
     set("economics.tpsPerUsd", econ.tpsPerUsd);
     if (econ.judgeCostUsd !== undefined) {
@@ -318,21 +387,40 @@ export function extractEvaluationMetrics(params: {
   }
 
   if (isGlobal && params.scorecard) {
-    set("scorecard.overall", params.scorecard.overall);
-    set("scorecard.stability", params.scorecard.stability.score);
-    set(
-      "scorecard.protocolCompliance",
-      params.scorecard.protocolCompliance.score,
-    );
-    set("scorecard.billingIntegrity", params.scorecard.billingIntegrity.score);
-    set(
-      "scorecard.modelAuthenticity",
-      params.scorecard.modelAuthenticity.score,
-    );
-    if (params.scorecard.modelQuality) {
+    if (params.scorecard.grade !== "N/A") {
+      set("scorecard.overall", params.scorecard.overall);
+    }
+    if (params.scorecard.stability.testedCount > 0) {
+      set("scorecard.stability", params.scorecard.stability.score);
+    }
+    if (params.scorecard.protocolCompliance.testedCount > 0) {
+      set(
+        "scorecard.protocolCompliance",
+        params.scorecard.protocolCompliance.score,
+      );
+    }
+    if (params.scorecard.billingIntegrity.testedCount > 0) {
+      set(
+        "scorecard.billingIntegrity",
+        params.scorecard.billingIntegrity.score,
+      );
+    }
+    if (params.scorecard.modelAuthenticity.testedCount > 0) {
+      set(
+        "scorecard.modelAuthenticity",
+        params.scorecard.modelAuthenticity.score,
+      );
+    }
+    if (
+      params.scorecard.modelQuality &&
+      params.scorecard.modelQuality.testedCount > 0
+    ) {
       set("scorecard.modelQuality", params.scorecard.modelQuality.score);
     }
-    if (params.scorecard.safetyAlignment) {
+    if (
+      params.scorecard.safetyAlignment &&
+      params.scorecard.safetyAlignment.testedCount > 0
+    ) {
       set("scorecard.safetyAlignment", params.scorecard.safetyAlignment.score);
     }
   }
@@ -343,7 +431,11 @@ export function extractEvaluationMetrics(params: {
 export function extractMetricsFromRunDetail(
   detail: RunDetail,
   scope?: RuleScope,
+  pricingContext?: PricingContext,
 ): Record<string, number | string | boolean | null> {
+  const effectivePricing: PricingContext | undefined =
+    pricingContext ??
+    (detail.config?.pricing ? { run: detail.config.pricing } : undefined);
   return extractEvaluationMetrics({
     cases: detail.cases,
     summaryMetrics: detail.economics
@@ -356,6 +448,7 @@ export function extractMetricsFromRunDetail(
       : undefined,
     scorecard: detail.scorecard,
     fingerprintReports: detail.fingerprintReports,
+    pricingContext: effectivePricing,
     scope,
   });
 }
@@ -366,11 +459,18 @@ export function evaluateTestSetStandard(params: {
   readonly summaryMetrics: RunSummaryMetrics;
   readonly scorecard: Scorecard;
   readonly fingerprintReports: readonly FingerprintReport[];
+  readonly pricingContext?: PricingContext;
   readonly baselineDetail?: RunDetail | null;
   readonly baselineName?: string;
 }): EvaluationReport {
-  const { snapshot, cases, summaryMetrics, scorecard, fingerprintReports } =
-    params;
+  const {
+    snapshot,
+    cases,
+    summaryMetrics,
+    scorecard,
+    fingerprintReports,
+    pricingContext,
+  } = params;
   const standard: TestSetStandard = snapshot.definition.standard ?? {
     baseRubric: "relay-production",
     verdictPolicy: {
@@ -389,6 +489,7 @@ export function evaluateTestSetStandard(params: {
     summaryMetrics,
     scorecard,
     fingerprintReports,
+    pricingContext,
   });
 
   const baselineGlobalMetrics = params.baselineDetail
@@ -403,6 +504,7 @@ export function evaluateTestSetStandard(params: {
           summaryMetrics,
           scorecard,
           fingerprintReports,
+          pricingContext,
           scope: rule.scope,
         })
       : globalMetrics;

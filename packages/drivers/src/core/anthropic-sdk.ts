@@ -12,7 +12,7 @@ import type {
   ExecutionDriver,
 } from "../types.ts";
 import { sdkAuthOptions, withSdkRequest } from "./sdk-request.ts";
-import { readSdkEvents } from "./sdk-stream.ts";
+import { attachNonStreamWaterfall, readSdkEvents } from "./sdk-stream.ts";
 
 export class AnthropicSdkDriver implements ExecutionDriver {
   readonly id = "anthropic-sdk" as const;
@@ -57,11 +57,13 @@ export class AnthropicSdkDriver implements ExecutionDriver {
         return readSdkEvents(events, ctx, startedAt);
       }
       const msg = await client.messages.create(params, options);
-      return parseAnthropicMessagesJson(
-        200,
-        JSON.stringify(msg),
-        {},
-        { totalMs: performance.now() - startedAt },
+      return attachNonStreamWaterfall(
+        parseAnthropicMessagesJson(
+          200,
+          JSON.stringify(msg),
+          {},
+          { totalMs: performance.now() - startedAt },
+        ),
       );
     });
   }

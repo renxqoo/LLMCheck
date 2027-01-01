@@ -19,6 +19,7 @@ import type {
 } from "@llmcheck/spec";
 import type { AgentStepRecord, DriverRegistry } from "@llmcheck/drivers";
 import type { FingerprintProfileRegistry } from "@llmcheck/fingerprint";
+import type { PricingContext } from "@llmcheck/protocols";
 import type { ResolvedJudgeEndpoint } from "./evaluators/ai-review.ts";
 
 export const PRESET_SUITES: Record<PresetId, readonly SuiteId[]> = {
@@ -79,11 +80,14 @@ export interface SuiteExecutionContext {
   readonly onStep?: (
     step: Omit<AgentStepRecord, "usage"> & { readonly usage?: UsageMetrics },
   ) => void;
+  readonly pricingContext?: PricingContext;
   readonly recordUsage?: (model: string, usage: UsageMetrics) => void;
+  readonly recordFixedCall?: (model: string, fallbackUsd: number) => void;
   readonly recordJudgeUsage?: (
     model: string,
     usage: UsageMetrics,
     protocol?: ProtocolId,
+    pricingContext?: PricingContext,
   ) => void;
   readonly resolveJudgeEndpoint?: (
     ref: AiJudgeRef,
@@ -123,10 +127,22 @@ export interface SuiteCaseDefinition {
   readonly estimatedTokens: number;
   readonly totalSteps?: number;
   readonly estimatedOutputTokens?: number;
-  /** Per-output estimate for services that do not report token usage. */
-  readonly estimatedUsd?: number;
-  /** Per-case proxy limit takes precedence over the run-level cap. */
-  readonly maxOutputTokens?: number;
+  readonly estimatedFixedUsd?: number;
+  readonly estimatedJudge?: {
+    readonly model?: string;
+    readonly mode?: "self" | "target";
+    readonly targetName?: string;
+    readonly protocol?: ProtocolId;
+    readonly inputTokens: number;
+    readonly outputTokens: number;
+  };
+  /**
+   * Optional per-case proxy output token cap override:
+   * - `number`: override run-level `modelParams.maxTokens` cap for this case
+   * - `null`: disable proxy output token clamping for this case (e.g. thinking-enabled variant)
+   * - `undefined`: inherit run-level `modelParams.maxTokens` policy
+   */
+  readonly maxOutputTokens?: number | null;
   readonly timeoutMs?: number;
   readonly probeId?: string;
   readonly scenarioId?: string;

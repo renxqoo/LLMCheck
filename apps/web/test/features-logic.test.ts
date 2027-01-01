@@ -1286,6 +1286,7 @@ describe("Detector v3 helpers & regressions", () => {
             totalInputTokens: input,
             economics: {
               totalEstimatedCostUsd: 0,
+              targetCostUsd: 0,
               validOutputTokens: 1,
               avgDecodeTps,
               avgE2eTps,
@@ -1342,6 +1343,7 @@ describe("Detector v3 helpers & regressions", () => {
       cases: [],
       economics: {
         totalEstimatedCostUsd: 0,
+        targetCostUsd: 0,
         validOutputTokens: 1,
         cacheHitRatePct: 25,
       },
@@ -1824,7 +1826,7 @@ describe("Detector v3 helpers & regressions", () => {
     const enriched = computeEnrichedRunMetrics(agentDetail, wires);
     expect(enriched.ttftDistribution?.count).toBe(2);
     expect(enriched.cacheHitRatePct).toBe(85.3);
-    expect(enriched.cacheSavingsPct).toBe(76.8);
+    expect(enriched.cacheSavingsPct).toBeUndefined();
     expect(enriched.totalCacheReadTokens).toBe(35328);
     expect(enriched.protocolBreakdown).toHaveLength(1);
 
@@ -2846,16 +2848,16 @@ describe("TestSets UX helpers: localization, type-aware operators, readiness & v
     expect(casesMarkup).toContain("case-model-code");
     expect(casesMarkup).not.toContain("[openai-chat]");
 
-    // 5. Legacy zero-cache runs with stale cacheSpeedupRatio do not surface bogus cache speedup in UI metrics
+    // 5. In-flight zero-cache runs without persisted economics omit cacheSpeedupRatio
     const zeroCacheDetail: RunDetail = {
       ...partialDetail,
       status: "completed",
       errorMessage: undefined,
       economics: {
         totalEstimatedCostUsd: 0.12,
+        targetCostUsd: 0.12,
         validOutputTokens: 100,
         totalInputTokens: 12000,
-        cacheSpeedupRatio: 1.15,
       },
       cases: [
         {
@@ -2889,6 +2891,12 @@ describe("TestSets UX helpers: localization, type-aware operators, readiness & v
     ).toBeUndefined();
     expect(
       computeEnrichedRunMetrics(zeroCacheDetail, []).cacheSpeedupRatio,
+    ).toBeUndefined();
+    expect(
+      computeEnrichedRunMetrics(
+        { ...zeroCacheDetail, economics: undefined },
+        [],
+      ).cacheSpeedupRatio,
     ).toBeUndefined();
 
     // 6. Fake-cache diagnosis, global input-weighted cacheSavingsPct, true frame-level ITL P95, and transparent custom rule/baseline scores
@@ -2945,12 +2953,13 @@ describe("TestSets UX helpers: localization, type-aware operators, readiness & v
       },
       economics: {
         totalEstimatedCostUsd: 0.25,
+        targetCostUsd: 0.25,
         validOutputTokens: 300,
         totalInputTokens: 30_000,
         totalCacheReadTokens: 16_000,
-        cacheHitRatePct: 53.3,
-        // Stale legacy buggy savings (86.9%) must be recomputed from verified cases
-        cacheSavingsPct: 86.9,
+        cacheHitRatePct: 26.7,
+        cacheSavingsPct: 24,
+        cacheSpeedupRatio: 2,
       },
       evaluation: {
         testSetId: "ts_bar",
@@ -3208,10 +3217,11 @@ describe("TestSets UX helpers: localization, type-aware operators, readiness & v
 
     const enrichedMixed = computeEnrichedRunMetrics(mixedDetail, mixedWires);
     expect(enrichedMixed.fakeCacheSuspected).toBe(true);
-    // Only genuine's 8000 / 30000 = 26.7% verified hit rate => 26.7 * 0.9 = 24.0% savings (not stale 86.9%)
+    // Backend economics is single source of truth for finalized runs
     expect(enrichedMixed.cacheHitRatePct).toBe(26.7);
     expect(enrichedMixed.cacheSavingsPct).toBe(24);
     expect(enrichedMixed.cacheSpeedupRatio).toBe(2);
+    expect(enrichedMixed.targetCostUsd).toBe(0.25);
     expect(enrichedMixed.protocolBreakdown[0]?.cacheHitRatePct).toBe(26.7);
     // Per-case KV summary flags fake cache so UI renders red badge instead of green KV pill
     expect(computeCaseKvSummary(mixedDetail.cases[0]!).fakeCacheSuspected).toBe(
@@ -3256,23 +3266,17 @@ describe("TestSets UX helpers: localization, type-aware operators, readiness & v
         buildRunHtmlReport(lowRate, { locale: "zh", wires: [] }),
       ).not.toContain("疑似伪缓存 · 报读");
     }
-    // Pure-fake run recomputes cacheHitRatePct = 0 even when persisted detail.economics holds stale non-zero hitRate
+    // Pure-fake run without backend economics computes live cacheHitRatePct = 0
     const pureFakeDetail: RunDetail = {
       ...mixedDetail,
       cases: [mixedDetail.cases[1]!],
       totalInputTokens: 10_000,
-      economics: {
-        ...mixedDetail.economics!,
-        totalInputTokens: 10_000,
-        totalCacheReadTokens: 8_000,
-        cacheHitRatePct: 80,
-        cacheSavingsPct: 0,
-      },
+      economics: undefined,
     };
     const enrichedPureFake = computeEnrichedRunMetrics(pureFakeDetail, []);
     expect(enrichedPureFake.fakeCacheSuspected).toBe(true);
     expect(enrichedPureFake.cacheHitRatePct).toBe(0);
-    expect(enrichedPureFake.cacheSavingsPct).toBe(0);
+    expect(enrichedPureFake.cacheSavingsPct).toBeUndefined();
     expect(enrichedPureFake.protocolBreakdown[0]?.cacheHitRatePct).toBe(0);
     // True frame-level P95 across 20 intervals (19×50ms + 1×12150ms) = 50ms, excluding ::judge wire
     expect(enrichedMixed.itlP95Ms).toBe(50);
@@ -3287,20 +3291,29 @@ describe("TestSets UX helpers: localization, type-aware operators, readiness & v
     ]);
     expect(truncatedMixed.itlP95Ms).toBe(12_150);
 
-    // AI Judge input tokens in detail.totalInputTokens must not dilute audited cacheSavingsPct
+    // AI Judge cost is excluded from targetCostUsd and fallback effectiveUsdPer1MOutput
     const judgeRunDetail: RunDetail = {
       ...mixedDetail,
       totalOutputTokens: 90_000,
       totalInputTokens: 60_000, // 30_000 audited + 30_000 judge
       economics: {
         ...mixedDetail.economics!,
+        totalEstimatedCostUsd: 0.3,
+        targetCostUsd: 0.25,
         judgeCostUsd: 0.05,
         totalInputTokens: 30_000,
+        pricingMultiplier: 0.5,
+        localEstimatedCostUsd: 0.01,
+        fallbackPricingModels: ["custom-x"],
       },
     };
-    expect(
-      computeEnrichedRunMetrics(judgeRunDetail, mixedWires).cacheSavingsPct,
-    ).toBe(24);
+    const enrichedJudge = computeEnrichedRunMetrics(judgeRunDetail, mixedWires);
+    expect(enrichedJudge.cacheSavingsPct).toBe(24);
+    expect(enrichedJudge.targetCostUsd).toBe(0.25);
+    expect(enrichedJudge.judgeCostUsd).toBe(0.05);
+    expect(enrichedJudge.pricingMultiplier).toBe(0.5);
+    expect(enrichedJudge.localEstimatedCostUsd).toBe(0.01);
+    expect(enrichedJudge.fallbackPricingModels).toEqual(["custom-x"]);
 
     expect(
       computeEnrichedRunMetrics(judgeRunDetail, mixedWires).totalOutputTokens,
@@ -3324,6 +3337,83 @@ describe("TestSets UX helpers: localization, type-aware operators, readiness & v
     expect(mixedHtml).not.toContain("1/2 规则");
     // Fake cache pills must render as fail ("疑似伪缓存"), not pass
     expect(mixedHtml).toContain("疑似伪缓存");
+
+    // M11: Gemini thinking outputTokens includes reasoningTokens; free ($0) AI judge does NOT leak judge tokens into target totals
+    const geminiKv = computeCaseKvSummary({
+      ...mixedDetail.cases[0]!,
+      protocol: "gemini-generate",
+      usage: {
+        inputTokens: 500,
+        outputTokens: 200,
+        reasoningTokens: 800,
+      },
+    });
+    expect(geminiKv.outputTokens).toBe(1000);
+    expect(geminiKv.reasoningSharePct).toBe(80);
+
+    const freeJudgeDetail: RunDetail = {
+      ...mixedDetail,
+      totalInputTokens: 60_000, // 30k target + 30k free judge
+      totalOutputTokens: 25_000, // 5k target + 20k free judge
+      economics: {
+        ...mixedDetail.economics!,
+        judgeCostUsd: 0,
+        judgeInputTokens: 30_000,
+        judgeOutputTokens: 20_000,
+        totalInputTokens: 30_000,
+        validOutputTokens: 5_000,
+        targetOutputTokens: 5_000,
+      },
+    };
+    const freeJudgeMetrics = computeEnrichedRunMetrics(freeJudgeDetail, []);
+    expect(freeJudgeMetrics.totalInputTokens).toBe(30_000);
+    expect(freeJudgeMetrics.totalOutputTokens).toBe(5_000);
+    expect(freeJudgeMetrics.judgeInputTokens).toBe(30_000);
+    expect(freeJudgeMetrics.judgeOutputTokens).toBe(20_000);
+
+    // MAJ-R2-5: 100%-failed run with authoritative economics.validOutputTokens===0 must NOT fabricate $/1M from failed tokens
+    const allFailedDetail: RunDetail = {
+      ...mixedDetail,
+      totalOutputTokens: 700,
+      economics: {
+        ...mixedDetail.economics!,
+        targetCostUsd: 0.01,
+        totalEstimatedCostUsd: 0.01,
+        validOutputTokens: 0,
+        targetOutputTokens: 700,
+        effectiveUsdPer1MOutput: undefined,
+        tpsPerUsd: undefined,
+      },
+    };
+    const allFailedMetrics = computeEnrichedRunMetrics(allFailedDetail, []);
+    expect(allFailedMetrics.effectiveUsdPer1MOutput).toBeUndefined();
+    expect(allFailedMetrics.tpsPerUsd).toBeUndefined();
+
+    // M11: 4-segment waterfall bar renders wf-wait for fake-streaming prefill buffer instead of 100% decode
+    const fakeStreamHtml = buildRunHtmlReport(
+      {
+        ...mixedDetail,
+        cases: [
+          {
+            ...mixedDetail.cases[0]!,
+            durationMs: 9600,
+            ttftMs: 9500,
+            waterfall: {
+              ttfbMs: 40,
+              ttftMs: 9500,
+              decodeDurationMs: 100,
+              totalMs: 9600,
+              stallCount: 0,
+              totalStallMs: 0,
+              frameCount: 12,
+              fakeStreamingDetected: true,
+            },
+          },
+        ],
+      },
+      { locale: "zh" },
+    );
+    expect(fakeStreamHtml).toContain('class="wf-wait"');
   });
 });
 

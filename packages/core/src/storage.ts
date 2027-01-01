@@ -295,6 +295,14 @@ export class SqliteStore implements RelayStore {
     return this.monitors.deleteMonitor(id);
   }
 
+  updateMonitorBaseline(
+    monitorId: string,
+    baselineMean: number,
+    sampleCount: number,
+  ): void {
+    this.monitors.updateMonitorBaseline(monitorId, baselineMean, sampleCount);
+  }
+
   recordMonitorTick(tick: MonitorTick): void {
     this.monitors.recordMonitorTick(tick);
   }

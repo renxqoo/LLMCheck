@@ -32,7 +32,7 @@ export function recordMediaUsage(
   response: ImageProbeResult | VideoGenerationResult,
   estimatedUsd: number,
 ) {
-  if (!ctx.recordUsage) return;
+  if (!ctx.recordUsage && !ctx.recordFixedCall) return;
   const usage = extractUsageFromWires(ctx.getWireExchanges().slice(before));
   if (
     usage.inputTokens ||
@@ -40,7 +40,7 @@ export function recordMediaUsage(
     usage.reasoningTokens ||
     usage.toolInputTokens
   ) {
-    ctx.recordUsage(ctx.model, usage);
+    ctx.recordUsage?.(ctx.model, usage);
     return;
   }
   // A later download failure can change the HTTP status after generation.
@@ -53,7 +53,8 @@ export function recordMediaUsage(
       response.statusCode < 300 &&
       response.bytes?.length);
   if (generated) {
-    ctx.recordUsage(ctx.model, { estimatedCostUsd: estimatedUsd });
+    if (ctx.recordFixedCall) ctx.recordFixedCall(ctx.model, estimatedUsd);
+    else ctx.recordUsage?.(ctx.model, { estimatedCostUsd: estimatedUsd });
   }
 }
 
@@ -67,8 +68,8 @@ export function buildImageEditCase(imageModel?: string): SuiteCaseDefinition {
     protocol: "openai-chat",
     driver: "raw",
     model: editModel,
-    estimatedTokens: 500,
-    estimatedUsd: IMAGE_ESTIMATE_USD,
+    estimatedTokens: 0,
+    estimatedFixedUsd: IMAGE_ESTIMATE_USD,
     run: async (ctx) => {
       const sourcePng = createTestPngBytes(64, 64);
       const before = ctx.getWireExchanges().length;
@@ -125,8 +126,8 @@ export function buildImageGenProbeCase(
     protocol,
     driver: "raw",
     model: imgModel,
-    estimatedTokens: 500,
-    estimatedUsd: IMAGE_ESTIMATE_USD,
+    estimatedTokens: 0,
+    estimatedFixedUsd: IMAGE_ESTIMATE_USD,
     run: async (ctx) => {
       const before = ctx.getWireExchanges().length;
       const res = await callImageGeneration({

@@ -1,29 +1,83 @@
+import type { Locale } from "../../shared/i18n/index.tsx";
 import {
+  computeLatencyDistribution,
   effectiveInputTokens,
   effectiveOutputTokens,
-  summarizeCache,
-  avgDefined,
-  maxDefined,
-  p95Defined,
   extractCompleteWireItlSamples,
-  computeLatencyDistribution,
+  isFakeCacheAnomalies,
+  roundDigits,
   synthesizeWaterfallFromWires,
-} from "@llmcheck/protocols/usage";
-import type {
-  CaseResult,
-  LatencyDistribution,
-  LatencyWaterfall,
-  ProtocolCheckBreakdown,
-  ProtocolId,
-  RunDetail,
-  UsageMetrics,
-  WireExchange,
+  type CaseResult,
+  type LatencyDistribution,
+  type LatencyWaterfall,
+  type ProtocolCheckBreakdown,
+  type ProtocolId,
+  type RunDetail,
+  type UsageMetrics,
+  type WireExchange,
 } from "@llmcheck/spec";
-import type { Locale } from "../../shared/i18n/index.tsx";
 
 function round(n: number, digits = 2): number {
-  const f = 10 ** digits;
-  return Math.round(n * f) / f;
+  return roundDigits(n, digits);
+}
+
+function avgDefined(
+  values: readonly (number | undefined)[],
+  digits = 2,
+): number | undefined {
+  const valid = values.filter(
+    (v): v is number => v !== undefined && Number.isFinite(v) && v >= 0,
+  );
+  if (valid.length === 0) return undefined;
+  return round(valid.reduce((a, b) => a + b, 0) / valid.length, digits);
+}
+
+function maxDefined(
+  values: readonly (number | undefined)[],
+  digits = 2,
+): number | undefined {
+  const valid = values.filter(
+    (v): v is number => v !== undefined && Number.isFinite(v) && v >= 0,
+  );
+  if (valid.length === 0) return undefined;
+  return round(Math.max(...valid), digits);
+}
+
+function percentile(sorted: readonly number[], p: number): number {
+  if (sorted.length === 0) return 0;
+  const idx = Math.min(
+    sorted.length - 1,
+    Math.max(0, Math.ceil((p / 100) * sorted.length) - 1),
+  );
+  return round(sorted[idx]!, 2);
+}
+
+function p95Defined(
+  values: readonly (number | undefined)[],
+): number | undefined {
+  const valid = values
+    .filter((v): v is number => v !== undefined && Number.isFinite(v) && v >= 0)
+    .sort((a, b) => a - b);
+  if (valid.length === 0) return undefined;
+  return percentile(valid, 95);
+}
+
+function computeDist(
+  values: readonly number[],
+): LatencyDistribution | undefined {
+  const dist = computeLatencyDistribution(values);
+  return dist.count > 0 ? dist : undefined;
+}
+
+/**
+ * Protocol-aware effective input token calculation delegating to the canonical
+ * `@llmcheck/spec` implementation shared across protocols, core, and Web UI.
+ */
+export function computeEffectiveInputTokens(
+  usage: UsageMetrics | undefined,
+  protocol?: ProtocolId,
+): number {
+  return effectiveInputTokens(usage, protocol);
 }
 
 export interface CaseKvSummary {
@@ -40,26 +94,31 @@ export interface CaseKvSummary {
 }
 
 export function computeCaseKvSummary(c: CaseResult): CaseKvSummary {
-  const {
-    input: effIn,
-    read: cacheRead,
-    created: cacheCreate,
-    suspicious: fakeCache,
-    hitRatePct: cacheHitRatePct,
-    savingsPct: cacheSavingsPct,
-    speedupRatio,
-  } = summarizeCache([c]);
-  const outputTokens = effectiveOutputTokens(c.usage ?? {}, c.protocol);
+  const effIn = computeEffectiveInputTokens(c.usage, c.protocol);
+  const cacheRead = Math.max(0, c.usage?.cacheReadInputTokens ?? 0);
+  const cacheCreate = Math.max(0, c.usage?.cacheCreationInputTokens ?? 0);
+  const outputTokens = effectiveOutputTokens(c.usage, c.protocol);
   const reasoningTokens = Math.max(0, c.usage?.reasoningTokens ?? 0);
+  const cacheHitRatePct =
+    cacheRead > 0 && effIn > 0
+      ? Math.min(100, round((cacheRead / effIn) * 100, 1))
+      : undefined;
   const reasoningSharePct =
     reasoningTokens > 0 && outputTokens > 0
       ? Math.min(100, round((reasoningTokens / outputTokens) * 100, 1))
       : undefined;
+  const fakeCache = isFakeCacheAnomalies(c.usageAudit?.anomalies);
+  const speedupRatio =
+    c.usageAudit?.cacheReadObserved === false || fakeCache
+      ? undefined
+      : c.usageAudit?.cacheSpeedupRatio;
+  const cacheSavingsPct = fakeCache ? 0 : c.usageAudit?.cacheSavingsPct;
+
   return {
     effectiveInput: effIn,
     cacheRead,
     cacheCreate,
-    cacheHitRatePct,
+    cacheHitRatePct: fakeCache && cacheRead > 0 ? 0 : cacheHitRatePct,
     outputTokens,
     reasoningTokens,
     reasoningSharePct,
@@ -71,15 +130,39 @@ export function computeCaseKvSummary(c: CaseResult): CaseKvSummary {
 
 /**
  * Resolves a case's LatencyWaterfall, backfilling multi-step / Agent cases
- * (such as `long-task` or `fingerprint`) from their captured HTTP 2xx wire exchanges.
+ * (such as `long-task` or `fingerprint`) from their final-attempt HTTP 2xx wires
+ * using the canonical `@llmcheck/spec` synthesizer.
  */
 export function resolveCaseWaterfall(
   c: CaseResult,
   wires: readonly WireExchange[] = [],
 ): LatencyWaterfall | undefined {
   if (c.waterfall) return c.waterfall;
+  const caseWireSet =
+    c.wireIds && c.wireIds.length > 0 ? new Set(c.wireIds) : undefined;
+  let matching = wires.filter(
+    (w) =>
+      w.caseId === c.caseId &&
+      (!caseWireSet || caseWireSet.has(w.id)) &&
+      !w.error &&
+      !w.hasProtocolError &&
+      w.statusCode !== undefined &&
+      w.statusCode >= 200 &&
+      w.statusCode < 300,
+  );
+  if (matching.length === 0 && caseWireSet) {
+    matching = wires.filter(
+      (w) =>
+        w.caseId === c.caseId &&
+        !w.error &&
+        !w.hasProtocolError &&
+        w.statusCode !== undefined &&
+        w.statusCode >= 200 &&
+        w.statusCode < 300,
+    );
+  }
   return synthesizeWaterfallFromWires(
-    wires.filter((w) => w.caseId === c.caseId),
+    matching,
     c.durationMs,
     c.usage,
     c.protocol,
@@ -122,10 +205,18 @@ export interface EnrichedRunMetrics {
   totalStallCount: number;
   totalStallMs: number;
   totalEstimatedCostUsd: number;
+  targetCostUsd: number;
+  judgeCostUsd?: number;
+  localEstimatedCostUsd?: number;
+  pricingMultiplier?: number;
+  fallbackPricingModels?: readonly string[];
   effectiveUsdPer1MOutput?: number;
   tpsPerUsd?: number;
   totalInputTokens: number;
   totalOutputTokens: number;
+  validOutputTokens?: number;
+  judgeInputTokens?: number;
+  judgeOutputTokens?: number;
   totalCacheReadTokens: number;
   totalCacheCreationTokens: number;
   totalReasoningTokens: number;
@@ -136,13 +227,12 @@ export interface EnrichedRunMetrics {
   fakeCacheSuspected: boolean;
   errorBreakdown: Record<string, number>;
   protocolBreakdown: (ProtocolCheckBreakdown & {
-    fakeCacheSuspected: boolean;
     avgDecodeTps?: number;
     avgE2eTps?: number;
+    fakeCacheSuspected: boolean;
   })[];
 }
 
-/** Compact cards have one throughput slot. Keep its label with its observation. */
 export function formatRunMeasurements(m: EnrichedRunMetrics, locale: Locale) {
   const zh = locale === "zh";
   const decode = {
@@ -209,14 +299,20 @@ export function computeEnrichedRunMetrics(
   const tpotList: number[] = [];
   const itlP95List: number[] = [];
   const maxItlList: number[] = [];
+  const speedups: number[] = [];
   const errorBreakdown: Record<string, number> = {
     ...(detail.errorBreakdown ?? {}),
   };
 
   let totalStallCount = 0;
   let totalStallMs = 0;
+  let totalEffIn = 0;
+  let totalCacheRead = 0;
+  let verifiedCacheRead = 0;
+  let totalCacheCreate = 0;
   let totalReasoning = 0;
   let totalOutFromCases = 0;
+  let fakeCacheSuspected = false;
 
   const protoMap = new Map<
     ProtocolId,
@@ -227,26 +323,36 @@ export function computeEnrichedRunMetrics(
       decodeTpsList: number[];
       e2eTpsList: number[];
       latencies: number[];
-      cases: CaseResult[];
+      effIn: number;
+      cacheRead: number;
+      verifiedCacheRead: number;
     }
   >();
 
   for (const c of detail.cases) {
     const wf = resolveCaseWaterfall(c, wires);
+    const kv = computeCaseKvSummary(c);
 
-    // For multi-wire cases without case-level ttft, include individual 2xx wire TTFTs in P50/P95 distribution
+    // For multi-wire cases without case-level ttft, include individual 2xx streaming wire TTFTs
+    // (never mix non-streaming TTFB into TTFT distribution).
     if (c.ttftMs !== undefined) {
       ttfts.push(c.ttftMs);
     } else if (c.waterfall?.ttftMs !== undefined) {
       ttfts.push(c.waterfall.ttftMs);
     } else {
+      const caseWireSet =
+        c.wireIds && c.wireIds.length > 0 ? new Set(c.wireIds) : undefined;
       const wireTtfts = wires
         .filter(
           (w) =>
             w.caseId === c.caseId &&
+            (!caseWireSet || caseWireSet.has(w.id)) &&
+            !w.error &&
+            !w.hasProtocolError &&
             w.statusCode !== undefined &&
             w.statusCode >= 200 &&
-            w.statusCode < 300,
+            w.statusCode < 300 &&
+            w.sseStats?.isEventStream === true,
         )
         .map((w) => w.timings.ttftMs)
         .filter((v): v is number => v !== undefined && Number.isFinite(v));
@@ -271,8 +377,27 @@ export function computeEnrichedRunMetrics(
     totalStallCount += wf?.stallCount ?? 0;
     totalStallMs += wf?.totalStallMs ?? 0;
 
-    totalReasoning += c.usage?.reasoningTokens ?? 0;
-    totalOutFromCases += effectiveOutputTokens(c.usage ?? {}, c.protocol);
+    const caseFakeCache = isFakeCacheAnomalies(c.usageAudit?.anomalies);
+    totalEffIn += kv.effectiveInput;
+    totalCacheRead += kv.cacheRead;
+    if (!caseFakeCache) {
+      verifiedCacheRead += kv.cacheRead;
+    }
+    totalCacheCreate += kv.cacheCreate;
+    totalReasoning += kv.reasoningTokens;
+    totalOutFromCases += kv.outputTokens;
+
+    if (
+      !caseFakeCache &&
+      c.usageAudit?.cacheReadObserved !== false &&
+      c.usageAudit?.cacheSpeedupRatio &&
+      c.usageAudit.cacheSpeedupRatio > 0
+    ) {
+      speedups.push(c.usageAudit.cacheSpeedupRatio);
+    }
+    if (caseFakeCache) {
+      fakeCacheSuspected = true;
+    }
 
     const bucket = protoMap.get(c.protocol) ?? {
       passed: 0,
@@ -281,11 +406,17 @@ export function computeEnrichedRunMetrics(
       decodeTpsList: [],
       e2eTpsList: [],
       latencies: [],
-      cases: [],
+      effIn: 0,
+      cacheRead: 0,
+      verifiedCacheRead: 0,
     };
-    bucket.total++;
-    bucket.cases.push(c);
-    if (c.status === "passed") {
+    bucket.total += 1;
+    bucket.effIn += kv.effectiveInput;
+    bucket.cacheRead += kv.cacheRead;
+    if (!caseFakeCache) {
+      bucket.verifiedCacheRead += kv.cacheRead;
+    }
+    if (c.status === "passed" || c.status === "flaky") {
       bucket.passed += 1;
       bucket.latencies.push(c.durationMs);
       const caseTtft = c.ttftMs ?? wf?.ttftMs;
@@ -304,15 +435,11 @@ export function computeEnrichedRunMetrics(
   const ttftDistribution =
     detail.ttftDistribution && detail.ttftDistribution.count > 0
       ? detail.ttftDistribution
-      : ttfts.length
-        ? computeLatencyDistribution(ttfts)
-        : undefined;
+      : computeDist(ttfts);
   const ttfcDistribution =
     detail.ttfcDistribution && detail.ttfcDistribution.count > 0
       ? detail.ttfcDistribution
-      : ttfcs.length
-        ? computeLatencyDistribution(ttfcs)
-        : undefined;
+      : computeDist(ttfcs);
 
   const avgDecodeTps =
     detail.economics?.avgDecodeTps ?? avgDefined(decodeTpsList, 2);
@@ -320,6 +447,9 @@ export function computeEnrichedRunMetrics(
   const avgPrefillTps =
     detail.economics?.avgPrefillTps ?? avgDefined(prefillTpsList, 2);
   const avgTpotMs = detail.economics?.avgTpotMs ?? avgDefined(tpotList, 2);
+  // Scope wire ITL pooling strictly to non-retried cases because `CaseResult.wireIds` retains
+  // all attempt wires for debugging; if any case retried, fall back to per-case `waterfall.itlP95Ms`
+  // (which `case-runner.ts` computes strictly from `finalAttemptWires`) so discarded attempts never pollute ITL.
   const caseIdSet = new Set(detail.cases.map((c) => c.caseId));
   const hasRetriedCases = detail.cases.some((c) => (c.attempts ?? 1) > 1);
   const auditedWires = wires.filter(
@@ -334,24 +464,33 @@ export function computeEnrichedRunMetrics(
       : p95Defined(itlP95List);
   const maxItlMs = maxDefined(maxItlList, 2);
 
-  // The backend has already subtracted AI judge usage from these counters.
-  const cache = summarizeCache(
-    detail.cases,
-    detail.economics?.totalInputTokens ?? detail.totalInputTokens,
+  // Detect AI judge token activity even when judge pricing is configured to $0 (free/local judge)
+  const judgeInputTokens = detail.economics?.judgeInputTokens;
+  const judgeOutputTokens = detail.economics?.judgeOutputTokens;
+  const hasJudgeUsage = Boolean(
+    (detail.economics?.judgeCostUsd ?? 0) > 0 ||
+    (judgeInputTokens ?? 0) > 0 ||
+    (judgeOutputTokens ?? 0) > 0,
   );
-  const totalInputTokens = cache.input;
-  const fakeCacheSuspected = cache.suspicious;
-  const totalOutputTokens = Math.max(
-    detail.economics?.validOutputTokens ?? detail.totalOutputTokens,
-    totalOutFromCases,
-  );
+  const totalInputTokens = hasJudgeUsage
+    ? Math.max(detail.economics?.totalInputTokens ?? 0, totalEffIn)
+    : Math.max(
+        detail.economics?.totalInputTokens ?? 0,
+        detail.totalInputTokens,
+        totalEffIn,
+      );
+  const econTargetOut =
+    detail.economics?.targetOutputTokens ?? detail.economics?.validOutputTokens;
+  const totalOutputTokens = hasJudgeUsage
+    ? Math.max(econTargetOut ?? 0, totalOutFromCases)
+    : Math.max(econTargetOut ?? 0, detail.totalOutputTokens, totalOutFromCases);
   const totalCacheReadTokens = Math.max(
     detail.economics?.totalCacheReadTokens ?? 0,
-    cache.read,
+    totalCacheRead,
   );
   const totalCacheCreationTokens = Math.max(
     detail.economics?.totalCacheCreationTokens ?? 0,
-    cache.created,
+    totalCacheCreate,
   );
   const totalReasoningTokens = Math.max(
     detail.economics?.totalReasoningTokens ?? 0,
@@ -360,29 +499,37 @@ export function computeEnrichedRunMetrics(
 
   const totalEstimatedCostUsd =
     detail.economics?.totalEstimatedCostUsd ?? detail.estimatedCostUsd;
-  const effectiveUsdPer1MOutput =
-    detail.economics?.effectiveUsdPer1MOutput ??
-    (totalOutputTokens > 0
-      ? round((totalEstimatedCostUsd / totalOutputTokens) * 1_000_000, 2)
-      : undefined);
+  const judgeCostUsd = detail.economics?.judgeCostUsd;
+  const targetCostUsd =
+    detail.economics?.targetCostUsd ??
+    Math.max(0, round(totalEstimatedCostUsd - (judgeCostUsd ?? 0), 6));
+  // Treat backend `detail.economics` as authoritative when present (e.g. when validOutputTokens === 0
+  // on a 100%-failed run, never fabricate $/1M or TPS/$ from failed output tokens).
+  const effectiveUsdPer1MOutput = detail.economics
+    ? detail.economics.effectiveUsdPer1MOutput
+    : totalOutputTokens > 0
+      ? round((targetCostUsd / totalOutputTokens) * 1_000_000, 2)
+      : undefined;
   const primaryTps = avgDecodeTps ?? avgE2eTps;
-  const tpsPerUsd =
-    detail.economics?.tpsPerUsd ??
-    (primaryTps !== undefined &&
-    effectiveUsdPer1MOutput !== undefined &&
-    effectiveUsdPer1MOutput > 0
+  const tpsPerUsd = detail.economics
+    ? detail.economics.tpsPerUsd
+    : primaryTps !== undefined &&
+        effectiveUsdPer1MOutput !== undefined &&
+        effectiveUsdPer1MOutput > 0
       ? round(primaryTps / effectiveUsdPer1MOutput, 2)
-      : undefined);
+      : undefined;
 
-  const cacheHitRatePct = detail.cases.length
-    ? cache.hitRatePct
-    : detail.economics?.cacheHitRatePct;
-  const cacheSavingsPct = detail.cases.length
-    ? cache.savingsPct
-    : detail.economics?.cacheSavingsPct;
-  const cacheSpeedupRatio = detail.cases.length
-    ? cache.speedupRatio
-    : detail.economics?.cacheSpeedupRatio;
+  const liveHitRatePct =
+    totalInputTokens > 0
+      ? Math.min(100, round((verifiedCacheRead / totalInputTokens) * 100, 1))
+      : undefined;
+  const cacheHitRatePct = detail.economics?.cacheHitRatePct ?? liveHitRatePct;
+  const cacheSavingsPct = detail.economics
+    ? detail.economics.cacheSavingsPct
+    : undefined;
+  const cacheSpeedupRatio = detail.economics
+    ? detail.economics.cacheSpeedupRatio
+    : avgDefined(speedups, 2);
   const reasoningSharePct =
     totalReasoningTokens > 0 && totalOutputTokens > 0
       ? Math.min(
@@ -391,24 +538,27 @@ export function computeEnrichedRunMetrics(
         )
       : undefined;
 
-  const protocolBreakdown = [...protoMap.entries()].map(([protocol, b]) => {
-    const group = summarizeCache(b.cases);
-    const avgDecodeTps = avgDefined(b.decodeTpsList, 1);
-    const avgE2eTps = avgDefined(b.e2eTpsList, 1);
-    return {
-      protocol,
-      passed: b.passed,
-      total: b.total,
-      ttftMs: avgDefined(b.ttfts, 1),
-      tps: avgDecodeTps ?? avgE2eTps,
-      avgDecodeTps,
-      avgE2eTps,
-      latencyMs: avgDefined(b.latencies, 1),
-      cacheReadTokens: group.read || undefined,
-      cacheHitRatePct: group.hitRatePct,
-      fakeCacheSuspected: group.suspicious,
-    };
-  });
+  const protocolBreakdown = [...protoMap.entries()].map(([protocol, b]) => ({
+    protocol,
+    passed: b.passed,
+    total: b.total,
+    ttftMs: avgDefined(b.ttfts, 1),
+    avgDecodeTps: avgDefined(b.decodeTpsList, 1),
+    avgE2eTps: avgDefined(b.e2eTpsList, 1),
+    fakeCacheSuspected: b.cacheRead > b.verifiedCacheRead,
+    tps: avgDefined(b.decodeTpsList, 1) ?? avgDefined(b.e2eTpsList, 1),
+    latencyMs: avgDefined(b.latencies, 1),
+    effectiveInputTokens: b.effIn > 0 ? b.effIn : undefined,
+    verifiedCacheReadTokens:
+      b.verifiedCacheRead > 0 ? b.verifiedCacheRead : undefined,
+    cacheReadTokens: b.cacheRead > 0 ? b.cacheRead : undefined,
+    cacheHitRatePct:
+      b.verifiedCacheRead > 0 && b.effIn > 0
+        ? Math.min(100, round((b.verifiedCacheRead / b.effIn) * 100, 1))
+        : b.cacheRead > 0 && b.effIn > 0
+          ? 0
+          : undefined,
+  }));
 
   return {
     ttftDistribution,
@@ -422,10 +572,18 @@ export function computeEnrichedRunMetrics(
     totalStallCount,
     totalStallMs: round(totalStallMs, 1),
     totalEstimatedCostUsd,
+    targetCostUsd,
+    judgeCostUsd,
+    localEstimatedCostUsd: detail.economics?.localEstimatedCostUsd,
+    pricingMultiplier: detail.economics?.pricingMultiplier,
+    fallbackPricingModels: detail.economics?.fallbackPricingModels,
     effectiveUsdPer1MOutput,
     tpsPerUsd,
     totalInputTokens,
     totalOutputTokens,
+    validOutputTokens: detail.economics?.validOutputTokens,
+    judgeInputTokens,
+    judgeOutputTokens,
     totalCacheReadTokens,
     totalCacheCreationTokens,
     totalReasoningTokens,
@@ -469,7 +627,7 @@ export function extractAgentStepTelemetry(
         step.usage && typeof step.usage === "object"
           ? (step.usage as UsageMetrics)
           : undefined;
-      const effIn = effectiveInputTokens(usage ?? {}, c.protocol);
+      const effIn = computeEffectiveInputTokens(usage, c.protocol);
       const cacheRead = Math.max(0, usage?.cacheReadInputTokens ?? 0);
       const cacheCreate = Math.max(0, usage?.cacheCreationInputTokens ?? 0);
       rows.push({
@@ -487,7 +645,7 @@ export function extractAgentStepTelemetry(
           cacheRead > 0 && effIn > 0
             ? Math.min(100, round((cacheRead / effIn) * 100, 1))
             : undefined,
-        outputTokens: effectiveOutputTokens(usage ?? {}, c.protocol),
+        outputTokens: effectiveOutputTokens(usage, c.protocol),
         reasoningTokens: Math.max(0, usage?.reasoningTokens ?? 0),
       });
     }

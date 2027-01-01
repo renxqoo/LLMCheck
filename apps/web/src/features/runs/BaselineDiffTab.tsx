@@ -236,17 +236,17 @@ export function BaselineDiffTab({
             <InsetTile
               label={t("稳定性 / 协议", "Stability / Protocol")}
               value={`${diff.stabilityDelta >= 0 ? "+" : ""}${diff.stabilityDelta} / ${diff.protocolDelta >= 0 ? "+" : ""}${diff.protocolDelta}`}
-              sub={t("分项变化", "Dimension delta")}
+              sub={t("稳定性与协议分项变化", "Stability & protocol delta")}
             />
             <InsetTile
-              label={t("回归退化", "Regressions")}
-              value={diff.regressions.length}
-              sub={t("变差用例数", "Degraded cases")}
+              label={t("计费 / 真伪", "Billing / Auth")}
+              value={`${diff.billingDelta >= 0 ? "+" : ""}${diff.billingDelta} / ${diff.authenticityDelta >= 0 ? "+" : ""}${diff.authenticityDelta}`}
+              sub={t("计费与模型真伪变化", "Billing & authenticity delta")}
             />
             <InsetTile
-              label={t("恢复改进", "Improvements")}
-              value={diff.improvements.length}
-              sub={t("修复用例数", "Recovered cases")}
+              label={t("回归 / 恢复", "Regress / Improve")}
+              value={`${diff.regressions.length} / ${diff.improvements.length}`}
+              sub={t("变差 / 修复用例数", "Degraded / recovered cases")}
             />
           </div>
 

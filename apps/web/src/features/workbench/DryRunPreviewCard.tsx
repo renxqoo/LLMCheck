@@ -51,11 +51,21 @@ export function DryRunPreviewCard({
           label={t("预估费用", "Estimated Spend")}
           value={`$${planned.estimatedTotalUsd.toFixed(4)}`}
           sub={t(
-            `上限 $${planned.budgetLimitUsd.toFixed(2)} · 约 ${planned.estimatedTotalTokens.toLocaleString()} tok`,
-            `Cap $${planned.budgetLimitUsd.toFixed(2)} · ~${planned.estimatedTotalTokens.toLocaleString()} tok`,
+            `上限 $${planned.budgetLimitUsd.toFixed(2)} · 约 ${planned.estimatedTotalTokens.toLocaleString()} tok${planned.estimatedJudgeUsd ? ` · 含裁判 $${planned.estimatedJudgeUsd.toFixed(4)}` : ""}${planned.pricingMultiplier ? ` · ${planned.pricingMultiplier}x` : ""}`,
+            `Cap $${planned.budgetLimitUsd.toFixed(2)} · ~${planned.estimatedTotalTokens.toLocaleString()} tok${planned.estimatedJudgeUsd ? ` · judge $${planned.estimatedJudgeUsd.toFixed(4)}` : ""}${planned.pricingMultiplier ? ` · ${planned.pricingMultiplier}x` : ""}`,
           )}
         />
       </div>
+
+      {planned.fallbackPricingModels &&
+        planned.fallbackPricingModels.length > 0 && (
+          <p className="muted mt-0 mb-sm text-xs">
+            {t(
+              `以下模型未命中定价表，已按默认单价估算：${planned.fallbackPricingModels.join(", ")}`,
+              `Fallback default pricing used for: ${planned.fallbackPricingModels.join(", ")}`,
+            )}
+          </p>
+        )}
 
       <div className="table-wrap table-scroll">
         <table className="table">
@@ -73,7 +83,10 @@ export function DryRunPreviewCard({
                 <td className="mono">{c.caseId}</td>
                 <td className="mono muted">{c.protocol}</td>
                 <td className="mono muted">{c.driver}</td>
-                <td className="mono">${c.estimatedUsd.toFixed(4)}</td>
+                <td className="mono">
+                  ${c.estimatedUsd.toFixed(4)}
+                  {c.pricingBasis === "fixed" ? " [fixed]" : ""}
+                </td>
               </tr>
             ))}
           </tbody>

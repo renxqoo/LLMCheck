@@ -1,7 +1,10 @@
-import type {
-  AssertionResult,
-  ErrorDiagnostic,
-  ProtocolId,
+import {
+  mergeUsage,
+  type AssertionResult,
+  type ErrorDiagnostic,
+  type ProtocolId,
+  type RunPlanInput,
+  type UsageMetrics,
 } from "@llmcheck/spec";
 import {
   computeLinearRegression,
@@ -22,8 +25,7 @@ interface BatchStats {
   ok: number;
   ttfts: number[];
   latencies: number[];
-  inTokens: number;
-  outTokens: number;
+  usage: UsageMetrics;
   durationMs: number;
   statusCounts: Record<string, number>;
   errorBreakdown: Record<string, number>;
@@ -45,8 +47,7 @@ async function runConcurrentBatch(params: {
   const latencies: number[] = [];
   let ok = 0;
   let total = 0;
-  let inTokens = 0;
-  let outTokens = 0;
+  let batchUsage: UsageMetrics = {};
   const statusCounts: Record<string, number> = {};
   const errorBreakdown: Record<string, number> = {};
   const sampleDiagnostics: ErrorDiagnostic[] = [];
@@ -75,15 +76,15 @@ async function runConcurrentBatch(params: {
           },
           { signal: effSignal, timeoutMs: 30_000 },
         );
-        inTokens += resp.usage.inputTokens ?? 0;
-        outTokens += resp.usage.outputTokens ?? 0;
+        batchUsage = mergeUsage(batchUsage, resp.usage, ctx.protocol);
 
         const codeKey = String(resp.statusCode);
         statusCounts[codeKey] = (statusCounts[codeKey] ?? 0) + 1;
         if (resp.ok && resp.text.trim().length > 0) {
           ok += 1;
           latencies.push(resp.totalMs);
-          if (resp.ttftMs !== undefined) ttfts.push(resp.ttftMs);
+          const effectiveTtft = resp.waterfall?.ttftMs ?? resp.ttftMs;
+          if (effectiveTtft !== undefined) ttfts.push(effectiveTtft);
         } else if (resp.diagnostic) {
           const cat = resp.diagnostic.category;
           errorBreakdown[cat] = (errorBreakdown[cat] ?? 0) + 1;
@@ -125,8 +126,7 @@ async function runConcurrentBatch(params: {
     ok,
     ttfts,
     latencies,
-    inTokens,
-    outTokens,
+    usage: batchUsage,
     durationMs: Math.max(1, performance.now() - started),
     statusCounts,
     errorBreakdown,
@@ -143,11 +143,50 @@ function mergeCounts(
   }
 }
 
+function estimateStabilityTokens(plan?: RunPlanInput): {
+  estimatedTokens: number;
+  estimatedOutputTokens: number;
+} {
+  const opts = plan?.stability;
+  const mode = opts?.mode ?? "waves";
+  const pressure = opts?.contextPressureTokens ?? 0;
+  let totalReqs: number;
+  if (mode === "ramp-up") {
+    const steps =
+      opts?.rampConcurrencySteps && opts.rampConcurrencySteps.length > 0
+        ? opts.rampConcurrencySteps
+        : [2, 4, 8, 16];
+    totalReqs = steps.reduce(
+      (sum, c) => sum + Math.max(c, opts?.requestsPerWave ?? c * 2),
+      0,
+    );
+  } else if (mode === "soak") {
+    const concurrency = opts?.concurrency ?? 4;
+    const perWave = Math.max(concurrency, opts?.requestsPerWave ?? 4);
+    const estWaves = Math.max(
+      1,
+      Math.ceil((opts?.soakDurationMs ?? 3000) / 1000),
+    );
+    totalReqs = perWave * estWaves;
+  } else {
+    totalReqs = (opts?.requestsPerWave ?? 6) * (opts?.waves ?? 1);
+  }
+  const perReqIn = 40 + pressure;
+  const perReqOut = Math.min(plan?.modelParams?.maxTokens ?? 128, 128);
+  const estimatedOutputTokens = totalReqs * perReqOut;
+  return {
+    estimatedTokens: totalReqs * (perReqIn + perReqOut),
+    estimatedOutputTokens,
+  };
+}
+
 export function buildStabilitySuiteCases(params: {
   protocol: ProtocolId;
   model: string;
+  plan?: RunPlanInput;
 }): SuiteCaseDefinition[] {
-  const { protocol, model } = params;
+  const { protocol, model, plan } = params;
+  const est = estimateStabilityTokens(plan);
   return [
     {
       suiteId: "stability",
@@ -156,7 +195,8 @@ export function buildStabilitySuiteCases(params: {
       protocol,
       driver: "raw",
       model,
-      estimatedTokens: 1200,
+      estimatedTokens: est.estimatedTokens,
+      estimatedOutputTokens: est.estimatedOutputTokens,
       run: async (ctx) => {
         const opts = ctx.plan.stability;
         const mode = opts?.mode ?? "waves";
@@ -177,8 +217,7 @@ export function buildStabilitySuiteCases(params: {
         const latencies: number[] = [];
         let okCount = 0;
         let totalCount = 0;
-        let inTokens = 0;
-        let outTokens = 0;
+        let totalUsage: UsageMetrics = {};
         const statusCounts: Record<string, number> = {};
         const errorBreakdown: Record<string, number> = {};
         const sampleDiagnostics: ErrorDiagnostic[] = [];
@@ -186,8 +225,7 @@ export function buildStabilitySuiteCases(params: {
         const recordBatch = (b: BatchStats) => {
           okCount += b.ok;
           totalCount += b.total;
-          inTokens += b.inTokens;
-          outTokens += b.outTokens;
+          totalUsage = mergeUsage(totalUsage, b.usage, ctx.protocol);
           ttfts.push(...b.ttfts);
           latencies.push(...b.latencies);
           mergeCounts(statusCounts, b.statusCounts);
@@ -379,7 +417,7 @@ export function buildStabilitySuiteCases(params: {
             threshold: `<= ${maxP95TtftMs}ms`,
             observedValue: p95Ttft ?? "n/a",
             expected: `<= ${maxP95TtftMs}ms`,
-            actual: `P50=${fmtMs(p50Ttft)}, P95=${fmtMs(p95Ttft)}, P99=${fmtMs(p99Latency)}`,
+            actual: `P50=${fmtMs(p50Ttft)}, P95=${fmtMs(p95Ttft)}, P99=${fmtMs(ttftDist.p99Ms)}`,
             message:
               ttftDist.count > 0
                 ? `TTFT distribution: P50=${fmtMs(p50Ttft)}, P95=${fmtMs(p95Ttft)}, P99=${fmtMs(ttftDist.p99Ms)}`
@@ -393,11 +431,7 @@ export function buildStabilitySuiteCases(params: {
           assertions,
           ttftMs: p50Ttft,
           diagnostics: sampleDiagnostics,
-          usage: {
-            inputTokens: inTokens,
-            outputTokens: outTokens,
-            totalTokens: inTokens + outTokens,
-          },
+          usage: Object.keys(totalUsage).length > 0 ? totalUsage : undefined,
           metrics: {
             mode,
             availability,

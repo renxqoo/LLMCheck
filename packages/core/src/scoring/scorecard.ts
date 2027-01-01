@@ -234,7 +234,7 @@ export function evaluateQualityGate(
   }
   if (gate.maxP95TtftMs !== undefined) {
     const ttfts = cases
-      .map((c) => c.ttftMs)
+      .map((c) => c.ttftMs ?? c.waterfall?.ttftMs)
       .filter((v): v is number => typeof v === "number");
     const dist = computeLatencyDistribution(ttfts);
     if (dist.p95Ms !== undefined && dist.p95Ms > gate.maxP95TtftMs) {
@@ -287,6 +287,8 @@ export function diffRunDetails(
     const reg = bothComparable && rankB < rankA;
     const imp = bothComparable && rankB > rankA;
 
+    const aTtft = a?.ttftMs ?? a?.waterfall?.ttftMs;
+    const bTtft = b?.ttftMs ?? b?.waterfall?.ttftMs;
     const item: RunDiffItem = {
       key,
       caseId: ref.caseId,
@@ -295,8 +297,8 @@ export function diffRunDetails(
       statusA: a?.status,
       statusB: b?.status,
       ttftDeltaMs:
-        a?.ttftMs !== undefined && b?.ttftMs !== undefined
-          ? Math.round((b.ttftMs - a.ttftMs) * 100) / 100
+        aTtft !== undefined && bTtft !== undefined
+          ? Math.round((bTtft - aTtft) * 100) / 100
           : undefined,
       durationDeltaMs:
         a && b

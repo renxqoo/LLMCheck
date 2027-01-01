@@ -116,10 +116,10 @@ export class ClaudeAgentSdkDriver implements ExecutionDriver {
         });
         const textParts: string[] = [];
         let usage: UsageMetrics = {};
-        const meter = agentMeter("Claude agent");
+        const meter = agentMeter("Claude agent", ctx.protocol);
         for await (const msg of stream) {
           assertNotAborted(ctx.signal);
-          usage = sumUsage(usage, meter(msg));
+          usage = sumUsage(usage, meter(msg), ctx.protocol);
           if (msg.type !== "result") continue;
           if (typeof msg.result === "string") textParts.push(msg.result);
         }
@@ -161,9 +161,9 @@ export class ClaudeAgentSdkDriver implements ExecutionDriver {
     }
     if (isCursorTemplate(task.template)) {
       let accumulated: UsageMetrics = {};
-      const meter = agentMeter("Claude agent");
+      const meter = agentMeter("Claude agent", ctx.protocol);
       return runClaudeChain(ctx, task, mod, (event) => {
-        accumulated = sumUsage(accumulated, meter(event));
+        accumulated = sumUsage(accumulated, meter(event), ctx.protocol);
         return accumulated;
       });
     }
@@ -202,9 +202,13 @@ export class ClaudeAgentSdkDriver implements ExecutionDriver {
         });
 
         let idx = 0;
-        const meter = agentMeter("Claude agent");
+        let lastStepAt = performance.now();
+        const meter = agentMeter("Claude agent", ctx.protocol);
         for await (const msg of stream) {
           assertNotAborted(ctx.signal);
+          const now = performance.now();
+          const stepDurationMs = Math.max(0, Math.round(now - lastStepAt));
+          lastStepAt = now;
           const evUsage = meter(msg);
           if (typeof msg.result === "string" && msg.result) {
             textParts.push(msg.result);
@@ -219,7 +223,7 @@ export class ClaudeAgentSdkDriver implements ExecutionDriver {
             stepIndex,
             action: String(msg.type ?? "event"),
             toolCallsCount: msg.type === "tool_use" ? 1 : 0,
-            durationMs: 0,
+            durationMs: stepDurationMs,
             usage: evUsage,
             ok: msg.type !== "error",
             summary: summary.slice(0, 140),
@@ -236,7 +240,7 @@ export class ClaudeAgentSdkDriver implements ExecutionDriver {
             content: summary.slice(0, 16_000),
             toolCalls: [],
             toolResults: [],
-            durationMs: 0,
+            durationMs: stepDurationMs,
           });
           ctx.onStep?.(rec);
         }

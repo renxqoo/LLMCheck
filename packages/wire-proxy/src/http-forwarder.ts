@@ -29,6 +29,7 @@ export interface HttpForwardRoute {
   readonly maxOutputTokens?: number;
   readonly rewriteRequestBody?: RequestBodyRewriter;
   readonly maxResponseBytes?: number;
+  readonly stallThresholdMs?: number;
   readonly signal?: AbortSignal;
   readonly lifetime: AbortController;
 }
@@ -141,6 +142,9 @@ export function streamSseResponse(params: StreamSseResponseParams): Response {
     knownSecrets: params.knownSecrets,
     uncapped: base.traceMode === "full",
     redact: true,
+    ...(base.route.stallThresholdMs !== undefined
+      ? { stallThresholdMs: base.route.stallThresholdMs }
+      : {}),
   });
 
   const reader = params.upstreamResp.body!.getReader();
@@ -416,7 +420,6 @@ export async function forwardHttpRequest(params: {
             startedAtMs,
             firstByteAtMs,
             completedAtMs,
-            ttftRefMs: firstByteAtMs,
             chunkCount: 0,
           },
           error: err.message,
@@ -449,7 +452,6 @@ export async function forwardHttpRequest(params: {
           startedAtMs,
           firstByteAtMs,
           completedAtMs,
-          ttftRefMs: firstByteAtMs,
           chunkCount: 0,
         },
         error: `Upstream body read failed: ${safeMsg}`,
@@ -488,7 +490,6 @@ export async function forwardHttpRequest(params: {
         startedAtMs,
         firstByteAtMs,
         completedAtMs,
-        ttftRefMs: firstByteAtMs,
         chunkCount: 1,
       },
     }),

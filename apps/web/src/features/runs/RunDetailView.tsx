@@ -29,6 +29,7 @@ import {
   formatDurationCompact,
   formatProtocolLabel,
   formatStatus,
+  localizeRunText,
   useI18n,
   type Locale,
 } from "../../shared/i18n/index.tsx";
@@ -77,6 +78,7 @@ import { WireInspectorTab } from "./WireInspectorTab.tsx";
 type DetailSection =
   | "evaluation"
   | "cases"
+  | "fingerprint"
   | "compare"
   | "waterfall"
   | "wires"
@@ -114,6 +116,9 @@ export function RunDetailView({
   const [artifacts, setArtifacts] = useState<CaseTrajectoryArtifact[]>([]);
   const [baselines, setBaselines] = useState<BaselineRecord[]>([]);
   const [selectedWire, setSelectedWire] = useState<WireExchange | null>(null);
+  const [highlightFrameSeq, setHighlightFrameSeq] = useState<
+    number | undefined
+  >(undefined);
   const [section, setSection] = useState<DetailSection>("cases");
   const [loadingRun, setLoadingRun] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -147,7 +152,26 @@ export function RunDetailView({
     if (section === "evaluation" && detail && !detail.evaluation) {
       setSection("cases");
     }
+    if (
+      section === "fingerprint" &&
+      detail &&
+      detail.fingerprintReports.length === 0
+    ) {
+      setSection("cases");
+    }
   }, [section, detail]);
+
+  const handleJumpToWireById = useCallback(
+    (wireId: string, faultFrameSeq?: number) => {
+      const found = wires.find((w) => w.id === wireId);
+      if (found) {
+        setSelectedWire(found);
+      }
+      setHighlightFrameSeq(faultFrameSeq);
+      setSection("wires");
+    },
+    [wires],
+  );
 
   const [runQuery, setRunQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState<RunStatusFilter>("all");
@@ -578,6 +602,24 @@ export function RunDetailView({
           </p>
         </div>
         <div className="header-actions">
+          {effectiveRunId && railCollapsed && runs.length > 1 && (
+            <select
+              className="select-compact"
+              aria-label={t("快速切换历史报告", "Quick switch run")}
+              value={effectiveRunId}
+              onChange={(e) => onSelectRun(e.target.value)}
+            >
+              {runs.map((r) => (
+                <option key={r.id} value={r.id}>
+                  {r.targetName} · {r.models.join(", ")} (
+                  {r.scorecard.grade !== "N/A"
+                    ? `${r.scorecard.grade} ${r.scorecard.overall}`
+                    : formatStatus(r.status, locale)}
+                  )
+                </option>
+              ))}
+            </select>
+          )}
           {effectiveRunId && (
             <button
               type="button"
@@ -724,7 +766,7 @@ export function RunDetailView({
                           aria-current={isActive ? "true" : undefined}
                           onClick={() => onSelectRun(run.id)}
                         >
-                          <div className="row-between gap-sm">
+                          <div className="row-between gap-xs">
                             <span
                               className="run-list-title"
                               title={run.targetName}
@@ -836,8 +878,8 @@ export function RunDetailView({
 
                 {/* Run Summary Header + Working Export Bar */}
                 <section className="card card-compact">
-                  <div className="row-between row-wrap gap-md">
-                    <div className="stack-xs">
+                  <div className="run-header-row">
+                    <div className="stack-xs flex-1 min-w-0">
                       <div className="row row-wrap gap-sm">
                         <strong className="text-base-strong">
                           {detail.targetName}
@@ -986,7 +1028,7 @@ export function RunDetailView({
                           ? t("任务已中止：", "Run cancelled: ")
                           : t("任务中止原因：", "Termination reason: ")}
                     </strong>
-                    <span>{detail.errorMessage}</span>
+                    <span>{localizeRunText(detail.errorMessage, locale)}</span>
                     {detail.caseTotal > detail.cases.length && (
                       <span className="muted">
                         {" "}
@@ -1000,11 +1042,16 @@ export function RunDetailView({
                 )}
 
                 {!isRunActive(detail.status) && (
-                  <RunVisualOverview detail={detail} wires={wires} />
+                  <RunVisualOverview
+                    detail={detail}
+                    wires={wires}
+                    onOpenFingerprintTab={
+                      detail.fingerprintReports.length > 0
+                        ? () => setSection("fingerprint")
+                        : undefined
+                    }
+                  />
                 )}
-                <FingerprintForensicsSection
-                  reports={detail.fingerprintReports}
-                />
 
                 <div className="row-between row-wrap gap-md">
                   <div
@@ -1022,8 +1069,17 @@ export function RunDetailView({
                                   `达标规则 (${detail.evaluation.ruleResults.length})`,
                                   `Verdict Rules (${detail.evaluation.ruleResults.length})`,
                                 ),
+                                detail.evaluation.verdict === "fail"
+                                  ? "err"
+                                  : detail.evaluation.verdict === "warn"
+                                    ? "warn"
+                                    : undefined,
                               ],
-                            ] as [DetailSection, string][])
+                            ] as [
+                              DetailSection,
+                              string,
+                              "err" | "warn" | undefined,
+                            ][])
                           : []),
                         [
                           "cases",
@@ -1031,26 +1087,59 @@ export function RunDetailView({
                             `用例诊断 (${detail.cases.length})`,
                             `Cases (${detail.cases.length})`,
                           ),
+                          detail.caseFailed > 0 ? "err" : undefined,
                         ],
-                        ["compare", t("并排对比", "Compare")],
-                        ["waterfall", t("耗时瀑布", "Waterfall")],
+                        ...(detail.fingerprintReports.length > 0
+                          ? ([
+                              [
+                                "fingerprint",
+                                t(
+                                  `真伪取证 (${detail.fingerprintReports.length})`,
+                                  `Authenticity (${detail.fingerprintReports.length})`,
+                                ),
+                                detail.fingerprintReports.some(
+                                  (fp) =>
+                                    fp.verdict ===
+                                      "confirmed_tampered_or_substituted" ||
+                                    fp.verdict === "suspicious",
+                                )
+                                  ? "err"
+                                  : undefined,
+                              ],
+                            ] as [
+                              DetailSection,
+                              string,
+                              "err" | "warn" | undefined,
+                            ][])
+                          : []),
+                        ["waterfall", t("耗时瀑布", "Waterfall"), undefined],
                         [
                           "wires",
                           t(
                             `报文抓包 (${wires.length})`,
                             `Wires (${wires.length})`,
                           ),
+                          wires.some(
+                            (w) =>
+                              Boolean(w.error) ||
+                              (w.statusCode !== undefined &&
+                                w.statusCode >= 400),
+                          )
+                            ? "err"
+                            : undefined,
                         ],
+                        ["compare", t("并排对比", "Compare"), undefined],
                         [
                           "trajectories",
                           t(
                             `轨迹时间线 (${artifacts.length + timeline.length})`,
                             `Timeline (${artifacts.length + timeline.length})`,
                           ),
+                          undefined,
                         ],
-                        ["diff", t("基线对比", "Diff")],
-                      ] as [DetailSection, string][]
-                    ).map(([id, label]) => (
+                        ["diff", t("基线对比", "Diff"), undefined],
+                      ] as [DetailSection, string, "err" | "warn" | undefined][]
+                    ).map(([id, label, alertTone]) => (
                       <button
                         key={id}
                         type="button"
@@ -1059,6 +1148,12 @@ export function RunDetailView({
                         className={`segmented-btn ${section === id ? "active" : ""}`}
                         onClick={() => setSection(id)}
                       >
+                        {alertTone && (
+                          <span
+                            className={`status-dot ${alertTone} inline-dot`}
+                            aria-hidden="true"
+                          />
+                        )}
                         {label}
                       </button>
                     ))}
@@ -1077,23 +1172,41 @@ export function RunDetailView({
                     key={detail.id}
                     cases={detail.cases}
                     plannedModels={detail.models}
+                    targetName={detail.targetName}
+                    runId={detail.id}
+                    onJumpToWire={handleJumpToWireById}
                     onCopyError={handleCopyError}
                   />
                 )}
+
+                {section === "fingerprint" &&
+                  detail.fingerprintReports.length > 0 && (
+                    <FingerprintForensicsSection
+                      reports={detail.fingerprintReports}
+                    />
+                  )}
 
                 {section === "compare" && (
                   <CompareOutputsTab cases={detail.cases} />
                 )}
 
                 {section === "waterfall" && (
-                  <LatencyWaterfallTab cases={detail.cases} wires={wires} />
+                  <LatencyWaterfallTab
+                    cases={detail.cases}
+                    wires={wires}
+                    onJumpToWire={(wireId) => handleJumpToWireById(wireId)}
+                  />
                 )}
 
                 {section === "wires" && (
                   <WireInspectorTab
                     wires={wires}
                     selectedWire={selectedWire}
-                    onSelectWire={setSelectedWire}
+                    highlightFrameSeq={highlightFrameSeq}
+                    onSelectWire={(wire) => {
+                      setHighlightFrameSeq(undefined);
+                      setSelectedWire(wire);
+                    }}
                     onCopyError={handleCopyError}
                   />
                 )}
@@ -1105,6 +1218,7 @@ export function RunDetailView({
                     timeline={timeline}
                     wires={wires}
                     onJumpToWire={(wire) => {
+                      setHighlightFrameSeq(undefined);
                       setSelectedWire(wire);
                       setSection("wires");
                     }}

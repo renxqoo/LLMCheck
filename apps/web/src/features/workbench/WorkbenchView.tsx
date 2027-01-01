@@ -1,4 +1,4 @@
-import {useConcurrency} from "../../shared/ui/ConcurrencyField.tsx";
+import { useConcurrency } from "../../shared/ui/ConcurrencyField.tsx";
 import { parseCsvModels } from "../../shared/utils/collections.ts";
 import React, {
   useCallback,
@@ -218,7 +218,11 @@ export function WorkbenchView({
     ? (testSets.find((ts) => ts.name === state.testSetName.trim()) ?? null)
     : null;
 
-  const {override,field} = useConcurrency({scope:"cases",disabled:launching || Boolean(activeRunId),defaultValue:activeTestSet?.defaultConcurrency});
+  const { override, field } = useConcurrency({
+    scope: "cases",
+    disabled: launching || Boolean(activeRunId),
+    defaultValue: activeTestSet?.defaultConcurrency,
+  });
   const activeTarget =
     targets.find((target) => target.name === state.targetName) ?? null;
   const hasEndpoint = state.targetName
@@ -248,12 +252,17 @@ export function WorkbenchView({
     const ac = new AbortController();
     const timer = window.setTimeout(async () => {
       try {
-        const payload = buildRunPayload(state, activeTestSet, activeTarget, override);
+        const payload = buildRunPayload(
+          state,
+          activeTestSet,
+          activeTarget,
+          override,
+        );
         const { plan } = await api.planRun(payload, ac.signal);
         if (!ac.signal.aborted) {
           setEstimate({
             state,
-            concurrency:override,
+            concurrency: override,
             target: activeTarget,
             testSet: activeTestSet,
             result: { payload, plan },
@@ -263,7 +272,7 @@ export function WorkbenchView({
         if (!ac.signal.aborted) {
           setEstimate({
             state,
-            concurrency:override,
+            concurrency: override,
             target: activeTarget,
             testSet: activeTestSet,
             result: { error: err },
@@ -488,7 +497,9 @@ export function WorkbenchView({
                       <div className="inset-tile-label">
                         {t("预估费用", "Est. Cost")}
                       </div>
-                      <div className="inset-tile-value mono">
+                      <div
+                        className={`inset-tile-value mono${planned.estimatedTotalUsd > planned.budgetLimitUsd ? " text-warn" : ""}`}
+                      >
                         ${planned.estimatedTotalUsd.toFixed(3)}
                       </div>
                       <div className="inset-tile-sub">
@@ -503,10 +514,51 @@ export function WorkbenchView({
                         ${planned.budgetLimitUsd}
                       </div>
                       <div className="inset-tile-sub">
-                        {t("在途请求可能超额", "In-flight costs may exceed it")}
+                        {planned.estimatedTotalUsd > planned.budgetLimitUsd
+                          ? t("低于预估费用！", "Below est. cost!")
+                          : t(
+                              "在途请求可能超额",
+                              "In-flight costs may exceed it",
+                            )}
                       </div>
                     </div>
                   </div>
+
+                  {planned.estimatedTotalUsd > planned.budgetLimitUsd &&
+                    !activeTestSet && (
+                      <AlertBanner
+                        variant="warn"
+                        className="mt-sm"
+                        action={
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm shrink-0"
+                            onClick={() => {
+                              const suggested = Math.max(
+                                0.5,
+                                Math.ceil(
+                                  planned.estimatedTotalUsd * 1.25 * 2,
+                                ) / 2,
+                              );
+                              dispatch({
+                                type: "PATCH",
+                                patch: { maxBudgetUsd: suggested },
+                              });
+                            }}
+                          >
+                            {t(
+                              `调高至 $${Math.max(0.5, Math.ceil(planned.estimatedTotalUsd * 1.25 * 2) / 2)}`,
+                              `Raise to $${Math.max(0.5, Math.ceil(planned.estimatedTotalUsd * 1.25 * 2) / 2)}`,
+                            )}
+                          </button>
+                        }
+                      >
+                        {t(
+                          `预估费用 ($${planned.estimatedTotalUsd.toFixed(2)}) 高于当前预算上限 ($${planned.budgetLimitUsd})，执行中途可能触发预算熔断。`,
+                          `Estimated cost ($${planned.estimatedTotalUsd.toFixed(2)}) exceeds your $${planned.budgetLimitUsd} budget cap and may stop mid-run.`,
+                        )}
+                      </AlertBanner>
+                    )}
 
                   {plannedSuites.length > 0 && (
                     <div className="estimate-checklist">

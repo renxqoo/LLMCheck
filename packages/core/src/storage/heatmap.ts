@@ -1,7 +1,8 @@
-import type {
-  HeatmapBucket,
-  MonitorHeatmap,
-  MonitorHeatmapRange,
+import {
+  computeLatencyDistribution,
+  type HeatmapBucket,
+  type MonitorHeatmap,
+  type MonitorHeatmapRange,
 } from "@llmcheck/spec";
 
 export interface MonitorHeatmapTickInput {
@@ -52,8 +53,11 @@ export function computeMonitorHeatmap(params: {
   let totalChecks = 0;
   let totalAvailable = 0;
   const allFullBloods: number[] = [];
-  let hadDrift = false;
-  let latestDriftDetected = false;
+  const evalDriftTicks: Array<{
+    ts: number;
+    drifted: boolean;
+    fullBloodScore?: number;
+  }> = [];
 
   for (const tick of params.ticks) {
     totalChecks += 1;
@@ -76,16 +80,21 @@ export function computeMonitorHeatmap(params: {
         b.fullBloods.push(tick.fullBloodScore);
         allFullBloods.push(tick.fullBloodScore);
       }
-      latestDriftDetected = tick.driftDetected ?? latestDriftDetected;
-      if (tick.driftDetected) {
-        b.driftAlerts += 1;
-        hadDrift = true;
-      }
     }
     if (tick.ttftMs !== undefined) b.ttfts.push(tick.ttftMs);
     b.latencies.push(tick.latencyMs);
     if (tick.decodeTps !== undefined) {
       b.tpsList.push(tick.decodeTps);
+    }
+    if (tick.available && tick.driftDetected !== undefined) {
+      evalDriftTicks.push({
+        ts,
+        drifted: tick.driftDetected === true,
+        fullBloodScore: tick.fullBloodScore,
+      });
+    }
+    if (tick.available && tick.driftDetected === true) {
+      b.driftAlerts += 1;
     }
     bucketMap.set(bucketStartMs, b);
   }
@@ -93,8 +102,7 @@ export function computeMonitorHeatmap(params: {
   const buckets: HeatmapBucket[] = Array.from(bucketMap.entries())
     .sort(([a], [b]) => a - b)
     .map(([startMs, b]) => {
-      b.latencies.sort((x, y) => x - y);
-      const p95Idx = Math.max(0, Math.ceil(0.95 * b.latencies.length) - 1);
+      const latDist = computeLatencyDistribution(b.latencies);
       return {
         bucketStart: new Date(startMs).toISOString(),
         totalChecks: b.total,
@@ -107,7 +115,7 @@ export function computeMonitorHeatmap(params: {
                 (b.ttfts.reduce((s, v) => s + v, 0) / b.ttfts.length) * 100,
               ) / 100
             : undefined,
-        p95LatencyMs: b.latencies[p95Idx],
+        p95LatencyMs: latDist.p95Ms,
         avgFullBloodScore:
           b.fullBloods.length > 0
             ? Math.round(
@@ -135,14 +143,40 @@ export function computeMonitorHeatmap(params: {
         ) / 10
       : undefined;
 
+  let latestEvalTick: MonitorHeatmapTickInput | undefined;
+  let latestEvalTs = 0;
+  for (let i = params.ticks.length - 1; i >= 0; i--) {
+    const t = params.ticks[i];
+    if (t?.available && t.driftDetected !== undefined) {
+      latestEvalTick = t;
+      latestEvalTs = new Date(t.checkedAt).getTime();
+      break;
+    }
+  }
+
+  // Evaluate recent drift & health strictly over a trailing recency window (last 24h & last 10 ticks)
+  // so historical drift weeks ago does not permanently lock a recovered 30d monitor in "degrading".
+  const trailingCutoffMs = latestEvalTs - 24 * 3600_000;
+  const trailingTicks = evalDriftTicks
+    .slice(-10)
+    .filter((t) => t.ts >= trailingCutoffMs);
+  const recentDriftCount = trailingTicks.filter((t) => t.drifted).length;
+  const trailingScores = trailingTicks
+    .map((t) => t.fullBloodScore)
+    .filter((v): v is number => v !== undefined && Number.isFinite(v));
+  const trailingFullBloodRate =
+    trailingScores.length > 0
+      ? trailingScores.reduce((a, b) => a + b, 0) / trailingScores.length
+      : overallFullBloodRate;
+
   const driftStatus: MonitorHeatmap["driftStatus"] =
     allFullBloods.length === 0
       ? undefined
-      : latestDriftDetected
+      : latestEvalTick?.driftDetected
         ? "drifted"
-        : hadDrift ||
-            (overallFullBloodRate !== undefined &&
-              overallFullBloodRate < Math.min(95, driftThreshold + 10))
+        : recentDriftCount > 0 ||
+            (trailingFullBloodRate !== undefined &&
+              trailingFullBloodRate < Math.min(95, driftThreshold + 10))
           ? "degrading"
           : "stable";
 

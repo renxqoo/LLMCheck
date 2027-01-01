@@ -402,6 +402,7 @@ export class PiAgentDriver implements ExecutionDriver {
 
       const { session } = await createAgentSession(options);
       let stepCounter = 0;
+      let lastStepAt = performance.now();
       let failed = false;
       const unsub = session.subscribe?.((ev) => {
         const m = ev.message as Record<string, unknown> | undefined;
@@ -421,8 +422,11 @@ export class PiAgentDriver implements ExecutionDriver {
           hadThinkingTrace = true;
         }
         if (ev.type === "turn_end" || ev.type === "tool_execution_end") {
+          const now = performance.now();
+          const stepDurationMs = Math.max(0, Math.round(now - lastStepAt));
+          lastStepAt = now;
           const evUsage = piUsage(m?.usage ?? ev.usage, ctx.protocol);
-          totalUsage = sumUsage(totalUsage, evUsage);
+          totalUsage = sumUsage(totalUsage, evUsage, ctx.protocol);
           const idx = stepCounter++;
           const summary =
             typeof ev.text === "string" && ev.text
@@ -432,7 +436,7 @@ export class PiAgentDriver implements ExecutionDriver {
             stepIndex: idx,
             action: String(ev.type),
             toolCallsCount: ev.type === "tool_execution_end" ? 1 : 0,
-            durationMs: 0,
+            durationMs: stepDurationMs,
             usage: evUsage,
             ok: !failed && ev.error === undefined && !ev.isError,
             summary,
@@ -449,7 +453,7 @@ export class PiAgentDriver implements ExecutionDriver {
             content: summary,
             toolCalls: [],
             toolResults: [],
-            durationMs: 0,
+            durationMs: stepDurationMs,
           });
           ctx.onStep?.(rec);
         }

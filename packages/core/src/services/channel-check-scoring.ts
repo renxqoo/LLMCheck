@@ -1,6 +1,7 @@
 import { summarizeCache } from "@llmcheck/protocols";
 import {
   CURSOR_PROTOCOL,
+  roundDigits,
   RunPlanInputSchema,
   type ChannelCheckInput,
   type ChannelConnection,
@@ -122,12 +123,15 @@ export function channelPlan(
   });
 }
 
-function mean(values: readonly (number | undefined)[]): number | undefined {
+function mean(
+  values: readonly (number | undefined)[],
+  digits = 2,
+): number | undefined {
   const valid = values.filter(
     (x): x is number => x !== undefined && Number.isFinite(x),
   );
   return valid.length
-    ? valid.reduce((a, b) => a + b, 0) / valid.length
+    ? roundDigits(valid.reduce((a, b) => a + b, 0) / valid.length, digits)
     : undefined;
 }
 
@@ -138,6 +142,47 @@ function sumInt(values: readonly (number | undefined)[]): number | undefined {
   return valid.length
     ? Math.round(valid.reduce((a, b) => a + b, 0))
     : undefined;
+}
+
+function computeAggregatedCacheHitRatePct(
+  rows: ReadonlyArray<{
+    readonly effectiveInputTokens?: number;
+    readonly verifiedCacheReadTokens?: number;
+    readonly cacheReadTokens?: number;
+    readonly cacheHitRatePct?: number;
+  }>,
+): number | undefined {
+  const totalEffIn = rows.reduce(
+    (sum, r) => sum + Math.max(0, r.effectiveInputTokens ?? 0),
+    0,
+  );
+  const totalVerifiedRead = rows.reduce(
+    (sum, r) => sum + Math.max(0, r.verifiedCacheReadTokens ?? 0),
+    0,
+  );
+  const totalReportedRead = rows.reduce(
+    (sum, r) => sum + Math.max(0, r.cacheReadTokens ?? 0),
+    0,
+  );
+  if (totalEffIn > 0) {
+    if (totalVerifiedRead > 0) {
+      return Math.min(
+        100,
+        roundDigits((totalVerifiedRead / totalEffIn) * 100, 1),
+      );
+    }
+    return totalReportedRead > 0 ? 0 : undefined;
+  }
+  // Legacy sample fallback (when effectiveInputTokens was not recorded): treat missing
+  // rounds as 0% hit when any round reported cache reads so 0-hit rounds are never dropped.
+  const anyHit = rows.some(
+    (r) =>
+      r.cacheHitRatePct !== undefined ||
+      (r.cacheReadTokens !== undefined && r.cacheReadTokens > 0),
+  );
+  if (!anyHit || rows.length === 0) return undefined;
+  const sumPct = rows.reduce((sum, r) => sum + (r.cacheHitRatePct ?? 0), 0);
+  return Math.min(100, roundDigits(sumPct / rows.length, 1));
 }
 
 function extractLongTaskName(caseId: string): string {
@@ -156,20 +201,32 @@ function mergeProtocolBreakdowns(
     }
   }
   if (byProto.size === 0) return undefined;
-  return [...byProto.entries()].map(([protocol, rows]) => ({
-    protocol,
-    passed: rows.reduce((acc, r) => acc + r.passed, 0),
-    total: rows.reduce((acc, r) => acc + r.total, 0),
-    ttftMs: mean(rows.map((r) => r.ttftMs)),
-    tps: mean(rows.map((r) => r.tps)),
-    latencyMs: mean(rows.map((r) => r.latencyMs)),
-    cacheReadTokens: sumInt(rows.map((r) => r.cacheReadTokens)),
-    cacheHitRatePct: mean(rows.map((r) => r.cacheHitRatePct)),
-  }));
+  return [...byProto.entries()].map(([protocol, rows]) => {
+    const effIn = sumInt(rows.map((r) => r.effectiveInputTokens));
+    const verifiedRead = sumInt(rows.map((r) => r.verifiedCacheReadTokens));
+    return {
+      protocol,
+      passed: rows.reduce((acc, r) => acc + r.passed, 0),
+      total: rows.reduce((acc, r) => acc + r.total, 0),
+      ttftMs: mean(rows.map((r) => r.ttftMs)),
+      tps: mean(rows.map((r) => r.tps)),
+      latencyMs: mean(rows.map((r) => r.latencyMs)),
+      cacheReadTokens: sumInt(rows.map((r) => r.cacheReadTokens)),
+      ...(verifiedRead !== undefined
+        ? { verifiedCacheReadTokens: verifiedRead }
+        : {}),
+      ...(effIn !== undefined ? { effectiveInputTokens: effIn } : {}),
+      cacheHitRatePct: computeAggregatedCacheHitRatePct(rows),
+    };
+  });
+}
+
+function isPassedCaseStatus(status: string): boolean {
+  return status === "passed" || status === "flaky";
 }
 
 export function recordCheck(sample: CheckSample, run: RunDetail): void {
-  const bad = run.cases.find((c) => c.status !== "passed");
+  const bad = run.cases.find((c) => !isPassedCaseStatus(c.status));
   const badReason = bad
     ? [
         bad.protocol,
@@ -183,11 +240,11 @@ export function recordCheck(sample: CheckSample, run: RunDetail): void {
     ? (bad.diagnostics[0]?.category ?? `CASE_${bad.status.toUpperCase()}`)
     : undefined;
 
-  const metrics = run.cases.filter((c) => c.status === "passed");
+  const metrics = run.cases.filter((c) => isPassedCaseStatus(c.status));
   const incomplete =
     run.status !== "completed" || run.cases.length !== sample.total;
   sample.state = run.status;
-  sample.passed = run.casePassed;
+  sample.passed = run.casePassed + (run.caseFlaky ?? 0);
   sample.failures = run.caseFailed;
   sample.warnings = run.caseWarned;
   sample.usd = run.estimatedCostUsd;
@@ -221,8 +278,11 @@ export function recordCheck(sample: CheckSample, run: RunDetail): void {
     mean(metrics.map((c) => c.waterfall?.decodeTps ?? c.tps)) ??
     mean(metrics.map((c) => c.waterfall?.e2eTps));
 
+  // KV / Prompt Cache metrics across all executed cases in the run
   const cache = summarizeCache(run.cases, run.economics?.totalInputTokens);
   sample.cacheReadTokens = cache.read || undefined;
+  sample.verifiedCacheReadTokens = cache.verified || undefined;
+  sample.effectiveInputTokens = cache.input || undefined;
   sample.cacheCreationTokens = cache.created || undefined;
   sample.cacheHitRatePct = cache.hitRatePct;
   sample.cacheSpeedupRatio = cache.speedupRatio;
@@ -237,7 +297,7 @@ export function recordCheck(sample: CheckSample, run: RunDetail): void {
   if (protoGroups.size > 0) {
     sample.protocolBreakdown = [...protoGroups.entries()].map(
       ([protocol, list]) => {
-        const passedList = list.filter((c) => c.status === "passed");
+        const passedList = list.filter((c) => isPassedCaseStatus(c.status));
         const group = summarizeCache(list);
         return {
           protocol,
@@ -249,6 +309,10 @@ export function recordCheck(sample: CheckSample, run: RunDetail): void {
             mean(passedList.map((c) => c.waterfall?.e2eTps)),
           latencyMs: mean(passedList.map((c) => c.durationMs)),
           cacheReadTokens: group.read || undefined,
+          ...(group.verified > 0
+            ? { verifiedCacheReadTokens: group.verified }
+            : {}),
+          ...(group.input > 0 ? { effectiveInputTokens: group.input } : {}),
           cacheHitRatePct: group.hitRatePct,
         };
       },
@@ -268,7 +332,7 @@ export function recordCheck(sample: CheckSample, run: RunDetail): void {
         driver: c.driver,
         steps: Number(c.metrics.stepsExecuted ?? 0),
         target: targetSteps,
-        passed: c.status === "passed",
+        passed: isPassedCaseStatus(c.status),
       };
     });
 }
@@ -281,7 +345,10 @@ function assess(
   const passed = samples.reduce((sum, s) => sum + s.passed, 0);
   const total = samples.reduce((sum, s) => sum + s.total, 0);
   const hasCustomEval = samples.some((s) => s.verdict !== undefined);
-  const avgCustomScore = mean(samples.map((s) => s.customScore));
+  const avgCustomScore = mean(
+    samples.map((s) => s.customScore),
+    1,
+  );
   const mergedRuleFailures = Array.from(
     new Set(samples.flatMap((s) => s.ruleFailures ?? [])),
   );
@@ -308,7 +375,7 @@ function assess(
     usd: samples.reduce((sum, s) => sum + s.usd, 0),
     cacheReadTokens: sumInt(samples.map((s) => s.cacheReadTokens)),
     cacheCreationTokens: sumInt(samples.map((s) => s.cacheCreationTokens)),
-    cacheHitRatePct: mean(samples.map((s) => s.cacheHitRatePct)),
+    cacheHitRatePct: computeAggregatedCacheHitRatePct(samples),
     cacheSpeedupRatio: mean(samples.map((s) => s.cacheSpeedupRatio)),
     protocolBreakdown: mergeProtocolBreakdowns(samples),
     ...(evalVerdict ? { evaluationVerdict: evalVerdict } : {}),

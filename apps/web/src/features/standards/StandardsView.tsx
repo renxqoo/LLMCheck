@@ -20,6 +20,12 @@ import {
   LoadingState,
   StatusPill,
 } from "../../shared/ui/index.ts";
+import {
+  ALL_ERROR_CATEGORIES,
+  ATTRIBUTION_OWNER_META,
+  FAILURE_STAGE_PIPELINE,
+  getOwnerMeta,
+} from "../../shared/utils/errorDiagnostics.ts";
 import { toErrorMessage } from "../../shared/utils/errors.ts";
 import {
   formatMetricCategoryLabel,
@@ -31,7 +37,7 @@ import {
   METRIC_CATEGORY_ORDER,
 } from "../testsets/testSetHelpers.ts";
 
-type CatalogTab = "rules" | "metrics";
+type CatalogTab = "rules" | "metrics" | "errors";
 
 export function StandardsView() {
   const { locale, t } = useI18n();
@@ -45,6 +51,8 @@ export function StandardsView() {
     MetricCatalogEntry["category"] | "all"
   >("all");
   const [metricQuery, setMetricQuery] = useState("");
+  const [errorOwnerFilter, setErrorOwnerFilter] = useState<string>("all");
+  const [errorQuery, setErrorQuery] = useState("");
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -141,6 +149,25 @@ export function StandardsView() {
     });
   }, [metricCategory, metricQuery]);
 
+  const visibleErrorCategories = useMemo(() => {
+    const q = errorQuery.trim().toLowerCase();
+    return ALL_ERROR_CATEGORIES.filter((cat) => {
+      if (errorOwnerFilter !== "all" && cat.defaultOwner !== errorOwnerFilter) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        cat.id.toLowerCase().includes(q) ||
+        cat.zhTitle.toLowerCase().includes(q) ||
+        cat.enTitle.toLowerCase().includes(q) ||
+        cat.zhSummary.toLowerCase().includes(q) ||
+        cat.enSummary.toLowerCase().includes(q) ||
+        cat.zhFix.toLowerCase().includes(q) ||
+        cat.enFix.toLowerCase().includes(q)
+      );
+    });
+  }, [errorOwnerFilter, errorQuery]);
+
   return (
     <div className="bento-stack">
       <div className="page-header">
@@ -184,6 +211,18 @@ export function StandardsView() {
               `Metric Catalog (${METRIC_CATALOG.length})`,
             )}
           </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "errors"}
+            className={`segmented-btn ${activeTab === "errors" ? "active" : ""}`}
+            onClick={() => setActiveTab("errors")}
+          >
+            {t(
+              `错误与排障字典 (${ALL_ERROR_CATEGORIES.length})`,
+              `Error Taxonomy (${ALL_ERROR_CATEGORIES.length})`,
+            )}
+          </button>
         </div>
       </div>
 
@@ -193,7 +232,166 @@ export function StandardsView() {
         </AlertBanner>
       )}
 
-      {activeTab === "metrics" ? (
+      {activeTab === "errors" ? (
+        <div className="bento-stack">
+          <section className="card">
+            <div className="card-head card-head-compact">
+              <div>
+                <h2 className="card-title">
+                  {t(
+                    "9 阶段请求故障定位模型与 7 类归属方",
+                    "9-Stage Failure Locator & 7 Attribution Owners",
+                  )}
+                </h2>
+                <p className="card-desc">
+                  {t(
+                    "每次报错都会自动标注断点位置、标准错误分类、上游原始信息与责任归属，帮助普通用户快速区分「自己配置问题」与「渠道商网关缺陷」。",
+                    "Every error is classified by failure stage, canonical category, parsed upstream message, and attribution owner.",
+                  )}
+                </p>
+              </div>
+            </div>
+
+            <div className="std-stage-grid mt-sm">
+              {FAILURE_STAGE_PIPELINE.map((st) => (
+                <div key={st.id} className="inset-tile">
+                  <div className="row-between gap-xs">
+                    <span className="fw-semibold text-sm">
+                      {st.order}. {locale === "zh" ? st.zhLabel : st.enLabel}
+                    </span>
+                    <span className="mono text-xs muted">{st.id}</span>
+                  </div>
+                  <div className="muted text-xs mt-2xs">
+                    {locale === "zh" ? st.zhDesc : st.enDesc}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </section>
+
+          <section className="card">
+            <div className="card-head card-head-compact">
+              <div>
+                <h2 className="card-title">
+                  {t(
+                    `22 类标准错误分类与修复建议（${visibleErrorCategories.length} / ${ALL_ERROR_CATEGORIES.length}）`,
+                    `Canonical Error Categories & Remediation (${visibleErrorCategories.length} / ${ALL_ERROR_CATEGORIES.length})`,
+                  )}
+                </h2>
+                <p className="card-desc">
+                  {t(
+                    "按责任归属方或关键词筛选，查看每类报错的含义与标准排障动作。",
+                    "Filter by attribution owner or keyword to inspect error definitions and recommended fixes.",
+                  )}
+                </p>
+              </div>
+              <div className="input-search-wrap search-wide">
+                <input
+                  type="search"
+                  placeholder={t(
+                    "搜索错误码、现象或修复建议…",
+                    "Search error code, symptom, or fix…",
+                  )}
+                  value={errorQuery}
+                  onChange={(e) => setErrorQuery(e.target.value)}
+                />
+                <span className="input-search-icon">
+                  <Icons.Search size={14} />
+                </span>
+              </div>
+            </div>
+
+            <div className="chip-group mt-0 mb-md">
+              <button
+                type="button"
+                className={`chip ${errorOwnerFilter === "all" ? "selected" : ""}`}
+                onClick={() => setErrorOwnerFilter("all")}
+              >
+                <span>{t("全部归属", "All Owners")}</span>
+                <span className="chip-count">
+                  {ALL_ERROR_CATEGORIES.length}
+                </span>
+              </button>
+              {Object.values(ATTRIBUTION_OWNER_META).map((owner) => {
+                const count = ALL_ERROR_CATEGORIES.filter(
+                  (c) => c.defaultOwner === owner.id,
+                ).length;
+                if (count === 0) return null;
+                return (
+                  <button
+                    key={owner.id}
+                    type="button"
+                    className={`chip ${errorOwnerFilter === owner.id ? "selected" : ""}`}
+                    onClick={() => setErrorOwnerFilter(owner.id)}
+                  >
+                    <span>
+                      {locale === "zh" ? owner.zhLabel : owner.enLabel}
+                    </span>
+                    <span className="chip-count">{count}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="table-wrap">
+              <table className="table">
+                <thead>
+                  <tr>
+                    <th className="nowrap">
+                      {t("错误类型 / 代码", "Error / Code")}
+                    </th>
+                    <th className="nowrap">
+                      {t("严重度 / 默认归属", "Severity / Owner")}
+                    </th>
+                    <th>{t("现象说明", "Symptom")}</th>
+                    <th>{t("推荐修复建议", "Recommended Remediation")}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {visibleErrorCategories.map((cat) => {
+                    const owner = getOwnerMeta(cat.defaultOwner);
+                    return (
+                      <tr key={cat.id}>
+                        <td>
+                          <div className="fw-semibold text-sm">
+                            {locale === "zh" ? cat.zhTitle : cat.enTitle}
+                          </div>
+                          <div className="mono text-xs muted mt-2xs">
+                            {cat.id}
+                          </div>
+                        </td>
+                        <td className="nowrap">
+                          <div className="stack-xs">
+                            <StatusPill
+                              label={
+                                cat.severity === "critical"
+                                  ? t("严重故障", "Critical")
+                                  : cat.severity === "warning"
+                                    ? t("警告", "Warning")
+                                    : t("错误", "Error")
+                              }
+                              tone={cat.severity === "warning" ? "warn" : "err"}
+                            />
+                            <span className="text-xs muted">
+                              {locale === "zh" ? owner.zhLabel : owner.enLabel}
+                            </span>
+                          </div>
+                        </td>
+                        <td className="text-sm">
+                          {locale === "zh" ? cat.zhSummary : cat.enSummary}
+                        </td>
+                        <td className="text-sm muted">
+                          {locale === "zh" ? cat.zhFix : cat.enFix}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        </div>
+      ) : activeTab === "metrics" ? (
         <section className="card">
           <div className="card-head card-head-compact">
             <div>

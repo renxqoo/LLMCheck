@@ -163,9 +163,13 @@ export function extractUsageFromWires(
       ? wire.sseFrames.filter((f) => !f.isComment).map((f) => f.data)
       : [wire.responseBodyPreview];
     const meter: UsageMetrics = {};
+    let sawAnthropicSseUsage = false;
     for (const raw of frames) {
       const body = parseJsonObject(raw);
       if (!body) continue;
+      if (body.type === "message_start" || body.type === "message_delta") {
+        sawAnthropicSseUsage = true;
+      }
       const parsed = parseFrameUsageWithAdapters(body, wire.protocol);
       if (!parsed) continue;
       for (const key of Object.keys(parsed) as (keyof UsageMetrics)[]) {
@@ -175,17 +179,20 @@ export function extractUsageFromWires(
         }
       }
     }
-    // Messages has no wire total. A message_start subtotal is obsolete
-    // once message_delta updates the cumulative output count.
+    if (!Object.keys(meter).length) continue;
+    const protocol = sawAnthropicSseUsage
+      ? "anthropic-messages"
+      : (wire.protocol as ProtocolId | undefined);
+    // Recompute totals after reconciling cumulative SSE snapshots.
     if (
-      wire.protocol === "anthropic-messages" ||
-      (wire.protocol === "gemini-generate" && meter.totalTokens === undefined)
+      protocol === "anthropic-messages" ||
+      (protocol === "gemini-generate" && meter.totalTokens === undefined)
     ) {
       meter.totalTokens =
-        effectiveInputTokens(meter, wire.protocol) +
-        effectiveOutputTokens(meter, wire.protocol);
+        effectiveInputTokens(meter, protocol) +
+        effectiveOutputTokens(meter, protocol);
     }
-    total = mergeUsage(total, meter);
+    total = mergeUsage(total, meter, protocol);
   }
   return total;
 }

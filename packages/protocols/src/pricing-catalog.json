@@ -1,5 +1,5 @@
 {
-  "catalogVersion": "2026.12.1",
+  "catalogVersion": "2026.12.2",
   "defaultPricing": {
     "inputPerMillionUsd": 3.0,
     "outputPerMillionUsd": 15.0,
@@ -8,12 +8,109 @@
   },
   "rules": [
     {
-      "pattern": "^gpt-image-2\\.6-(flare|sunburst)(?:$|-)",
+      "pattern": "(?:^|[/:_-])gpt-image-2\\.6-(flare|sunburst)(?:$|-)",
       "pricing": {
         "inputPerMillionUsd": 5,
         "outputPerMillionUsd": 30,
         "cacheReadPerMillionUsd": 1.25,
-        "cacheWritePerMillionUsd": 5
+        "cacheWritePerMillionUsd": 5,
+        "fixedCallUsd": 0.04
+      }
+    },
+    {
+      "pattern": "gpt-image-1-mini",
+      "pricing": {
+        "inputPerMillionUsd": 2,
+        "outputPerMillionUsd": 8,
+        "cacheReadPerMillionUsd": 0.5,
+        "cacheWritePerMillionUsd": 2,
+        "fixedCallUsd": 0.02
+      }
+    },
+    {
+      "pattern": "gpt-image-1|dall-e-3|imagen",
+      "pricing": {
+        "inputPerMillionUsd": 5,
+        "outputPerMillionUsd": 40,
+        "cacheReadPerMillionUsd": 1.25,
+        "cacheWritePerMillionUsd": 5,
+        "fixedCallUsd": 0.04
+      }
+    },
+    {
+      "pattern": "sora|veo",
+      "pricing": {
+        "inputPerMillionUsd": 5,
+        "outputPerMillionUsd": 20,
+        "cacheReadPerMillionUsd": 1.25,
+        "cacheWritePerMillionUsd": 5,
+        "fixedCallUsd": 0.2
+      }
+    },
+    {
+      "pattern": "gpt-4o-mini-tts|tts-1-hd|tts-1",
+      "pricing": {
+        "inputPerMillionUsd": 0.6,
+        "outputPerMillionUsd": 12,
+        "cacheReadPerMillionUsd": 0.6,
+        "cacheWritePerMillionUsd": 0.6,
+        "fixedCallUsd": 0.001
+      }
+    },
+    {
+      "pattern": "gpt-4o-(?:mini-)?transcribe|whisper",
+      "pricing": {
+        "inputPerMillionUsd": 2.5,
+        "outputPerMillionUsd": 10,
+        "cacheReadPerMillionUsd": 2.5,
+        "cacheWritePerMillionUsd": 2.5,
+        "fixedCallUsd": 0.001
+      }
+    },
+    {
+      "pattern": "realtime",
+      "pricing": {
+        "inputPerMillionUsd": 4,
+        "outputPerMillionUsd": 16,
+        "cacheReadPerMillionUsd": 0.4,
+        "cacheWritePerMillionUsd": 4,
+        "fixedCallUsd": 0.005
+      }
+    },
+    {
+      "pattern": "text-embedding-3-small",
+      "pricing": {
+        "inputPerMillionUsd": 0.02,
+        "outputPerMillionUsd": 0,
+        "cacheReadPerMillionUsd": 0.02,
+        "cacheWritePerMillionUsd": 0.02
+      }
+    },
+    {
+      "pattern": "text-embedding-3-large",
+      "pricing": {
+        "inputPerMillionUsd": 0.13,
+        "outputPerMillionUsd": 0,
+        "cacheReadPerMillionUsd": 0.13,
+        "cacheWritePerMillionUsd": 0.13
+      }
+    },
+    {
+      "pattern": "text-embedding|gemini-embedding|embedding",
+      "pricing": {
+        "inputPerMillionUsd": 0.1,
+        "outputPerMillionUsd": 0,
+        "cacheReadPerMillionUsd": 0.1,
+        "cacheWritePerMillionUsd": 0.1
+      }
+    },
+    {
+      "pattern": "(?:claude-)?(?:opus-4[.-][5-9]|opus-5|4[.-][5-9]-opus|5[.-]\\d-opus)",
+      "pricing": {
+        "inputPerMillionUsd": 5,
+        "outputPerMillionUsd": 25,
+        "cacheReadPerMillionUsd": 0.5,
+        "cacheWritePerMillionUsd": 6.25
       }
     },
     {
@@ -35,6 +132,15 @@
       }
     },
     {
+      "pattern": "haiku-(?:4[.-]5|5)|(?:4[.-]5|5[.-]\\d)-haiku",
+      "pricing": {
+        "inputPerMillionUsd": 1,
+        "outputPerMillionUsd": 5,
+        "cacheReadPerMillionUsd": 0.1,
+        "cacheWritePerMillionUsd": 1.25
+      }
+    },
+    {
       "pattern": "haiku",
       "pricing": {
         "inputPerMillionUsd": 0.8,
@@ -44,21 +150,120 @@
       }
     },
     {
-      "pattern": "gpt-5(?:-|\\.|_)?(?:4-)?mini|gpt-4o-mini|gpt-4\\.1-mini|o4-mini|o3-mini",
+      "pattern": "o1-pro",
       "pricing": {
-        "inputPerMillionUsd": 0.3,
-        "outputPerMillionUsd": 1.2,
-        "cacheReadPerMillionUsd": 0.075,
-        "cacheWritePerMillionUsd": 0.3
+        "inputPerMillionUsd": 150,
+        "outputPerMillionUsd": 600,
+        "cacheReadPerMillionUsd": 75,
+        "cacheWritePerMillionUsd": 150
       }
     },
     {
-      "pattern": "gpt-5|gpt-6|gpt-4o|gpt-4\\.1|o3|o1",
+      "pattern": "o3-pro",
       "pricing": {
-        "inputPerMillionUsd": 5,
-        "outputPerMillionUsd": 20,
+        "inputPerMillionUsd": 20,
+        "outputPerMillionUsd": 80,
+        "cacheReadPerMillionUsd": 5,
+        "cacheWritePerMillionUsd": 20
+      }
+    },
+    {
+      "pattern": "o1-mini|o3-mini|o4-mini",
+      "pricing": {
+        "inputPerMillionUsd": 1.1,
+        "outputPerMillionUsd": 4.4,
+        "cacheReadPerMillionUsd": 0.275,
+        "cacheWritePerMillionUsd": 1.1
+      }
+    },
+    {
+      "pattern": "(?:^|[/:_-])o1(?:$|[.-])",
+      "pricing": {
+        "inputPerMillionUsd": 15,
+        "outputPerMillionUsd": 60,
+        "cacheReadPerMillionUsd": 7.5,
+        "cacheWritePerMillionUsd": 15
+      }
+    },
+    {
+      "pattern": "(?:^|[/:_-])o3(?:$|[.-])",
+      "pricing": {
+        "inputPerMillionUsd": 2,
+        "outputPerMillionUsd": 8,
+        "cacheReadPerMillionUsd": 0.5,
+        "cacheWritePerMillionUsd": 2
+      }
+    },
+    {
+      "pattern": "gpt-5(?:\\.\\d+)?-nano|gpt-4\\.1-nano",
+      "pricing": {
+        "inputPerMillionUsd": 0.05,
+        "outputPerMillionUsd": 0.4,
+        "cacheReadPerMillionUsd": 0.005,
+        "cacheWritePerMillionUsd": 0.05
+      }
+    },
+    {
+      "pattern": "gpt-4o-mini",
+      "pricing": {
+        "inputPerMillionUsd": 0.15,
+        "outputPerMillionUsd": 0.6,
+        "cacheReadPerMillionUsd": 0.075,
+        "cacheWritePerMillionUsd": 0.15
+      }
+    },
+    {
+      "pattern": "gpt-4\\.1-mini",
+      "pricing": {
+        "inputPerMillionUsd": 0.4,
+        "outputPerMillionUsd": 1.6,
+        "cacheReadPerMillionUsd": 0.1,
+        "cacheWritePerMillionUsd": 0.4
+      }
+    },
+    {
+      "pattern": "gpt-5(?:[.-]\\d+)?(?:-|\\.|_)?mini",
+      "pricing": {
+        "inputPerMillionUsd": 0.25,
+        "outputPerMillionUsd": 2,
+        "cacheReadPerMillionUsd": 0.025,
+        "cacheWritePerMillionUsd": 0.25
+      }
+    },
+    {
+      "pattern": "gpt-4\\.1",
+      "pricing": {
+        "inputPerMillionUsd": 2,
+        "outputPerMillionUsd": 8,
+        "cacheReadPerMillionUsd": 0.5,
+        "cacheWritePerMillionUsd": 2
+      }
+    },
+    {
+      "pattern": "gpt-4o",
+      "pricing": {
+        "inputPerMillionUsd": 2.5,
+        "outputPerMillionUsd": 10,
         "cacheReadPerMillionUsd": 1.25,
-        "cacheWritePerMillionUsd": 5
+        "cacheWritePerMillionUsd": 2.5
+      }
+    },
+    {
+      "pattern": "gpt-5|gpt-6",
+      "pricing": {
+        "inputPerMillionUsd": 1.25,
+        "outputPerMillionUsd": 10,
+        "cacheReadPerMillionUsd": 0.125,
+        "cacheWritePerMillionUsd": 1.25
+      }
+    },
+    {
+      "pattern": "gemini.*flash-lite",
+      "pricing": {
+        "inputPerMillionUsd": 0.075,
+        "outputPerMillionUsd": 0.3,
+        "cacheReadPerMillionUsd": 0.01875,
+        "cacheWritePerMillionUsd": 0.075
       }
     },
     {
@@ -89,6 +294,15 @@
       }
     },
     {
+      "pattern": "grok.*(?:mini|fast)",
+      "pricing": {
+        "inputPerMillionUsd": 0.3,
+        "outputPerMillionUsd": 0.5,
+        "cacheReadPerMillionUsd": 0.075,
+        "cacheWritePerMillionUsd": 0.3
+      }
+    },
+    {
       "pattern": "grok",
       "pricing": {
         "inputPerMillionUsd": 3,
@@ -98,7 +312,43 @@
       }
     },
     {
-      "pattern": "deepseek|qwen|glm|kimi|minimax|mistral|llama",
+      "pattern": "deepseek-(?:r1|reasoner)",
+      "pricing": {
+        "inputPerMillionUsd": 0.55,
+        "outputPerMillionUsd": 2.19,
+        "cacheReadPerMillionUsd": 0.14,
+        "cacheWritePerMillionUsd": 0.55
+      }
+    },
+    {
+      "pattern": "deepseek",
+      "pricing": {
+        "inputPerMillionUsd": 0.27,
+        "outputPerMillionUsd": 1.1,
+        "cacheReadPerMillionUsd": 0.07,
+        "cacheWritePerMillionUsd": 0.27
+      }
+    },
+    {
+      "pattern": "qwen.*(?:turbo|flash)",
+      "pricing": {
+        "inputPerMillionUsd": 0.05,
+        "outputPerMillionUsd": 0.2,
+        "cacheReadPerMillionUsd": 0.01,
+        "cacheWritePerMillionUsd": 0.05
+      }
+    },
+    {
+      "pattern": "qwen.*max",
+      "pricing": {
+        "inputPerMillionUsd": 1.6,
+        "outputPerMillionUsd": 6.4,
+        "cacheReadPerMillionUsd": 0.4,
+        "cacheWritePerMillionUsd": 1.6
+      }
+    },
+    {
+      "pattern": "qwen|glm|kimi|minimax|mistral|llama",
       "pricing": {
         "inputPerMillionUsd": 0.5,
         "outputPerMillionUsd": 2,

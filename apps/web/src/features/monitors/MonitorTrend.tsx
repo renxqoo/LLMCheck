@@ -2,11 +2,18 @@ import React from "react";
 import type { MonitorHeatmap } from "@llmcheck/spec";
 import {
   formatDateTime,
+  formatDurationCompact,
   formatStatus,
   useI18n,
   type Locale,
 } from "../../shared/i18n/index.tsx";
-import { MonochromeBars } from "../../shared/ui/index.ts";
+import {
+  InteractiveTrendChart,
+  MonochromeBars,
+  UptimeHeatmapStrip,
+  type HeatmapBlockItem,
+  type TrendPoint,
+} from "../../shared/ui/index.ts";
 
 export interface MonitorTrendBucketRow {
   timestampMs: number;
@@ -66,44 +73,76 @@ export function MonitorTrend({ data }: { data: MonitorHeatmap }) {
 
   const { unitHours, rows, maxP95 } = buildMonitorTrendBuckets(data, locale);
 
+  const heatmapItems: HeatmapBlockItem[] = rows.map(
+    ({ timestampMs, timeLabel, bucket }) => {
+      if (!bucket) {
+        return {
+          key: `av-${timestampMs}`,
+          label: timeLabel,
+          status: "empty",
+          detail: t("无观测数据", "No observations"),
+        };
+      }
+      const status: HeatmapBlockItem["status"] =
+        bucket.availabilityRate < 0.9
+          ? "err"
+          : bucket.availabilityRate < 0.99
+            ? "warn"
+            : "ok";
+      return {
+        key: `av-${timestampMs}`,
+        label: timeLabel,
+        status,
+        detail: `${(bucket.availabilityRate * 100).toFixed(1)}% (${bucket.availableChecks}/${bucket.totalChecks}) · P95 ${bucket.p95LatencyMs !== undefined ? formatDurationCompact(bucket.p95LatencyMs) : "—"}`,
+      };
+    },
+  );
+
+  const latencyPoints: TrendPoint[] = rows
+    .filter((r) => r.bucket?.p95LatencyMs !== undefined)
+    .map(({ timestampMs, timeLabel, bucket }) => ({
+      key: `p95-${timestampMs}`,
+      label: timeLabel,
+      value: Math.round(bucket!.p95LatencyMs!),
+      subLabel:
+        bucket?.avgTtftMs !== undefined
+          ? `TTFT ${formatDurationCompact(bucket.avgTtftMs)}`
+          : undefined,
+      tone:
+        bucket!.p95LatencyMs! > 8000
+          ? "err"
+          : bucket!.p95LatencyMs! > 3000
+            ? "warn"
+            : "ok",
+    }));
+
   return (
     <div className="stack-md mt-md">
       <div>
         <div className="section-label mt-0">
           <span>
             {t(
-              `可用率 · ${unitHours}h 分桶`,
-              `Availability · ${unitHours}h buckets`,
+              `可用率热力条 · ${unitHours}h 分桶`,
+              `SLA Availability Strip · ${unitHours}h buckets`,
             )}
           </span>
           <span className="section-hint">
             {change !== undefined
               ? t(
                   `较上一分桶 ${change >= 0 ? "+" : ""}${change.toFixed(1)} pp`,
-                  `${change >= 0 ? "+" : ""}${change.toFixed(1)} pp vs previous bucket`,
+                  `${change >= 0 ? "+" : ""}${change.toFixed(1)} pp vs previous`,
                 )
               : t("已观测 1 个分桶", "1 observed bucket")}
           </span>
         </div>
-        <MonochromeBars
-          compact
-          items={rows.map(({ timestampMs, timeLabel, bucket }, i) => ({
-            key: `av-${timestampMs}`,
-            valuePct: bucket ? bucket.availabilityRate * 100 : 0,
-            highlight: Boolean(bucket && i === rows.length - 1),
-            tone: !bucket
-              ? "mono"
-              : bucket.availabilityRate < 0.9
-                ? "err"
-                : bucket.availabilityRate < 0.99
-                  ? "warn"
-                  : "mono",
-            title:
-              timeLabel +
-              (bucket
-                ? ` · ${bucket.availableChecks}/${bucket.totalChecks} ${t("可用", "available")} · P95 ${bucket.p95LatencyMs?.toFixed(0) ?? "—"} ms`
-                : t(" · 无观测数据", " · No observations")),
-          }))}
+        <UptimeHeatmapStrip
+          items={heatmapItems}
+          startLabel={rows[0]?.timeLabel}
+          endLabel={rows.at(-1)?.timeLabel}
+          emptyHint={t(
+            "绿 ≥99% · 黄 90–99% · 红 <90%",
+            "Green ≥99% · Amber 90–99% · Red <90%",
+          )}
         />
       </div>
 
@@ -111,35 +150,45 @@ export function MonitorTrend({ data }: { data: MonitorHeatmap }) {
         <div className="section-label mt-0">
           <span>
             {t(
-              `P95 延迟 · ${unitHours}h 分桶`,
-              `P95 Latency · ${unitHours}h buckets`,
+              `P95 延迟曲线 · ${unitHours}h 分桶`,
+              `P95 Latency Curve · ${unitHours}h buckets`,
             )}
           </span>
           <span className="section-hint mono">
             {t(
-              `峰值 ${Math.round(maxP95)} ms`,
-              `Peak ${Math.round(maxP95)} ms`,
+              `峰值 ${formatDurationCompact(maxP95)}`,
+              `Peak ${formatDurationCompact(maxP95)}`,
             )}
           </span>
         </div>
-        <MonochromeBars
-          compact
-          items={rows.map(({ timestampMs, timeLabel, bucket }, i) => ({
-            key: `p95-${timestampMs}`,
-            valuePct:
-              bucket?.p95LatencyMs !== undefined
-                ? (100 * bucket.p95LatencyMs) / maxP95
-                : 0,
-            highlight: Boolean(
-              bucket?.p95LatencyMs !== undefined && i === rows.length - 1,
-            ),
-            title:
-              timeLabel +
-              (bucket
-                ? ` · P95 ${bucket.p95LatencyMs?.toFixed(0) ?? "—"} ms · TTFT ${bucket.avgTtftMs?.toFixed(0) ?? "—"} ms`
-                : t(" · 无观测数据", " · No observations")),
-          }))}
-        />
+        {latencyPoints.length >= 2 ? (
+          <InteractiveTrendChart
+            points={latencyPoints}
+            height={78}
+            yMin={0}
+            formatValue={(v) => formatDurationCompact(v)}
+            ariaLabel={t("P95 延迟趋势", "P95 Latency Trend")}
+          />
+        ) : (
+          <MonochromeBars
+            compact
+            items={rows.map(({ timestampMs, timeLabel, bucket }, i) => ({
+              key: `p95-${timestampMs}`,
+              valuePct:
+                bucket?.p95LatencyMs !== undefined
+                  ? (100 * bucket.p95LatencyMs) / maxP95
+                  : 0,
+              highlight: Boolean(
+                bucket?.p95LatencyMs !== undefined && i === rows.length - 1,
+              ),
+              title:
+                timeLabel +
+                (bucket
+                  ? ` · P95 ${bucket.p95LatencyMs?.toFixed(0) ?? "—"} ms · TTFT ${bucket.avgTtftMs?.toFixed(0) ?? "—"} ms`
+                  : t(" · 无观测数据", " · No observations")),
+            }))}
+          />
+        )}
       </div>
 
       {data.overallFullBloodRate !== undefined && (
@@ -166,7 +215,7 @@ export function MonitorTrend({ data }: { data: MonitorHeatmap }) {
                 : bucket?.avgFullBloodScore !== undefined &&
                     bucket.avgFullBloodScore < 85
                   ? "warn"
-                  : "mono",
+                  : "ok",
               title:
                 timeLabel +
                 (bucket?.avgFullBloodScore !== undefined
@@ -176,12 +225,6 @@ export function MonitorTrend({ data }: { data: MonitorHeatmap }) {
           />
         </div>
       )}
-
-      <div className="trend-axis">
-        <span>{rows[0]?.timeLabel}</span>
-        <span>{t("空白柱表示无观测", "Blank bars = no observations")}</span>
-        <span>{rows.at(-1)?.timeLabel}</span>
-      </div>
     </div>
   );
 }

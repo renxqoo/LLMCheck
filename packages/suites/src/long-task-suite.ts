@@ -32,6 +32,9 @@ export function buildLongTaskSuiteCases(params: {
     estimatedTokens: isCursorTemplate(template)
       ? (steps + 1) * (1200 + steps * 20)
       : steps * (1200 + contextPressureTokens),
+    estimatedOutputTokens: isCursorTemplate(template)
+      ? (steps + 1) * 180
+      : steps * 300,
     run: async (ctx) => {
       const execDriver = ctx.driverRegistry.get(ctx.driverId);
       if (!execDriver.executeLongTask) {
@@ -61,6 +64,7 @@ export function buildLongTaskSuiteCases(params: {
             authScheme: ctx.authScheme,
             model: ctx.model,
             sandboxesDir: ctx.sandboxesDir,
+            stallThresholdMs: ctx.rubric.thresholds.maxStallMs,
             signal: ctx.signal,
             onStep: ctx.onStep,
           },
@@ -151,6 +155,15 @@ export function buildLongTaskSuiteCases(params: {
           artifactId: result.artifact ? ctx.caseId : undefined,
           metrics: {
             stepsExecuted: result.stepsExecuted,
+            // For cursor-chain, `stepsExecuted` is strictly valid completed cursor calls (`executed.length`).
+            // For general agent tasks, count explicit `step.ok === true` entries when present.
+            stepsCompleted: isCursorTemplate(template)
+              ? result.stepsExecuted
+              : result.steps.length > 0
+                ? result.steps.filter((s) => s.ok).length
+                : result.completed
+                  ? result.stepsExecuted
+                  : Math.max(0, result.stepsExecuted - 1),
             targetSteps: result.targetSteps,
             fileDiffCount: result.artifact?.fileDiffs.length ?? 0,
             steps: result.steps,

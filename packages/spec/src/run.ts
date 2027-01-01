@@ -1,4 +1,4 @@
-import {ConcurrencySchema, DEFAULT_CONCURRENCY} from "./concurrency.ts";
+import { ConcurrencySchema, DEFAULT_CONCURRENCY } from "./concurrency.ts";
 import { ScenarioOptionsSchema } from "./scenarios.ts";
 import { z } from "zod";
 import { CaseResultSchema, ScorecardSchema } from "./audit.ts";
@@ -8,6 +8,7 @@ import {
   StandardRubricSchema,
 } from "./diagnostics.ts";
 import { FingerprintReportSchema } from "./fingerprint.ts";
+import { PricingConfigSchema, PricingSourceSchema } from "./pricing.ts";
 import {
   CURSOR_PROTOCOL,
   driverSupportsProtocol,
@@ -108,6 +109,7 @@ const RunPlanFields = z.object({
   embeddingModel: z.string().min(1).optional(),
   concurrency: ConcurrencySchema.default(DEFAULT_CONCURRENCY),
   budget: RunBudgetSchema.optional(),
+  pricing: PricingConfigSchema.optional(),
   modelParams: ModelParamsSchema.optional(),
   protocolOptions: ProtocolOptionsSchema.optional(),
   thinking: ThinkingTestOptionsSchema.optional(),
@@ -341,6 +343,8 @@ export const PlannedCaseSchema = z.object({
   model: z.string(),
   estimatedTokens: z.number().int().nonnegative(),
   estimatedUsd: z.number().nonnegative(),
+  pricingBasis: z.enum(["tokens", "fixed"]),
+  pricingSource: PricingSourceSchema,
 });
 export type PlannedCase = z.infer<typeof PlannedCaseSchema>;
 
@@ -351,6 +355,9 @@ export const PlannedRunSchema = z.object({
   caseCount: z.number().int().nonnegative(),
   estimatedTotalTokens: z.number().int().nonnegative(),
   estimatedTotalUsd: z.number().nonnegative(),
+  estimatedJudgeUsd: z.number().nonnegative().optional(),
+  pricingMultiplier: z.number().positive().optional(),
+  fallbackPricingModels: z.array(z.string()).optional(),
   budgetLimitUsd: z.number().positive(),
   cases: z.array(PlannedCaseSchema),
 });
@@ -623,7 +630,7 @@ export const HealthResponseSchema = z.object({
   bunVersion: z.string(),
   authRequired: z.boolean().optional(),
   customSandboxEnabled: z.boolean().optional(),
-  maxConcurrentRuns: z.number().int().positive(),
+  maxConcurrentRuns: z.number().int().positive().optional(),
   targets: z.number().int().nonnegative(),
   monitors: z.number().int().nonnegative(),
   testSets: z.number().int().nonnegative().optional(),

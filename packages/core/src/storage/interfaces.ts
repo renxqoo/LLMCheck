@@ -136,6 +136,11 @@ export interface MonitorRepository {
   ): MonitorRecord | null;
   listMonitors(): MonitorRecord[];
   deleteMonitor(id: string): boolean;
+  updateMonitorBaseline(
+    monitorId: string,
+    baselineMean: number,
+    sampleCount: number,
+  ): void;
   recordMonitorTick(tick: MonitorTick): void;
   getRecentTicks(monitorId: string, limit?: number): MonitorTick[];
   getMonitorHeatmap(

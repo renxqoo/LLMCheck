@@ -1,6 +1,7 @@
 import {
   LLMCheckError,
   type AuthScheme,
+  type PricingConfig,
   type ProtocolId,
   type TargetConnection,
 } from "@llmcheck/spec";
@@ -26,6 +27,7 @@ export interface ResolvedConnection {
   readonly headers: Record<string, string>;
   readonly queryParams: Record<string, string>;
   readonly authOverrides: Partial<Record<ProtocolId, AuthScheme>>;
+  readonly pricing?: PricingConfig;
 }
 
 export interface ConnectionResolverConfig {
@@ -200,6 +202,7 @@ export function resolveConnectionInputs(
         ? { ...(input.queryParams ?? {}) }
         : { ...(target.queryParams ?? {}), ...(input.queryParams ?? {}) },
       authOverrides: target.authOverrides ?? {},
+      ...(overridesUrl ? {} : { pricing: target.pricing }),
     };
   }
 
@@ -235,16 +238,6 @@ export function resolveConnectionInputs(
     queryParams: input.queryParams ?? {},
     authOverrides: {},
   };
-}
-
-export function resolveTargetConnection(
-  config: ConnectionResolverConfig,
-  input: ConnectionInputs,
-  allowRemoteEnv?: boolean,
-): ResolvedConnection {
-  return resolveConnectionInputs(config, input, {
-    allowEnvRefs: allowRemoteEnv,
-  });
 }
 
 export class ConnectionResolver {

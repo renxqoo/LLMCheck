@@ -134,11 +134,17 @@ export function formatRunHuman(data: unknown): string {
     `Cost   : $${estimatedCost.toFixed(4)} / $${budgetLimit.toFixed(2)}   Tokens: ${asNumber(s.totalInputTokens) ?? 0} in / ${asNumber(s.totalOutputTokens) ?? 0} out`,
     `Cases  : ${asNumber(s.casePassed) ?? 0} passed, ${asNumber(s.caseFlaky) ?? 0} flaky, ${asNumber(s.caseWarned) ?? 0} warned, ${asNumber(s.caseFailed) ?? 0} failed (total ${asNumber(s.caseTotal) ?? 0})`,
     "",
-    "Four-Dimension Scorecard:",
+    "Scorecard:",
     `  Stability          : ${formatScoreDim(sc.stability)}`,
     `  Protocol Compliance: ${formatScoreDim(sc.protocolCompliance)}`,
     `  Billing Integrity  : ${formatScoreDim(sc.billingIntegrity)}`,
     `  Model Authenticity : ${formatScoreDim(sc.modelAuthenticity)}`,
+    ...(isRecord(sc.modelQuality)
+      ? [`  Model Quality      : ${formatScoreDim(sc.modelQuality)}`]
+      : []),
+    ...(isRecord(sc.safetyAlignment)
+      ? [`  Safety & Alignment : ${formatScoreDim(sc.safetyAlignment)}`]
+      : []),
   ];
 
   if (
@@ -153,8 +159,39 @@ export function formatRunHuman(data: unknown): string {
   }
   if (isRecord(s.economics)) {
     const e = s.economics;
+    const extras: string[] = [];
+    const judgeUsd = asNumber(e.judgeCostUsd);
+    const targetUsd = asNumber(e.targetCostUsd);
+    const mult = asNumber(e.pricingMultiplier);
+    const localUsd = asNumber(e.localEstimatedCostUsd);
+    const fallbackModels = asStringArray(e.fallbackPricingModels);
+    if (judgeUsd && targetUsd !== undefined) {
+      extras.push(
+        `Target=$${targetUsd.toFixed(4)} + Judge=$${judgeUsd.toFixed(4)}`,
+      );
+    }
+    if (mult !== undefined) extras.push(`${mult}x`);
+    if (localUsd && localUsd > 0) {
+      extras.push(`LocalFallback=$${localUsd.toFixed(4)}`);
+    }
+    if (fallbackModels.length > 0) {
+      extras.push(`FallbackModels=${fallbackModels.join(",")}`);
+    }
+    const avgDecode = asNumber(e.avgDecodeTps);
+    const avgE2e = asNumber(e.avgE2eTps);
+    const tpsLabel =
+      avgDecode !== undefined
+        ? `Decode TPS=${avgDecode}`
+        : avgE2e !== undefined
+          ? `E2E TPS=${avgE2e}`
+          : "Decode TPS=-";
+    const cacheHit = asNumber(e.cacheHitRatePct);
+    const cacheLabel =
+      cacheHit !== undefined
+        ? `Cache Hit=${cacheHit}% (Savings=${asNumber(e.cacheSavingsPct) ?? 0}%)`
+        : `Cache Savings=${asNumber(e.cacheSavingsPct) ?? 0}%`;
     lines.push(
-      `Economics: $${asNumber(e.effectiveUsdPer1MOutput) ?? "-"}/1M out tok | Decode TPS=${asNumber(e.avgDecodeTps) ?? "-"} | Cache Savings=${asNumber(e.cacheSavingsPct) ?? 0}%`,
+      `Economics: $${asNumber(e.effectiveUsdPer1MOutput) ?? "-"}/1M out tok | ${tpsLabel} | ${cacheLabel}${extras.length ? ` | ${extras.join(" · ")}` : ""}`,
     );
   }
 
@@ -281,17 +318,30 @@ export function formatPlanHuman(data: unknown): string {
     return safeJsonFallback(data);
   }
   const estimatedUsd = asNumber(data.estimatedTotalUsd) ?? 0;
+  const estimatedJudgeUsd = asNumber(data.estimatedJudgeUsd);
+  const pricingMultiplier = asNumber(data.pricingMultiplier);
+  const fallbackModels = asStringArray(data.fallbackPricingModels);
   const budgetLimitUsd = asNumber(data.budgetLimitUsd) ?? 0;
+  const costExtras: string[] = [];
+  if (estimatedJudgeUsd && estimatedJudgeUsd > 0) {
+    costExtras.push(`judge ~$${estimatedJudgeUsd.toFixed(4)}`);
+  }
+  if (pricingMultiplier !== undefined) {
+    costExtras.push(`${pricingMultiplier}x`);
+  }
   const lines = [
     `Dry-Run Audit Plan — ${asString(data.targetLabel, "unknown")} (preset: ${asString(data.preset, "standard")})`,
     `Suites: ${asStringArray(data.suites).join(", ")}`,
-    `Cases : ${asNumber(data.caseCount) ?? 0} | Est. Tokens: ${asNumber(data.estimatedTotalTokens) ?? 0} | Est. Cost: $${estimatedUsd.toFixed(4)} (Limit $${budgetLimitUsd.toFixed(2)})`,
+    `Cases : ${asNumber(data.caseCount) ?? 0} | Est. Tokens: ${asNumber(data.estimatedTotalTokens) ?? 0} | Est. Cost: $${estimatedUsd.toFixed(4)}${costExtras.length ? ` (${costExtras.join(", ")})` : ""} (Limit $${budgetLimitUsd.toFixed(2)})`,
+    ...(fallbackModels.length > 0
+      ? [`Fallback Pricing Models: ${fallbackModels.join(", ")}`]
+      : []),
     "",
     ...data.cases
       .filter(isRecord)
       .map(
         (c) =>
-          `  • ${pad(asString(c.caseId, "unknown"), 44)} ${pad(asString(c.protocol, "unknown"), 18)} ${pad(asString(c.driver, "unknown"), 14)} ~$${(asNumber(c.estimatedUsd) ?? 0).toFixed(4)}`,
+          `  • ${pad(asString(c.caseId, "unknown"), 44)} ${pad(asString(c.protocol, "unknown"), 18)} ${pad(asString(c.driver, "unknown"), 14)} ~$${(asNumber(c.estimatedUsd) ?? 0).toFixed(4)}${c.pricingBasis === "fixed" ? " [fixed]" : ""}`,
       ),
   ];
   return lines.join("\n");

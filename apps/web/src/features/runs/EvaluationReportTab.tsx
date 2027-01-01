@@ -23,6 +23,14 @@ function formatRuleDetailsMessage(
       ? `实测 ${obs}，满足 ${cond}`
       : `实测 ${obs}，未满足 ${cond}`;
   }
+  const obsExpMatch = deduped.match(/^observed\s+(.+?),\s*expected\s+(.+)$/i);
+  if (obsExpMatch) {
+    return `实测 ${obsExpMatch[1]}，期望 ${obsExpMatch[2]}`;
+  }
+  const matchedMatch = deduped.match(/^matched\s*\((.+)\)$/i);
+  if (matchedMatch) {
+    return `达标（实测 ${matchedMatch[1]}）`;
+  }
   return deduped;
 }
 import { StatusPill } from "../../shared/ui/index.ts";

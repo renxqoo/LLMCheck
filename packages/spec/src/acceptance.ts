@@ -103,6 +103,8 @@ export const ProtocolCheckBreakdownSchema = z.object({
   tps: z.number().nonnegative().optional(),
   latencyMs: z.number().nonnegative().optional(),
   cacheReadTokens: z.number().int().nonnegative().optional(),
+  verifiedCacheReadTokens: z.number().int().nonnegative().optional(),
+  effectiveInputTokens: z.number().int().nonnegative().optional(),
   cacheHitRatePct: z.number().min(0).max(100).optional(),
 });
 export type ProtocolCheckBreakdown = z.infer<
@@ -125,6 +127,8 @@ export const CheckSampleSchema = z.object({
   ttftMs: z.number().nonnegative().optional(),
   tps: z.number().nonnegative().optional(),
   cacheReadTokens: z.number().int().nonnegative().optional(),
+  verifiedCacheReadTokens: z.number().int().nonnegative().optional(),
+  effectiveInputTokens: z.number().int().nonnegative().optional(),
   cacheCreationTokens: z.number().int().nonnegative().optional(),
   cacheHitRatePct: z.number().min(0).max(100).optional(),
   cacheSpeedupRatio: z.number().positive().optional(),
@@ -169,6 +173,8 @@ export const ChannelRecommendationSchema = z.object({
   usd: z.number().nonnegative(),
   latencyMs: z.number().nonnegative().optional(),
   cacheReadTokens: z.number().int().nonnegative().optional(),
+  verifiedCacheReadTokens: z.number().int().nonnegative().optional(),
+  effectiveInputTokens: z.number().int().nonnegative().optional(),
   cacheCreationTokens: z.number().int().nonnegative().optional(),
   cacheHitRatePct: z.number().min(0).max(100).optional(),
   cacheSpeedupRatio: z.number().positive().optional(),

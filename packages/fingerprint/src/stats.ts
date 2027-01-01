@@ -173,6 +173,33 @@ export function smoothedJsd(
 }
 
 /**
+ * Exact theoretical upper bound of `smoothedJsd` for two completely disjoint
+ * distributions at sample size `n` over `kSize` active symbols with Dirichlet
+ * smoothing `alpha`. Approaches `1.0` asymptotically as `n -> ∞`; used to keep
+ * small-sample JSD thresholds and SPRT hypotheses scale-consistent.
+ */
+export function smoothedJsdCeiling(
+  sampleCount: number,
+  activeKeyCount: number,
+  alpha = 0.5,
+): number {
+  const n = Math.max(1, positiveFinite(sampleCount));
+  const k = Math.max(2, Math.floor(positiveFinite(activeKeyCount)));
+  const a =
+    typeof alpha === "number" && Number.isFinite(alpha)
+      ? Math.max(0, alpha)
+      : 0.5;
+  const denom = n + a * k;
+  const pHi = (n + a) / denom;
+  const pLo = a / denom;
+  const m = 0.5 * (pHi + pLo);
+  let ceiling = 0;
+  if (pHi > 0 && m > 0) ceiling += pHi * Math.log2(pHi / m);
+  if (pLo > 0 && m > 0) ceiling += pLo * Math.log2(pLo / m);
+  return Math.max(0.1, Math.min(1, round4(ceiling)));
+}
+
+/**
  * Smoothed symmetric KL divergence 0.5 * (KL(P||Q) + KL(Q||P)) in bits.
  */
 export function symmetricKlDivergence(
@@ -258,14 +285,17 @@ export function logprobsToDistribution(
 export function computeLinearRegression(
   points: ReadonlyArray<{ x: number; y: number }>,
 ): { slope: number; intercept: number; r2: number } | undefined {
-  if (points.length < 2) return undefined;
-  const n = points.length;
-  const meanX = points.reduce((s, p) => s + p.x, 0) / n;
-  const meanY = points.reduce((s, p) => s + p.y, 0) / n;
+  const clean = points.filter(
+    (p) => Number.isFinite(p.x) && Number.isFinite(p.y),
+  );
+  if (clean.length < 2) return undefined;
+  const n = clean.length;
+  const meanX = clean.reduce((s, p) => s + p.x, 0) / n;
+  const meanY = clean.reduce((s, p) => s + p.y, 0) / n;
   let ssXX = 0;
   let ssXY = 0;
   let ssYY = 0;
-  for (const p of points) {
+  for (const p of clean) {
     const dx = p.x - meanX;
     const dy = p.y - meanY;
     ssXX += dx * dx;
@@ -416,7 +446,7 @@ export function permutationTestJsd(
 /**
  * Wald Sequential Probability Ratio Test (SPRT) over empirical JSD observations.
  * Models JSD under H0 (same model, mean mu0) vs H1 (different model, mean mu1)
- * with effective standard deviation sigma = 0.12 / sqrt(n) for adaptive early stopping.
+ * with per-sample standard deviation `sigma` (default `0.28`, effective SE = sigma / sqrt(n)).
  */
 export function evaluateSprt(params: {
   observedJsd: number;
@@ -432,19 +462,42 @@ export function evaluateSprt(params: {
   upperBound: number;
   lowerBound: number;
 } {
-  const mu0 = params.h0Mean ?? 0.12;
-  const mu1 = params.h1Mean ?? 0.45;
-  const sigma = Math.max(0.05, params.sigma ?? 0.28);
-  const alpha = Math.max(1e-4, Math.min(0.49, params.alpha ?? 0.05));
-  const beta = Math.max(1e-4, Math.min(0.49, params.beta ?? 0.05));
+  const mu0 = Number.isFinite(params.h0Mean) ? params.h0Mean! : 0.12;
+  const mu1 = Number.isFinite(params.h1Mean) ? params.h1Mean! : 0.45;
+  const sigma = Math.max(
+    0.05,
+    Number.isFinite(params.sigma) ? params.sigma! : 0.28,
+  );
+  const alpha = Math.max(
+    1e-4,
+    Math.min(0.49, Number.isFinite(params.alpha) ? params.alpha! : 0.05),
+  );
+  const beta = Math.max(
+    1e-4,
+    Math.min(0.49, Number.isFinite(params.beta) ? params.beta! : 0.05),
+  );
+  const upperBound = Math.log((1 - beta) / alpha);
+  const lowerBound = Math.log(beta / (1 - alpha));
+
+  if (
+    !Number.isFinite(params.observedJsd) ||
+    !Number.isFinite(params.sampleCount) ||
+    params.sampleCount <= 0
+  ) {
+    return {
+      decision: "continue",
+      logLikelihoodRatio: 0,
+      upperBound: round4(upperBound),
+      lowerBound: round4(lowerBound),
+    };
+  }
+
   const n = Math.max(1, params.sampleCount);
 
   // Gaussian log-likelihood ratio for sample mean observedJsd over n samples
   const llr =
     (n * (mu1 - mu0) * (params.observedJsd - 0.5 * (mu0 + mu1))) /
     (sigma * sigma);
-  const upperBound = Math.log((1 - beta) / alpha);
-  const lowerBound = Math.log(beta / (1 - alpha));
 
   const decision =
     llr >= upperBound

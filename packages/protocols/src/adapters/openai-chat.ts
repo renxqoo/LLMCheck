@@ -629,15 +629,23 @@ function classifyChatStreamFrame(
   const visibleChars =
     chatText(delta.content).length +
     (typeof delta.refusal === "string" ? delta.refusal.length : 0);
-  const hasTool =
-    Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0;
+  const toolCalls = Array.isArray(delta.tool_calls) ? delta.tool_calls : [];
+  const hasTool = toolCalls.length > 0;
+  let toolArgChars = 0;
+  for (const tc of toolCalls) {
+    const fn = asRecord(asRecord(tc)?.function);
+    if (typeof fn?.arguments === "string") {
+      toolArgChars += fn.arguments.length;
+    }
+  }
   const hasReasoning = reasoning.length > 0;
+  const visibleCount = visibleChars + toolArgChars;
   const hasVisible = visibleChars > 0 || hasTool;
   return {
     hasReasoning,
     hasVisible,
-    outputChars: reasoning.length + visibleChars,
-    ...(hasReasoning && hasVisible ? { visibleChars } : {}),
+    outputChars: reasoning.length + visibleCount,
+    ...(hasReasoning && hasVisible ? { visibleChars: visibleCount } : {}),
   };
 }
 

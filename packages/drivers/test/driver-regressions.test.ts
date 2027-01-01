@@ -406,4 +406,33 @@ describe("@llmcheck/drivers bugfix regressions", () => {
   test("re-exports canonical mergeUsage directly from @llmcheck/protocols", () => {
     expect(mergeUsage).toBe(protocolMergeUsage);
   });
+
+  test("agentMeter + sumUsage avoids 2x totalTokens when assistant turns omit totalTokens before cumulative result", async () => {
+    const { agentMeter, sumUsage } =
+      await import("../src/shared/agent-helpers.ts");
+    const meter = agentMeter("Claude agent", "anthropic-messages");
+    let acc = {};
+    acc = sumUsage(
+      acc,
+      meter({
+        type: "assistant",
+        message: { usage: { input_tokens: 100, output_tokens: 20 } },
+      }),
+      "anthropic-messages",
+    );
+    acc = sumUsage(
+      acc,
+      meter({
+        type: "result",
+        subtype: "success",
+        usage: { input_tokens: 100, output_tokens: 20, total_tokens: 120 },
+      }),
+      "anthropic-messages",
+    );
+    expect(acc).toEqual({
+      inputTokens: 100,
+      outputTokens: 20,
+      totalTokens: 120,
+    });
+  });
 });

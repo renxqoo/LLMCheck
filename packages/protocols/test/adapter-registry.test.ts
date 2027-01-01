@@ -312,7 +312,6 @@ describe("ProtocolAdapterRegistry & protocol utilities", () => {
       inputTokens: 20 + 10 + 7 + 4,
       outputTokens: 3 + 5 + 3 + 6,
       reasoningTokens: 2,
-      cacheCreationInputTokens: 0,
       cacheReadInputTokens: 2,
       totalTokens: 23 + 15 + 12 + 10,
     });
@@ -378,8 +377,8 @@ describe("ProtocolAdapterRegistry & protocol utilities", () => {
       ),
     ).toBe(1000);
     // Inclusive cost must not double-charge cacheCreationInputTokens on top of full inputTokens
-    // gpt-5: input=$5/M, cacheWrite=$5/M, cacheRead=$1.25/M
-    // 50k read * 1.25 + 50k write * 5 + 0 uncached = $0.3125 (double-charging would be $0.5625)
+    // gpt-5: input=$1.25/M, cacheWrite=$1.25/M, cacheRead=$0.125/M
+    // 50k read * 0.125 + 50k write * 1.25 + 0 uncached = $0.06875 (double-charging would be $0.13125)
     expect(
       estimateCostUsd(
         "gpt-5",
@@ -391,12 +390,26 @@ describe("ProtocolAdapterRegistry & protocol utilities", () => {
         },
         "openai-responses",
       ),
-    ).toBe(0.3125);
-    // Model with cacheWrite > input (claude-opus-4-6: input=$15/M, cacheWrite=$18.75/M, cacheRead=$1.5/M)
-    // On inclusive openai-responses: 50k read ($0.075) + 50k write ($0.9375) + 0 uncached = $1.0125
+    ).toBe(0.06875);
+    // Model with cacheWrite > input (claude-opus-4-6: input=$5/M, cacheWrite=$6.25/M, cacheRead=$0.5/M)
+    // On inclusive openai-responses: 50k read ($0.025) + 50k write ($0.3125) + 0 uncached = $0.3375
     expect(
       estimateCostUsd(
         "claude-opus-4-6",
+        {
+          inputTokens: 100_000,
+          cacheReadInputTokens: 50_000,
+          cacheCreationInputTokens: 50_000,
+          outputTokens: 0,
+        },
+        "openai-responses",
+      ),
+    ).toBe(0.3375);
+    // Legacy Opus (claude-opus-4-1: input=$15/M, cacheWrite=$18.75/M, cacheRead=$1.5/M)
+    // On inclusive openai-responses: 50k read ($0.075) + 50k write ($0.9375) + 0 uncached = $1.0125
+    expect(
+      estimateCostUsd(
+        "claude-opus-4-1",
         {
           inputTokens: 100_000,
           cacheReadInputTokens: 50_000,
@@ -515,8 +528,6 @@ describe("ProtocolAdapterRegistry & protocol utilities", () => {
     ).toEqual({
       inputTokens: 14,
       outputTokens: 11,
-      reasoningTokens: 0,
-      cacheCreationInputTokens: 0,
       cacheReadInputTokens: 2,
       totalTokens: 25,
     });

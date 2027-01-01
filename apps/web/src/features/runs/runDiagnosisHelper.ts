@@ -1,5 +1,5 @@
 import { isRunActive } from "@llmcheck/spec";
-import type { RunDetail, WireExchange } from "@llmcheck/spec";
+import type { RunSummary, RunDetail, WireExchange } from "@llmcheck/spec";
 import {
   formatDurationCompact,
   formatProtocolCompact,
@@ -19,6 +19,37 @@ export interface DiagnosticFinding {
   tone: StatusTone;
   title: string;
   detail: string;
+}
+
+export type ExclusiveRunBucket = "passed" | "issue" | "cancelled" | "pending";
+
+export function classifyRunFilterBucket(run: {
+  status: RunSummary["status"];
+  caseFailed: number;
+  gatePassed?: boolean;
+  scorecard: { grade: RunSummary["scorecard"]["grade"] };
+  evaluation?: RunSummary["evaluation"];
+}): ExclusiveRunBucket {
+  if (run.status === "cancelled" || run.status === "aborted_on_restart") {
+    return "cancelled";
+  }
+  if (run.status === "running" || run.status === "pending") {
+    return "pending";
+  }
+  if (
+    run.gatePassed === false ||
+    run.status === "failed" ||
+    run.status === "budget_exceeded" ||
+    run.scorecard.grade === "F" ||
+    run.caseFailed > 0 ||
+    run.evaluation?.verdict === "fail"
+  ) {
+    return "issue";
+  }
+  if (!run.evaluation && run.scorecard.grade === "N/A") {
+    return "pending";
+  }
+  return "passed";
 }
 
 export function buildRunRecommendation(
@@ -102,7 +133,13 @@ export function buildRunDiagnosticHighlights(
   const findings: DiagnosticFinding[] = [];
 
   if (isRunActive(detail.status)) {
-    const doneCount = detail.cases.length;
+    const doneCount = Math.max(
+      detail.cases.length,
+      detail.casePassed +
+        detail.caseFailed +
+        detail.caseWarned +
+        detail.caseFlaky,
+    );
     return [
       {
         id: "running-in-progress",

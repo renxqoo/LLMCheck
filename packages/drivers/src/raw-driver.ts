@@ -124,6 +124,7 @@ export class RawProtocolDriver implements ExecutionDriver {
       {
         signal: ctx.signal,
         timeoutMs: req.timeoutMs ?? 60_000,
+        stallThresholdMs: ctx.stallThresholdMs,
       },
     );
   }
@@ -194,11 +195,15 @@ export class RawProtocolDriver implements ExecutionDriver {
                 }
               : undefined,
           },
-          { signal: ctx.signal, timeoutMs: task.stepTimeoutMs },
+          {
+            signal: ctx.signal,
+            timeoutMs: task.stepTimeoutMs,
+            stallThresholdMs: ctx.stallThresholdMs,
+          },
         );
 
         const stepDuration = performance.now() - stepStart;
-        totalUsage = mergeUsage(totalUsage, resp.usage);
+        totalUsage = mergeUsage(totalUsage, resp.usage, ctx.protocol);
         if (resp.text.trim()) lastAssistantText = resp.text;
         if (
           resp.thinkingText ||

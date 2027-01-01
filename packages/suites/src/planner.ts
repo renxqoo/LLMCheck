@@ -5,12 +5,18 @@ import {
   testSetSuites,
   type PlannedCase,
   type PlannedRun,
+  type PricingConfig,
   type ProbeBlock,
+  type ProtocolId,
   type RunPlanInput,
   type SuiteId,
   type TestSetSnapshot,
 } from "@llmcheck/spec";
-import { estimateCostUsd } from "@llmcheck/protocols";
+import {
+  estimateCostBreakdown,
+  estimateFixedCallCostUsd,
+  type PricingContext,
+} from "@llmcheck/protocols";
 import { findCatalogRuleForCase } from "./catalog.ts";
 import {
   getSuiteModule,
@@ -364,23 +370,109 @@ function buildPresetCases(plan: RunPlanInput): SuiteCaseDefinition[] {
   return cases;
 }
 
+export interface PlanPricingOptions {
+  readonly pricingContext?: PricingContext;
+  readonly resolveTargetPricing?: (targetName: string) => {
+    readonly defaultModel?: string;
+    readonly protocols?: readonly ProtocolId[];
+    readonly pricing?: PricingConfig;
+  } | null;
+}
+
 export function buildPlannedRun(
   targetLabel: string,
   plan: RunPlanInput,
+  options?: PlanPricingOptions,
 ): PlannedRun {
+  const pricingContext = options?.pricingContext;
+  const resolveTargetPricing = options?.resolveTargetPricing;
+  const effectivePricing: PricingContext | undefined =
+    pricingContext || plan.pricing
+      ? {
+          target: pricingContext?.target,
+          run: pricingContext?.run ?? plan.pricing,
+        }
+      : undefined;
   const suites = resolveSuitesForPlan(plan);
   const defs = buildSuiteCases(plan);
+  const fallbackModels = new Set<string>();
+  let estimatedJudgeUsd = 0;
+  let estimatedJudgeTokens = 0;
+  let appliedMultiplier: number | undefined;
+
   const cases: PlannedCase[] = defs.map((d) => {
-    const estUsd =
-      d.estimatedUsd ??
-      estimateCostUsd(d.model, {
-        inputTokens:
-          d.estimatedOutputTokens === undefined
-            ? Math.round(d.estimatedTokens * 0.7)
-            : d.estimatedTokens - d.estimatedOutputTokens,
-        outputTokens:
-          d.estimatedOutputTokens ?? Math.round(d.estimatedTokens * 0.3),
-      });
+    let estimatedUsd: number;
+    let pricingBasis: "tokens" | "fixed";
+    let pricingSource: PlannedCase["pricingSource"];
+    let usedMult: number;
+
+    if (d.estimatedFixedUsd !== undefined) {
+      const breakdown = estimateFixedCallCostUsd(
+        d.model,
+        d.estimatedFixedUsd,
+        effectivePricing,
+      );
+      estimatedUsd = breakdown.costUsd;
+      pricingBasis = "fixed";
+      pricingSource = breakdown.source;
+      usedMult = breakdown.multiplier;
+    } else {
+      const outputTokens =
+        d.estimatedOutputTokens ?? Math.round(d.estimatedTokens * 0.3);
+      const inputTokens =
+        d.estimatedOutputTokens === undefined
+          ? Math.round(d.estimatedTokens * 0.7)
+          : Math.max(0, d.estimatedTokens - outputTokens);
+      const breakdown = estimateCostBreakdown(
+        d.model,
+        { inputTokens, outputTokens },
+        d.protocol,
+        effectivePricing,
+      );
+      estimatedUsd = breakdown.costUsd;
+      pricingBasis = "tokens";
+      pricingSource = breakdown.source;
+      usedMult = breakdown.multiplier;
+    }
+
+    if (usedMult !== 1) appliedMultiplier = usedMult;
+    if (pricingSource === "fallback" && estimatedUsd > 0) {
+      fallbackModels.add(d.model);
+    }
+
+    if (d.estimatedJudge) {
+      const isSeparateTarget =
+        d.estimatedJudge.mode === "target" &&
+        Boolean(d.estimatedJudge.targetName);
+      const judgeTarget = isSeparateTarget
+        ? resolveTargetPricing?.(d.estimatedJudge.targetName!)
+        : null;
+      const judgeModel =
+        d.estimatedJudge.model ?? judgeTarget?.defaultModel ?? d.model;
+      const judgeProtocol =
+        d.estimatedJudge.protocol ??
+        judgeTarget?.protocols?.[0] ??
+        (isSeparateTarget ? "openai-chat" : d.protocol);
+      const judgePricing: PricingContext | undefined = isSeparateTarget
+        ? { target: judgeTarget?.pricing }
+        : effectivePricing;
+      const judgeBreakdown = estimateCostBreakdown(
+        judgeModel,
+        {
+          inputTokens: d.estimatedJudge.inputTokens,
+          outputTokens: d.estimatedJudge.outputTokens,
+        },
+        judgeProtocol,
+        judgePricing,
+      );
+      estimatedJudgeUsd += judgeBreakdown.costUsd;
+      estimatedJudgeTokens +=
+        d.estimatedJudge.inputTokens + d.estimatedJudge.outputTokens;
+      if (judgeBreakdown.source === "fallback" && judgeBreakdown.costUsd > 0) {
+        fallbackModels.add(judgeModel);
+      }
+    }
+
     return {
       suiteId: d.suiteId,
       caseId: d.caseId,
@@ -389,17 +481,20 @@ export function buildPlannedRun(
       driver: d.driver,
       model: d.model,
       estimatedTokens: d.estimatedTokens,
-      estimatedUsd: estUsd,
+      estimatedUsd,
+      pricingBasis,
+      pricingSource,
     };
   });
 
-  const estimatedTotalTokens = cases.reduce(
-    (acc, c) => acc + c.estimatedTokens,
-    0,
-  );
+  const estimatedTotalTokens =
+    cases.reduce((acc, c) => acc + c.estimatedTokens, 0) + estimatedJudgeTokens;
+  const roundedJudgeUsd = Math.round(estimatedJudgeUsd * 1_000_000) / 1_000_000;
   const estimatedTotalUsd =
-    Math.round(cases.reduce((acc, c) => acc + c.estimatedUsd, 0) * 1_000_000) /
-    1_000_000;
+    Math.round(
+      (cases.reduce((acc, c) => acc + c.estimatedUsd, 0) + roundedJudgeUsd) *
+        1_000_000,
+    ) / 1_000_000;
 
   return {
     targetLabel,
@@ -408,6 +503,13 @@ export function buildPlannedRun(
     caseCount: cases.length,
     estimatedTotalTokens,
     estimatedTotalUsd,
+    ...(roundedJudgeUsd > 0 ? { estimatedJudgeUsd: roundedJudgeUsd } : {}),
+    ...(appliedMultiplier !== undefined
+      ? { pricingMultiplier: appliedMultiplier }
+      : {}),
+    ...(fallbackModels.size > 0
+      ? { fallbackPricingModels: [...fallbackModels].sort() }
+      : {}),
     budgetLimitUsd: plan.budget?.maxUsd ?? 1.0,
     cases,
   };

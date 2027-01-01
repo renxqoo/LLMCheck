@@ -339,11 +339,7 @@ export function CasesEditorTab({
                 <span>{t("复制本题", "Duplicate")}</span>
               </button>
             )}
-            <button
-              type="button"
-              className="btn btn-primary btn-sm"
-              onClick={addCase}
-            >
+            <button type="button" className="btn btn-sm" onClick={addCase}>
               <Icons.Plus size={13} />
               <span>{t("添加测试题", "Add Case")}</span>
             </button>

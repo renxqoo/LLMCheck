@@ -1196,6 +1196,8 @@ test("Verified cache rates agree across scoring and summary, excluding fake hits
         totalInputTokens: 2000 + retries + judge,
         totalOutputTokens: 10,
         totalTokens: 2010 + retries + judge,
+        localEstimatedCostUsd: 0,
+        fallbackPricingModels: [],
         estimatedCostUsd: 0,
         budgetLimitUsd: 1,
         exceeded: false,

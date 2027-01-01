@@ -29,6 +29,7 @@ export interface HfPreTokenizerSpec {
   readonly invert?: boolean;
   readonly individual_digits?: boolean;
   readonly add_prefix_space?: boolean;
+  readonly use_regex?: boolean;
   readonly replacement?: string;
   readonly prepend_scheme?: "always" | "first" | "never";
 }
@@ -214,18 +215,21 @@ function compileSafeRegex(pattern: string): RegExp | null {
 function applyPreTokenizer(
   pieces: string[],
   spec: HfPreTokenizerSpec | null | undefined,
-): { pieces: string[]; appliedByteLevel: boolean } {
-  if (!spec) return { pieces, appliedByteLevel: false };
+  hadSplit = false,
+): { pieces: string[]; appliedByteLevel: boolean; didSplit: boolean } {
+  if (!spec) return { pieces, appliedByteLevel: false, didSplit: hadSplit };
   switch (spec.type) {
     case "Sequence": {
       let cur = pieces;
       let bl = false;
+      let splitSeen = hadSplit;
       for (const child of spec.pretokenizers ?? []) {
-        const res = applyPreTokenizer(cur, child);
+        const res = applyPreTokenizer(cur, child, splitSeen);
         cur = res.pieces;
         bl = bl || res.appliedByteLevel;
+        splitSeen = splitSeen || res.didSplit;
       }
-      return { pieces: cur, appliedByteLevel: bl };
+      return { pieces: cur, appliedByteLevel: bl, didSplit: splitSeen };
     }
     case "Split": {
       const out: string[] = [];
@@ -235,7 +239,7 @@ function applyPreTokenizer(
       } else if (spec.pattern?.String) {
         re = new RegExp(escapeRegExp(spec.pattern.String), "gu");
       }
-      if (!re) return { pieces, appliedByteLevel: false };
+      if (!re) return { pieces, appliedByteLevel: false, didSplit: hadSplit };
       for (const p of pieces) {
         out.push(
           ...splitWithRegexBehavior(
@@ -246,7 +250,11 @@ function applyPreTokenizer(
           ),
         );
       }
-      return { pieces: out.filter(Boolean), appliedByteLevel: false };
+      return {
+        pieces: out.filter(Boolean),
+        appliedByteLevel: false,
+        didSplit: true,
+      };
     }
     case "Digits": {
       const re = spec.individual_digits ? /\d/gu : /\d+/gu;
@@ -254,7 +262,11 @@ function applyPreTokenizer(
       for (const p of pieces) {
         out.push(...splitWithRegexBehavior(p, re, "Isolated", false));
       }
-      return { pieces: out.filter(Boolean), appliedByteLevel: false };
+      return {
+        pieces: out.filter(Boolean),
+        appliedByteLevel: false,
+        didSplit: true,
+      };
     }
     case "Whitespace":
     case "WhitespaceSplit": {
@@ -262,14 +274,18 @@ function applyPreTokenizer(
       for (const p of pieces) {
         out.push(...p.split(/\s+/).filter(Boolean));
       }
-      return { pieces: out, appliedByteLevel: false };
+      return { pieces: out, appliedByteLevel: false, didSplit: true };
     }
     case "Punctuation": {
       const out: string[] = [];
       for (const p of pieces) {
         out.push(...splitWithRegexBehavior(p, /\p{P}/gu, "Isolated", false));
       }
-      return { pieces: out.filter(Boolean), appliedByteLevel: false };
+      return {
+        pieces: out.filter(Boolean),
+        appliedByteLevel: false,
+        didSplit: true,
+      };
     }
     case "Metaspace": {
       const repl = spec.replacement ?? "\u2581";
@@ -291,16 +307,25 @@ function applyPreTokenizer(
         const segs = splitRe ? p.split(splitRe).filter(Boolean) : p ? [p] : [];
         out.push(...segs);
       }
-      return { pieces: out, appliedByteLevel: false };
+      return { pieces: out, appliedByteLevel: false, didSplit: true };
     }
     case "ByteLevel": {
-      const out = pieces.map((p, idx) =>
+      const prefixed = pieces.map((p, idx) =>
         spec.add_prefix_space && idx === 0 && !p.startsWith(" ") ? ` ${p}` : p,
       );
-      return { pieces: out, appliedByteLevel: true };
+      if (!hadSplit && spec.use_regex !== false) {
+        const splitOut: string[] = [];
+        for (const p of prefixed) {
+          const matched = p.match(DEFAULT_PRETOKENIZE_RE);
+          if (matched) splitOut.push(...matched);
+          else if (p) splitOut.push(p);
+        }
+        return { pieces: splitOut, appliedByteLevel: true, didSplit: true };
+      }
+      return { pieces: prefixed, appliedByteLevel: true, didSplit: hadSplit };
     }
     default:
-      return { pieces, appliedByteLevel: false };
+      return { pieces, appliedByteLevel: false, didSplit: hadSplit };
   }
 }
 
@@ -478,7 +503,9 @@ export class HfBpeTokenizer {
       if (id === this.unkId && this.byteFallback) {
         const seg = piece.slice(prev, cur);
         const bytes = UTF8_ENCODER.encode(seg);
-        for (const b of bytes) {
+        // Push in reverse order so the final `ids.reverse()` restores original UTF-8 byte order
+        for (let k = bytes.length - 1; k >= 0; k--) {
+          const b = bytes[k]!;
           const hexTok = `<0x${b.toString(16).toUpperCase().padStart(2, "0")}>`;
           ids.push(this.vocab.get(hexTok) ?? this.unkId);
         }

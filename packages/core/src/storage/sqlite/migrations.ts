@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 
-export const SCHEMA_VERSION = 5;
+export const SCHEMA_VERSION = 7;
 
 export interface MigrationResult {
   readonly previousVersion: number;
@@ -53,6 +53,7 @@ function applyV1BaseSchema(db: Database): void {
       default_model TEXT,
       headers_json TEXT NOT NULL DEFAULT '{}',
       query_params_json TEXT NOT NULL DEFAULT '{}',
+      pricing_json TEXT,
       notes TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
@@ -271,13 +272,29 @@ function applyV4TestSetsSchema(db: Database): void {
   ]);
 }
 
-function applyV5MonitorConcurrency(db: Database): void {
-  ensureColumns(db, "monitors", [["concurrency", "INTEGER"]]);
+function applyV5TargetPricing(db: Database): void {
+  ensureColumns(db, "targets", [["pricing_json", "TEXT"]]);
+}
+
+function applyV6MonitorAnchorBaseline(db: Database): void {
+  ensureColumns(db, "monitors", [
+    ["baseline_full_blood_mean", "REAL"],
+    ["baseline_sample_count", "INTEGER NOT NULL DEFAULT 0"],
+  ]);
+}
+
+function applyV7MonitorConcurrency(db: Database): void {
+  if (getColumnNames(db, "monitors").has("concurrency")) return;
+  db.exec("ALTER TABLE monitors ADD COLUMN concurrency INTEGER");
   // Preserve the execution limit of schedules created before this setting existed.
   db.exec("UPDATE monitors SET concurrency = 2 WHERE concurrency IS NULL");
 }
 
-/** Apply pending migrations once under the same write transaction. */
+/**
+ * Versioned idempotent SQLite schema migration driven by PRAGMA user_version.
+ * Existing databases upgrade cleanly to SCHEMA_VERSION = 7;
+ * subsequent startups at user_version >= 7 skip all DDL & PRAGMA table_info scans.
+ */
 export function migrateSqliteDatabase(db: Database): MigrationResult {
   const previousVersion = getSchemaVersion(db);
   if (previousVersion >= SCHEMA_VERSION) {
@@ -304,10 +321,14 @@ export function migrateSqliteDatabase(db: Database): MigrationResult {
     if (version < 4) {
       applyV4TestSetsSchema(db);
     }
-    if (version < 5) {
-      applyV5MonitorConcurrency(db);
+    // Local v5 added concurrency, while upstream v5 added pricing.
+    // Repair either schema before marking the combined migration complete.
+    if (version < 6) {
+      applyV5TargetPricing(db);
+      applyV6MonitorAnchorBaseline(db);
     }
 
+    applyV7MonitorConcurrency(db);
     db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
     return SCHEMA_VERSION;
   });

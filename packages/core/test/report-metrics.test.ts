@@ -59,6 +59,7 @@ test("exported reports label average throughput by its observed interval and pre
           ...base,
           economics: {
             totalEstimatedCostUsd: 0,
+            targetCostUsd: 0,
             validOutputTokens: 1,
             avgDecodeTps,
             avgE2eTps,

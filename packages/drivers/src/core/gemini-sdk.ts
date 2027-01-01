@@ -14,7 +14,7 @@ import type {
   ExecutionDriver,
 } from "../types.ts";
 import { withSdkRequest } from "./sdk-request.ts";
-import { readSdkEvents } from "./sdk-stream.ts";
+import { attachNonStreamWaterfall, readSdkEvents } from "./sdk-stream.ts";
 
 export class GeminiSdkDriver implements ExecutionDriver {
   readonly id = "gemini-sdk" as const;
@@ -96,11 +96,13 @@ export class GeminiSdkDriver implements ExecutionDriver {
         );
       }
       const resp = await ai.models.generateContent(params);
-      return parseGeminiGenerateJson(
-        200,
-        JSON.stringify(resp),
-        {},
-        { totalMs: performance.now() - startedAt },
+      return attachNonStreamWaterfall(
+        parseGeminiGenerateJson(
+          200,
+          JSON.stringify(resp),
+          {},
+          { totalMs: performance.now() - startedAt },
+        ),
       );
     });
   }

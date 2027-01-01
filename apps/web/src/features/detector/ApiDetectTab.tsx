@@ -1,4 +1,4 @@
-import {useConcurrency} from "../../shared/ui/ConcurrencyField.tsx";
+import { useConcurrency } from "../../shared/ui/ConcurrencyField.tsx";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   ALL_PROTOCOLS,
@@ -127,7 +127,10 @@ export function ApiDetectTab({
   } = useRunStream();
 
   const busy = quickDetecting || launchingForensic || Boolean(activeRunId);
-  const {concurrency, field} = useConcurrency({scope:checkTier==="quick"?"operations":"cases",disabled:busy});
+  const { concurrency, field } = useConcurrency({
+    scope: checkTier === "quick" ? "operations" : "cases",
+    disabled: busy,
+  });
   const missingEndpoint = targetName
     ? !activeTarget
     : !baseUrl.trim() || !apiKey.trim();
@@ -343,7 +346,7 @@ export function ApiDetectTab({
   );
 
   return (
-    <div className="bento-2">
+    <div className="bento-2-stretch">
       <section className="card">
         <div className="card-head">
           <div>
@@ -603,8 +606,8 @@ export function ApiDetectTab({
                   `Each of the ${models.length} models incurs its own usage. Checking up to ${Math.min(models.length, concurrency)} at once.`,
                 )
               : t(
-                  `${models.length} 个模型合并为一次取证任务，共享预算，最多同时运行 ${Math.min(models.length,concurrency)} 个用例。`,
-                  `One forensic run for ${models.length} models, sharing the budget with up to ${Math.min(models.length,concurrency)} concurrent cases.`,
+                  `${models.length} 个模型合并为一次取证任务，共享预算，最多同时运行 ${Math.min(models.length, concurrency)} 个用例。`,
+                  `One forensic run for ${models.length} models, sharing the budget with up to ${Math.min(models.length, concurrency)} concurrent cases.`,
                 )}
           </p>
         )}
@@ -612,8 +615,8 @@ export function ApiDetectTab({
         <div className="btn-row">
           <button
             type="button"
-            className="btn btn-primary"
-            style={{ height: 40, padding: "0 20px" }}
+            className="btn btn-primary flex-1"
+            style={{ height: 42, fontSize: 13.5 }}
             disabled={busy || !ready}
             onClick={() =>
               void (checkTier === "quick"

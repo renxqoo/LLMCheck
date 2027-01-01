@@ -15,7 +15,7 @@ import type {
   ImagePrompt,
 } from "../types.ts";
 import { sdkAuthOptions, withSdkRequest } from "./sdk-request.ts";
-import { readSdkEvents } from "./sdk-stream.ts";
+import { attachNonStreamWaterfall, readSdkEvents } from "./sdk-stream.ts";
 
 function normalizeOpenAiBaseUrl(proxyBaseUrl: string): string {
   const clean = proxyBaseUrl.replace(/\/+$/, "");
@@ -130,11 +130,13 @@ export class OpenAiSdkDriver implements ExecutionDriver {
         return readSdkEvents(events, ctx, startedAt);
       }
       const completion = await client.chat.completions.create(params, options);
-      return parseOpenAiChatJson(
-        200,
-        JSON.stringify(completion),
-        {},
-        { totalMs: performance.now() - startedAt },
+      return attachNonStreamWaterfall(
+        parseOpenAiChatJson(
+          200,
+          JSON.stringify(completion),
+          {},
+          { totalMs: performance.now() - startedAt },
+        ),
       );
     });
   }
@@ -157,11 +159,13 @@ export class OpenAiSdkDriver implements ExecutionDriver {
     try {
       if (!body.stream) {
         const resp = await client.responses.create(params, options);
-        return parseOpenAiResponsesJson(
-          200,
-          JSON.stringify(resp),
-          {},
-          { totalMs: performance.now() - startedAt },
+        return attachNonStreamWaterfall(
+          parseOpenAiResponsesJson(
+            200,
+            JSON.stringify(resp),
+            {},
+            { totalMs: performance.now() - startedAt },
+          ),
         );
       }
       events = await client.responses.create(

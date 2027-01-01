@@ -189,7 +189,6 @@ function renderAll() {
     ? (LOCALE === "zh" ? "基础评分 " + s.overall + "/100" : "Scorecard " + s.overall + "/100")
     : "";
   const created = d.createdAt ? new Date(d.createdAt).toLocaleString(LOCALE === "zh" ? "zh-CN" : "en-US") : "—";
-  const passPct = d.caseTotal > 0 ? Math.round((d.casePassed / d.caseTotal) * 100) : 0;
 
   document.documentElement.lang = LOCALE === "zh" ? "zh-CN" : "en";
   document.getElementById("tb-brand").textContent = t.brand;
@@ -265,9 +264,10 @@ function renderAll() {
   const execPrefixEn = isEarlyStop && executedCount < d.caseTotal
     ? "Executed " + executedCount + "/" + d.caseTotal + " planned case(s)"
     : "Executed " + d.caseTotal + " case(s)";
+  const hasJudgeUsage = Boolean(d.economics && (d.economics.judgeCostUsd || d.economics.judgeInputTokens || d.economics.judgeOutputTokens));
   const execDesc = LOCALE === "zh"
-    ? execPrefixZh + "（通过 " + d.casePassed + " 项、警告 " + d.caseWarned + " 项、失败 " + d.caseFailed + " 项、波动 " + d.caseFlaky + " 项），累计消耗 " + (d.totalInputTokens + d.totalOutputTokens).toLocaleString() + " token，估算费用 $" + d.estimatedCostUsd.toFixed(4) + "。"
-    : execPrefixEn + " (" + d.casePassed + " passed, " + d.caseWarned + " warned, " + d.caseFailed + " failed, " + d.caseFlaky + " flaky) across " + (d.totalInputTokens + d.totalOutputTokens).toLocaleString() + " tokens ($" + d.estimatedCostUsd.toFixed(4) + " est.).";
+    ? execPrefixZh + "（通过 " + d.casePassed + " 项、警告 " + d.caseWarned + " 项、失败 " + d.caseFailed + " 项、波动 " + d.caseFlaky + " 项），累计消耗 " + (d.totalInputTokens + d.totalOutputTokens).toLocaleString() + " token" + (hasJudgeUsage ? "（含 AI 裁判）" : "") + "，估算费用 $" + d.estimatedCostUsd.toFixed(4) + "。"
+    : execPrefixEn + " (" + d.casePassed + " passed, " + d.caseWarned + " warned, " + d.caseFailed + " failed, " + d.caseFlaky + " flaky) across " + (d.totalInputTokens + d.totalOutputTokens).toLocaleString() + " total tokens" + (hasJudgeUsage ? " (incl. AI judge)" : "") + " ($" + d.estimatedCostUsd.toFixed(4) + " est.).";
   const errorLineHtml = d.errorMessage
     ? '<p class="mono" style="margin-top:6px"><b>' + (LOCALE === "zh" ? "中止原因：" : "Termination Reason: ") + '</b>' + esc(d.errorMessage) + '</p>'
     : '';
@@ -384,6 +384,12 @@ function renderAll() {
   }
   if (d.economics) {
     const e = d.economics;
+    const pricingMetaParts = [];
+    if (e.judgeCostUsd) pricingMetaParts.push((LOCALE === "zh" ? "目标 $" : "Target $") + e.targetCostUsd.toFixed(4) + (LOCALE === "zh" ? " + 裁判 $" : " + Judge $") + e.judgeCostUsd.toFixed(4));
+    if (e.pricingMultiplier) pricingMetaParts.push((LOCALE === "zh" ? "倍率 " : "Multiplier ") + e.pricingMultiplier + "x");
+    if (e.localEstimatedCostUsd) pricingMetaParts.push((LOCALE === "zh" ? "含本地兜底估算 $" : "Local fallback $") + e.localEstimatedCostUsd.toFixed(4));
+    if (e.fallbackPricingModels && e.fallbackPricingModels.length) pricingMetaParts.push((LOCALE === "zh" ? "默认价兜底模型: " : "Fallback pricing: ") + e.fallbackPricingModels.join(", "));
+    const pricingMetaHtml = pricingMetaParts.length ? '<p class="muted" style="margin:8px 0 0">' + esc(pricingMetaParts.join(" · ")) + '</p>' : '';
     const zh = LOCALE === "zh";
     const fakeNote = hasFakeCache ? (zh ? " · 疑似伪缓存" : " · suspected fake") : "";
     perfParts.push(
@@ -398,9 +404,9 @@ function renderAll() {
         '<td class="mono"><b>' + esc(e.totalCacheReadTokens?.toLocaleString() ?? "—") + '</b></td>' +
         '<td class="mono">' + esc(e.totalCacheCreationTokens?.toLocaleString() ?? "—") + '</td>' +
         '<td class="mono">' + esc(cacheHitRatePct == null ? "—" : kvVal + fakeNote + kvSavings) + '</td>' +
-        '<td class="mono">' + esc(e.validOutputTokens.toLocaleString()) + (e.totalReasoningTokens ? ' / ' + esc(e.totalReasoningTokens.toLocaleString()) : '') + '</td>' +
+        '<td class="mono">' + esc((e.targetOutputTokens ?? e.validOutputTokens).toLocaleString()) + (e.totalReasoningTokens ? ' / ' + esc(e.totalReasoningTokens.toLocaleString()) : '') + '</td>' +
         '<td class="mono">' + esc(avgDecodeTps ?? "—") + ' / ' + esc(avgE2eTps ?? "—") + ' / ' + esc(e.avgPrefillTps ?? "—") + '<br>' + esc(e.avgTpotMs ?? "—") + '</td>' +
-      '</tr></tbody></table></div></div>'
+      '</tr></tbody></table></div>' + pricingMetaHtml + '</div>'
     );
   }
   if (d.ttftDistribution && d.ttftDistribution.count > 0) {
@@ -411,9 +417,14 @@ function renderAll() {
   const wfRows = (d.cases || []).slice(0, 60).map((c) => {
     const wf = c.waterfall;
     const total = wf ? Math.max(1, Number(wf.totalMs) || 0) : Math.max(1, Number(c.durationMs) || 0);
-    const pTtfb = wf && Number(wf.ttfbMs) ? Math.min(100, Math.max(0, (Number(wf.ttfbMs) / total) * 100)) : 0;
-    const pThink = wf && Number(wf.thinkingDurationMs) ? Math.min(100 - pTtfb, Math.max(0, (Number(wf.thinkingDurationMs) / total) * 100)) : 0;
-    const pDec = Math.max(0, 100 - pTtfb - pThink);
+    const ttfbVal = wf && Number(wf.ttfbMs) ? Math.max(0, Number(wf.ttfbMs)) : 0;
+    const ttftNum = wf && Number(wf.ttftMs) ? Math.max(ttfbVal, Number(wf.ttftMs)) : (Number(c.ttftMs) ? Math.max(ttfbVal, Number(c.ttftMs)) : ttfbVal);
+    const waitMs = Math.max(0, ttftNum - ttfbVal);
+    const thinkMs = wf && Number(wf.thinkingDurationMs) ? Math.max(0, Number(wf.thinkingDurationMs)) : 0;
+    const pTtfb = Math.min(100, (ttfbVal / total) * 100);
+    const pWait = Math.min(100 - pTtfb, (waitMs / total) * 100);
+    const pThink = Math.min(100 - pTtfb - pWait, (thinkMs / total) * 100);
+    const pDec = Math.max(0, 100 - pTtfb - pWait - pThink);
     const hasStreamWire = wires.some((w) => w.caseId === c.caseId && w.sseStats?.isEventStream === true);
     const isStreaming = wf && ((wf.frameCount || 0) > 0 || hasStreamWire || wf.itlAvgMs != null || wf.maxItlMs != null);
     const streamBadge = !wf
@@ -423,7 +434,7 @@ function renderAll() {
         : isStreaming
           ? '<span class="pill pass">' + (LOCALE === "zh" ? "真流式" : "Real") + '</span>'
           : '<span class="pill">' + (LOCALE === "zh" ? "非流式" : "Non-stream") + '</span>';
-    return '<tr><td class="mono">' + esc(c.caseId) + '</td><td class="mono">' + esc(wf?.ttfbMs ?? "-") + '</td><td class="mono">' + esc(wf?.ttftMs ?? c.ttftMs ?? "-") + '</td><td class="mono">' + esc(wf?.decodeTps ?? c.tps ?? "—") + ' / ' + esc(wf?.e2eTps ?? "—") + '</td><td class="mono">' + esc(wf?.maxItlMs ?? c.maxItlMs ?? "-") + '</td><td>' + streamBadge + '</td><td><div class="wf-bar"><div class="wf-ttfb" style="width:' + pTtfb + '%"></div><div class="wf-think" style="width:' + pThink + '%"></div><div class="wf-decode" style="width:' + pDec + '%"></div></div></td></tr>';
+    return '<tr><td class="mono">' + esc(c.caseId) + '</td><td class="mono">' + esc(wf?.ttfbMs ?? "-") + '</td><td class="mono">' + esc(wf?.ttftMs ?? c.ttftMs ?? "-") + '</td><td class="mono">' + esc(wf?.decodeTps ?? c.tps ?? "—") + ' / ' + esc(wf?.e2eTps ?? "—") + '</td><td class="mono">' + esc(wf?.maxItlMs ?? c.maxItlMs ?? "-") + '</td><td>' + streamBadge + '</td><td><div class="wf-bar"><div class="wf-ttfb" style="width:' + pTtfb + '%"></div><div class="wf-wait" style="width:' + pWait + '%"></div><div class="wf-think" style="width:' + pThink + '%"></div><div class="wf-decode" style="width:' + pDec + '%"></div></div></td></tr>';
   }).join("");
   if (wfRows) {
     perfParts.push('<div class="sub-panel"><h3>' + esc(t.wfHeading) + '</h3><div class="table-wrap"><table><thead><tr><th>' + (LOCALE === "zh" ? "用例" : "Case") + '</th><th>TTFB (ms)</th><th>TTFT (ms)</th><th>' + (LOCALE === "zh" ? "解码 / 端到端" : "Decode / E2E") + ' (tok/s)</th><th>Max ITL</th><th>' + (LOCALE === "zh" ? "流式" : "Stream") + '</th><th>' + (LOCALE === "zh" ? "阶段分布" : "Breakdown") + '</th></tr></thead><tbody>' + wfRows + '</tbody></table></div></div>');

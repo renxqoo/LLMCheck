@@ -36,7 +36,9 @@ function rowName(c: CaseResult): string | undefined {
 function countResults(cases: readonly CaseResult[]): string {
   if (!cases.length) return "—";
   const warnings = cases.filter((c) => c.status === "warning").length;
-  const passed = cases.filter((c) => c.status === "passed").length;
+  const passed = cases.filter(
+    (c) => c.status === "passed" || c.status === "flaky",
+  ).length;
   return (
     `${passed}/${cases.length}` +
     (warnings ? ` (${warnings} warning${warnings === 1 ? "" : "s"})` : "")
@@ -76,7 +78,9 @@ export function compatibilityTables(
   ];
 
   const byModel = Array.from(models, ([model, items]) => {
-    const passed = items.filter((c) => c.status === "passed").length;
+    const passed = items.filter(
+      (c) => c.status === "passed" || c.status === "flaky",
+    ).length;
     const warnings = items.filter((c) => c.status === "warning").length;
     const failures = items.filter(
       (c) => c.status === "failed" || c.status === "error",

@@ -15,6 +15,7 @@ export interface NeedleProbeResult {
   readonly depthTokens: number;
   readonly measuredTokens: number;
   readonly position: "start" | "middle" | "end";
+  readonly httpOk: boolean;
   readonly passed: boolean;
   readonly reportedInputTokens?: number;
   readonly ttftMs?: number;
@@ -92,11 +93,12 @@ export async function runNeedleAudit(
       depthTokens,
       measuredTokens,
       position,
+      httpOk: resp.ok,
       passed: hit,
       reportedInputTokens: resp.ok
         ? reportedEffectiveInputTokens(resp.usage, options.protocol)
         : undefined,
-      ttftMs: resp.ok ? (resp.ttftMs ?? resp.totalMs) : undefined,
+      ttftMs: resp.ok ? (resp.waterfall?.ttftMs ?? resp.ttftMs) : undefined,
     });
     if (resp.ok && !hit) {
       flags.push("context_truncated");
@@ -180,10 +182,10 @@ export async function runNeedleAudit(
     }
   }
 
-  // Context linearity OLS regression (input_tokens vs target depthTokens)
+  // Context linearity OLS regression (input_tokens vs measuredTokens, matching long-context-suite)
   const curvePoints = needleResults
-    .filter((r) => r.reportedInputTokens !== undefined)
-    .map((r) => ({ x: r.depthTokens, y: r.reportedInputTokens! }));
+    .filter((r) => r.httpOk && r.reportedInputTokens !== undefined)
+    .map((r) => ({ x: r.measuredTokens, y: r.reportedInputTokens! }));
   const regression = computeLinearRegression(curvePoints);
   const minLinearityR2 = options.minContextLinearityR2 ?? 0.85;
   const r2Failed =
@@ -197,14 +199,15 @@ export async function runNeedleAudit(
     );
   }
 
-  // Truncation pattern attribution across start/middle/end needle checks
-  const startFail = needleResults
+  // Truncation pattern attribution across HTTP-2xx needle checks only (exclude transient errors)
+  const okNeedles = needleResults.filter((r) => r.httpOk);
+  const startFail = okNeedles
     .filter((r) => r.position === "start")
     .some((r) => !r.passed);
-  const midFail = needleResults
+  const midFail = okNeedles
     .filter((r) => r.position === "middle")
     .some((r) => !r.passed);
-  const endFail = needleResults
+  const endFail = okNeedles
     .filter((r) => r.position === "end")
     .some((r) => !r.passed);
   const truncationMode =
