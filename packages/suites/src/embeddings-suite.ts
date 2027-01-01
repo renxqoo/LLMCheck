@@ -1,5 +1,6 @@
 import type { AssertionResult, ProtocolId } from "@llmcheck/spec";
 import { callEmbeddings, cosineSimilarity, l2Norm } from "@llmcheck/protocols";
+import { probeSignal } from "./helpers/raw-client.ts";
 import {
   deriveStatusFromAssertions,
   type SuiteCaseDefinition,
@@ -37,7 +38,7 @@ export function buildEmbeddingsSuiteCases(params: {
           authScheme: ctx.authScheme,
           model: embeddingModel,
           input: inputs,
-          signal: ctx.signal,
+          signal: probeSignal(ctx),
         });
         ctx.recordUsage?.(embeddingModel, res.usage);
 

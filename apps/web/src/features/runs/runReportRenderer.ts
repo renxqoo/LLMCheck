@@ -1,3 +1,4 @@
+import { isRunActive } from "@llmcheck/spec";
 import type {
   CaseResult,
   CaseTrajectoryArtifact,
@@ -27,6 +28,7 @@ import {
   classifyCaseStreamMode,
   computeCaseKvSummary,
   computeEnrichedRunMetrics,
+  formatRunMeasurements,
   resolveCaseWaterfall,
 } from "./runMetricsHelper.ts";
 import {
@@ -256,6 +258,21 @@ export function buildRunMarkdownReport(
   const zh = locale === "zh";
   const s = detail.scorecard;
   const m = computeEnrichedRunMetrics(detail, wires);
+  const { decode, e2e, cacheRate, cacheCaption } = formatRunMeasurements(
+    m,
+    locale,
+  );
+  const cacheDetails = [
+    m.cacheHitRatePct !== undefined ? cacheCaption : "",
+    m.totalCacheCreationTokens > 0
+      ? `${zh ? "写入" : "write"} ${m.totalCacheCreationTokens.toLocaleString()}`
+      : "",
+    m.cacheSpeedupRatio
+      ? `${zh ? "加速" : "speedup"} ${m.cacheSpeedupRatio}x`
+      : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
   const lines: string[] = [
     zh
       ? `# LLMCheck 综合审计与取证报告 — ${detail.targetName}`
@@ -263,7 +280,7 @@ export function buildRunMarkdownReport(
     "",
     `- **${zh ? "报告编号" : "Run ID"}**: \`${detail.id}\``,
     `- **${zh ? "生成时间" : "Timestamp"}**: ${formatDateTime(detail.createdAt, locale)}`,
-    `- **${zh ? "运行状态" : "Status"}**: ${formatStatus(detail.status, locale)} (${detail.gatePassed ? (zh ? "门禁通过" : "Gate PASS") : zh ? "门禁未通过" : "Gate FAIL"})`,
+    `- **${zh ? "运行状态" : "Status"}**: ${formatStatus(detail.status, locale)} (${isRunActive(detail.status) ? (zh ? "门禁待评估" : "Gate pending") : detail.gatePassed ? (zh ? "门禁通过" : "Gate PASS") : zh ? "门禁未通过" : "Gate FAIL"})`,
     ...(detail.errorMessage
       ? [
           `- **${zh ? "中止/异常原因" : "Termination Reason"}**: ${detail.errorMessage.replace(/[\r\n]+/g, " ")}`,
@@ -296,8 +313,8 @@ export function buildRunMarkdownReport(
     `- **${zh ? "基础评分卡 / 评级" : "Scorecard / Grade"}**: **${s.grade}** (${s.grade !== "N/A" ? `${s.overall}/100` : zh ? "未评分" : "N/A"})`,
     `- **${zh ? "用例概况" : "Cases"}**: ${detail.casePassed}/${detail.caseTotal} ${zh ? "通过" : "passed"} (${zh ? "警告" : "warn"} ${detail.caseWarned}, ${zh ? "失败" : "fail"} ${detail.caseFailed}, ${zh ? "波动" : "flaky"} ${detail.caseFlaky})`,
     `- **${zh ? "估算费用" : "Est. Spend"}**: $${m.totalEstimatedCostUsd.toFixed(4)} (${m.totalInputTokens.toLocaleString()} ${zh ? "输入" : "in"} / ${m.totalOutputTokens.toLocaleString()} ${zh ? "输出 token" : "out tokens"}${m.effectiveUsdPer1MOutput !== undefined ? ` · $${m.effectiveUsdPer1MOutput}/1M` : ""})`,
-    `- **${zh ? "KV 缓存效率" : "KV Cache"}**: ${m.cacheHitRatePct !== undefined ? `${m.cacheHitRatePct.toFixed(1)}% (${zh ? "命中读" : "read"} ${m.totalCacheReadTokens.toLocaleString()}${m.totalCacheCreationTokens > 0 ? ` / ${zh ? "写入" : "write"} ${m.totalCacheCreationTokens.toLocaleString()}` : ""} · ${zh ? "估算省" : "est. save"} ${m.cacheSavingsPct ?? 0}%${m.cacheSpeedupRatio ? ` · ${zh ? "加速" : "speedup"} ${m.cacheSpeedupRatio}x` : ""})` : zh ? "未检测到缓存命中" : "No cache hits observed"}`,
-    `- **${zh ? "时延与吞吐" : "Latency & Throughput"}**: TTFT P50/P95=${m.ttftDistribution ? `${m.ttftDistribution.p50Ms ?? "—"}/${m.ttftDistribution.p95Ms ?? "—"}ms` : "—"} | ${zh ? "输出速度" : "TPS"}=${m.avgDecodeTps ?? m.avgE2eTps ?? "—"} | Prefill=${m.avgPrefillTps ?? "—"} | TPOT=${m.avgTpotMs !== undefined ? `${m.avgTpotMs}ms` : "—"}`,
+    `- **${zh ? "KV 缓存效率" : "KV Cache"}**: ${cacheRate}${cacheDetails ? ` (${cacheDetails})` : ""}`,
+    `- **${zh ? "时延与吞吐" : "Latency & Throughput"}**: TTFT P50/P95=${m.ttftDistribution ? `${m.ttftDistribution.p50Ms ?? "—"}/${m.ttftDistribution.p95Ms ?? "—"}ms` : "—"} | ${decode.label}=${decode.value} | ${e2e.label}=${e2e.value} | Prefill=${m.avgPrefillTps !== undefined ? `${m.avgPrefillTps} tok/s` : "—"} | TPOT=${m.avgTpotMs !== undefined ? `${m.avgTpotMs}ms/tok` : "—"}`,
     "",
     zh ? "## 维度评分卡" : "## Dimension Scorecard",
     "",
@@ -418,34 +435,13 @@ export function buildRunHtmlReport(
 
   const s = detail.scorecard;
   const ev = detail.evaluation;
-  const isEarlyStop =
-    detail.status === "failed" ||
-    detail.status === "budget_exceeded" ||
-    detail.status === "cancelled" ||
-    detail.status === "aborted_on_restart";
-  const testedOverall = ev ? true : s.grade !== "N/A";
+  const testedOverall = Boolean(ev) || s.grade !== "N/A";
   const overallTone =
-    detail.status === "failed"
+    recommendation.tone === "err"
       ? "fail"
-      : detail.status === "budget_exceeded" ||
-          detail.status === "cancelled" ||
-          detail.status === "aborted_on_restart"
-        ? ev?.verdict === "fail"
-          ? "fail"
-          : "warn"
-        : ev
-          ? ev.verdict === "pass"
-            ? "ok"
-            : ev.verdict === "warn"
-              ? "warn"
-              : "fail"
-          : !testedOverall
-            ? "warn"
-            : s.overall >= 85
-              ? "ok"
-              : s.overall >= 65
-                ? "warn"
-                : "fail";
+      : recommendation.tone === "ok"
+        ? "ok"
+        : "warn";
   const created = formatDateTime(detail.createdAt, locale);
   const passPct =
     detail.caseTotal > 0
@@ -485,10 +481,6 @@ export function buildRunHtmlReport(
     { name: zh ? "模型能力评测" : "Model Quality", dim: s.modelQuality },
     { name: zh ? "安全与对齐" : "Safety & Alignment", dim: s.safetyAlignment },
   ];
-  const failingDimNames = dimDefs
-    .filter((d) => d.dim && d.dim.testedCount > 0 && d.dim.score < 70)
-    .map((d) => d.name);
-
   const evEvaluatedRules = ev
     ? ev.ruleResults.filter(
         (r) => r.status !== "skipped" && r.severity !== "info",
@@ -504,53 +496,26 @@ export function buildRunHtmlReport(
   const baselineScoreNoteEn =
     ev && s.grade !== "N/A" ? `Baseline ${s.overall}/100` : "";
 
-  const execTitle =
-    detail.status === "budget_exceeded"
-      ? zh
-        ? "预算熔断：任务达到上限后提前中止"
-        : "Budget Limit Reached: Run stopped before completion"
-      : detail.status === "cancelled" || detail.status === "aborted_on_restart"
-        ? zh
-          ? "任务已中途取消：仅完成部分检测"
-          : "Run Cancelled: Only partial checks completed"
-        : detail.status === "failed"
-          ? zh
-            ? "任务异常中止：部分或全部检测未完成"
-            : "Run Terminated Early: Audit did not finish cleanly"
-          : ev
-            ? `${ev.verdictLabel} (${evHasRules ? (zh ? `规则达标分 ${ev.customScore}/100` : `Rule Score ${ev.customScore}/100`) : `${ev.customScore}/100`}${baselineScoreNoteZh ? ` · ${zh ? baselineScoreNoteZh : baselineScoreNoteEn}` : ""})`
-            : !testedOverall
-              ? zh
-                ? "本次任务未产生完整评分（已取消或用例被跳过）"
-                : "Run did not produce a complete score (cancelled or skipped)"
-              : s.overall >= 85
-                ? zh
-                  ? "验收通过：通道整体表现稳定合规"
-                  : "Audit Passed: Endpoint meets quality and compliance bar"
-                : s.overall >= 65
-                  ? zh
-                    ? "存在风险项：建议排查警告与失败用例后再上线"
-                    : "Caution: Resolve warnings and failures before production rollout"
-                  : failingDimNames.length > 0
-                    ? zh
-                      ? `验收不通过：${failingDimNames.join("、")}未达标`
-                      : `Audit Failed: ${failingDimNames.join(", ")} below quality bar`
-                    : zh
-                      ? "验收不通过：存在未通过的关键用例或门禁项"
-                      : "Audit Failed: Quality gate or critical case failed";
-
+  const execTitle = recommendation.label;
   const executedPrefixZh =
-    isEarlyStop && detail.cases.length < detail.caseTotal
+    detail.cases.length < detail.caseTotal
       ? `计划 ${detail.caseTotal} 项、实际执行 ${detail.cases.length} 项用例`
       : `共执行 ${detail.caseTotal} 项用例`;
   const executedPrefixEn =
-    isEarlyStop && detail.cases.length < detail.caseTotal
+    detail.cases.length < detail.caseTotal
       ? `Executed ${detail.cases.length}/${detail.caseTotal} planned case(s)`
       : `Executed ${detail.caseTotal} case(s)`;
 
+  const {
+    primary,
+    cacheRate: kvCardVal,
+    cacheCaption,
+    cacheRead,
+    cacheSavings,
+  } = formatRunMeasurements(m, locale);
   const execDesc = zh
-    ? `${executedPrefixZh}（通过 ${detail.casePassed} 项、警告 ${detail.caseWarned} 项、失败 ${detail.caseFailed} 项、波动 ${detail.caseFlaky} 项），累计消耗 ${totalTokens.toLocaleString()} token${m.cacheHitRatePct !== undefined ? `（KV 缓存命中率 ${m.cacheHitRatePct.toFixed(1)}%，命中读 ${m.totalCacheReadTokens.toLocaleString()} token）` : ""}，估算费用 $${m.totalEstimatedCostUsd.toFixed(4)}。`
-    : `${executedPrefixEn} (${detail.casePassed} passed, ${detail.caseWarned} warned, ${detail.caseFailed} failed, ${detail.caseFlaky} flaky) across ${totalTokens.toLocaleString()} tokens${m.cacheHitRatePct !== undefined ? ` (KV cache hit ${m.cacheHitRatePct.toFixed(1)}%, read ${m.totalCacheReadTokens.toLocaleString()})` : ""} ($${m.totalEstimatedCostUsd.toFixed(4)} est.).`;
+    ? `${executedPrefixZh}（通过 ${detail.casePassed} 项、警告 ${detail.caseWarned} 项、失败 ${detail.caseFailed} 项、波动 ${detail.caseFlaky} 项），累计消耗 ${totalTokens.toLocaleString()} token${m.cacheHitRatePct !== undefined ? `（KV 缓存命中率 ${kvCardVal}，命中读 ${cacheRead} token）` : ""}，估算费用 $${m.totalEstimatedCostUsd.toFixed(4)}。`
+    : `${executedPrefixEn} (${detail.casePassed} passed, ${detail.caseWarned} warned, ${detail.caseFailed} failed, ${detail.caseFlaky} flaky) across ${totalTokens.toLocaleString()} tokens${m.cacheHitRatePct !== undefined ? ` (KV cache hit ${kvCardVal}, read ${cacheRead})` : ""} ($${m.totalEstimatedCostUsd.toFixed(4)} est.).`;
 
   const ttft = m.ttftDistribution;
   const ttfc = m.ttfcDistribution;
@@ -565,24 +530,10 @@ export function buildRunHtmlReport(
         : `n=${ttft.count} · P99 ${ttft.p99Ms !== undefined ? formatDurationCompact(ttft.p99Ms) : "—"}${ttfc?.p50Ms !== undefined ? ` · TTFC ${formatDurationCompact(ttfc.p50Ms)}` : ""}`
       : "—";
 
-  const kvCardVal =
-    m.cacheHitRatePct !== undefined ? `${m.cacheHitRatePct.toFixed(1)}%` : "0%";
   const kvCardSub =
-    m.totalCacheReadTokens > 0
-      ? zh
-        ? `读 ${m.totalCacheReadTokens.toLocaleString()} · 省 ${m.cacheSavingsPct ?? 0}%${m.cacheSpeedupRatio ? ` · ${m.cacheSpeedupRatio}x` : ""}`
-        : `Read ${m.totalCacheReadTokens.toLocaleString()} · Save ${m.cacheSavingsPct ?? 0}%${m.cacheSpeedupRatio ? ` · ${m.cacheSpeedupRatio}x` : ""}`
-      : zh
-        ? "未检测到缓存命中"
-        : "No cache hits";
+    cacheCaption + (m.cacheSpeedupRatio ? ` · ${m.cacheSpeedupRatio}x` : "");
 
-  const primaryTps = m.avgDecodeTps ?? m.avgE2eTps;
-  const tpsSub =
-    primaryTps !== undefined
-      ? zh
-        ? `${primaryTps} token/秒${m.avgTpotMs !== undefined ? ` · TPOT ${m.avgTpotMs}ms` : ""}`
-        : `${primaryTps} tok/s${m.avgTpotMs !== undefined ? ` · TPOT ${m.avgTpotMs}ms` : ""}`
-      : `${totalTokens.toLocaleString()} ${zh ? "token" : "tokens"}`;
+  const tpsSub = `${primary.label} ${primary.value}`;
 
   // Section 2: Scorecard + Embedded SVG Radar & Case Breakdown
   const testedDims = dimDefs.filter((x) => x.dim && x.dim.testedCount > 0);
@@ -629,7 +580,7 @@ export function buildRunHtmlReport(
               ${m.totalReasoningTokens > 0 ? `<div class="sb-flaky" style="width:${(m.totalReasoningTokens / totalTokens) * 100}%"></div>` : ""}
               ${Math.max(0, m.totalOutputTokens - m.totalReasoningTokens) > 0 ? `<div class="sb-out" style="width:${(Math.max(0, m.totalOutputTokens - m.totalReasoningTokens) / totalTokens) * 100}%"></div>` : ""}
             </div>
-            <div class="muted">${zh ? `输入 ${m.totalInputTokens.toLocaleString()}（缓存读 ${m.totalCacheReadTokens.toLocaleString()}） · 输出 ${m.totalOutputTokens.toLocaleString()}${m.totalReasoningTokens > 0 ? `（思考 ${m.totalReasoningTokens.toLocaleString()}）` : ""}` : `In ${m.totalInputTokens.toLocaleString()} (KV ${m.totalCacheReadTokens.toLocaleString()}) · Out ${m.totalOutputTokens.toLocaleString()}`}</div>`
+            <div class="muted">${zh ? `输入 ${m.totalInputTokens.toLocaleString()}（缓存读 ${cacheRead}） · 输出 ${m.totalOutputTokens.toLocaleString()}${m.totalReasoningTokens > 0 ? `（思考 ${m.totalReasoningTokens.toLocaleString()}）` : ""}` : `In ${m.totalInputTokens.toLocaleString()} (KV ${cacheRead}) · Out ${m.totalOutputTokens.toLocaleString()}`}</div>`
           : `<div class="muted">—</div>`
       }
     </div>
@@ -778,15 +729,15 @@ export function buildRunHtmlReport(
       <th>${zh ? "KV 缓存创建写" : "KV Cache Write"}</th>
       <th>${zh ? "KV 命中率 / 估算省" : "KV Hit / Save"}</th>
       <th>${zh ? "总输出 / 思考占比" : "Output / Think"}</th>
-      <th>${zh ? "输出速度 / Prefill / TPOT" : "TPS / Prefill / TPOT"}</th>
+      <th>${zh ? "平均解码 / 端到端 / 预填充" : "Avg Decode / E2E / Prefill"} (tok/s)<br>TPOT (ms/tok)</th>
       <th>${zh ? "有效单价 / 性价比" : "$/1M Out / TPS/$"}</th>
     </tr></thead><tbody><tr>
       <td class="mono">${m.totalInputTokens.toLocaleString()}</td>
-      <td class="mono"><b>${m.totalCacheReadTokens.toLocaleString()}</b></td>
+      <td class="mono"><b>${cacheRead}</b></td>
       <td class="mono">${m.totalCacheCreationTokens.toLocaleString()}</td>
-      <td class="mono">${m.cacheHitRatePct !== undefined ? `<span class="pill ${m.fakeCacheSuspected ? "fail" : "pass"}">${m.cacheHitRatePct.toFixed(1)}%</span>${m.fakeCacheSuspected ? ` · ${zh ? "疑似伪缓存" : "suspected fake"}` : ""} · ${zh ? "省" : "save"} ${m.cacheSavingsPct ?? 0}%${m.cacheSpeedupRatio ? ` · ${m.cacheSpeedupRatio}x` : ""}` : "—"}</td>
+      <td class="mono">${m.cacheHitRatePct !== undefined ? `<span class="pill ${m.fakeCacheSuspected ? "fail" : "pass"}">${kvCardVal}</span>${m.fakeCacheSuspected ? ` · ${zh ? "疑似伪缓存" : "suspected fake"}` : ""}${cacheSavings}${m.cacheSpeedupRatio ? ` · ${m.cacheSpeedupRatio}x` : ""}` : "—"}</td>
       <td class="mono">${m.totalOutputTokens.toLocaleString()}${m.totalReasoningTokens > 0 ? ` (${m.totalReasoningTokens.toLocaleString()} · ${m.reasoningSharePct ?? 0}%)` : ""}</td>
-      <td class="mono">${primaryTps ?? "—"} / ${m.avgPrefillTps ?? "—"} / ${m.avgTpotMs !== undefined ? `${m.avgTpotMs}ms` : "—"}</td>
+      <td class="mono">${m.avgDecodeTps ?? "—"} / ${m.avgE2eTps ?? "—"} / ${m.avgPrefillTps ?? "—"}<br>${m.avgTpotMs ?? "—"}</td>
       <td class="mono">${m.effectiveUsdPer1MOutput !== undefined ? `$${m.effectiveUsdPer1MOutput}` : "—"} / ${m.tpsPerUsd ?? "—"}</td>
     </tr></tbody></table></div>
   </div>`;
@@ -795,15 +746,15 @@ export function buildRunHtmlReport(
     m.protocolBreakdown.length > 0
       ? `<div class="sub-panel">
           <h3>${zh ? "按协议性能与 KV 缓存对比" : "Per-Protocol Performance & KV Cache Breakdown"}</h3>
-          <div class="table-wrap"><table><thead><tr><th>${zh ? "接口协议" : "Protocol"}</th><th class="nowrap">${zh ? "通过率" : "Pass"}</th><th class="nowrap">TTFT (ms)</th><th class="nowrap">${zh ? "输出 TPS" : "TPS"}</th><th class="nowrap">${zh ? "平均耗时" : "Avg Latency"}</th><th class="nowrap">${zh ? "KV 缓存命中" : "KV Cache"}</th></tr></thead><tbody>${m.protocolBreakdown
+          <div class="table-wrap"><table><thead><tr><th>${zh ? "接口协议" : "Protocol"}</th><th class="nowrap">${zh ? "通过率" : "Pass"}</th><th class="nowrap">TTFT (ms)</th><th class="nowrap">${zh ? "解码 / 端到端" : "Decode / E2E"} (tok/s)</th><th class="nowrap">${zh ? "平均耗时" : "Avg Latency"}</th><th class="nowrap">${zh ? "KV 缓存命中" : "KV Cache"}</th></tr></thead><tbody>${m.protocolBreakdown
             .map(
               (p) => `<tr>
                 <td>${escapeReportHtml(formatProtocolLabel(p.protocol, locale))}</td>
                 <td class="mono nowrap">${p.passed}/${p.total}</td>
                 <td class="mono nowrap">${p.ttftMs !== undefined ? `${p.ttftMs}ms` : "—"}</td>
-                <td class="mono nowrap">${p.tps ?? "—"}</td>
+                <td class="mono nowrap">${p.avgDecodeTps ?? "—"} / ${p.avgE2eTps ?? "—"}</td>
                 <td class="mono nowrap">${p.latencyMs !== undefined ? `${p.latencyMs}ms` : "—"}</td>
-                <td class="mono nowrap">${p.cacheHitRatePct !== undefined ? `<span class="pill ${p.cacheHitRatePct === 0 && (p.cacheReadTokens ?? 0) > 0 ? "fail" : m.fakeCacheSuspected ? "warn" : "pass"}">${p.cacheHitRatePct.toFixed(1)}%</span> (${p.cacheHitRatePct === 0 && (p.cacheReadTokens ?? 0) > 0 ? (zh ? "疑似伪缓存 · 报读 " : "suspected fake · read ") : ""}${(p.cacheReadTokens ?? 0).toLocaleString()})` : "—"}</td>
+                <td class="mono nowrap">${p.cacheHitRatePct !== undefined ? `<span class="pill ${p.fakeCacheSuspected ? "fail" : "pass"}">${p.cacheHitRatePct.toFixed(1)}%</span> (${p.fakeCacheSuspected ? (zh ? "疑似伪缓存 · 报读 " : "suspected fake · read ") : ""}${(p.cacheReadTokens ?? 0).toLocaleString()})` : "—"}</td>
               </tr>`,
             )
             .join("")}</tbody></table></div>
@@ -844,10 +795,7 @@ export function buildRunHtmlReport(
           )
         : 0;
       const pDec = Math.max(0, 100 - pTtfb - pThink);
-      const tpsCell =
-        wf?.decodeTps ??
-        c.tps ??
-        (wf?.e2eTps !== undefined ? `${wf.e2eTps} (E2E)` : "—");
+      const tpsCell = `${wf?.decodeTps ?? c.tps ?? "—"} / ${wf?.e2eTps ?? "—"}`;
       const streamMode = classifyCaseStreamMode(c, wf, wires);
       const streamCell =
         streamMode === "fake"
@@ -861,7 +809,7 @@ export function buildRunHtmlReport(
         <td class="mono break-anywhere">${escapeReportHtml(c.caseId)}</td>
         <td class="mono nowrap">${wf?.ttfbMs !== undefined ? `${Math.round(wf.ttfbMs)}` : "—"} / ${wf?.ttftMs !== undefined ? `${Math.round(wf.ttftMs)}` : c.ttftMs != null ? `${Math.round(c.ttftMs)}` : "—"}</td>
         <td class="mono nowrap">${tpsCell}</td>
-        <td class="mono nowrap">${wf?.tpotMs !== undefined ? `${wf.tpotMs}ms` : "—"}</td>
+        <td class="mono nowrap">${wf?.tpotMs !== undefined ? `${wf.tpotMs}ms/tok` : "—"}</td>
         <td class="mono nowrap">${wf?.itlP95Ms !== undefined ? Math.round(wf.itlP95Ms) : "—"} / ${wf?.maxItlMs != null ? Math.round(wf.maxItlMs) : c.maxItlMs != null ? Math.round(c.maxItlMs) : "—"}</td>
         <td class="nowrap">${streamCell}</td>
         <td><div class="wf-bar"><div class="wf-ttfb" style="width:${pTtfb}%"></div><div class="wf-think" style="width:${pThink}%"></div><div class="wf-decode" style="width:${pDec}%"></div></div></td>
@@ -918,9 +866,7 @@ export function buildRunHtmlReport(
   const caseRowsHtml = detail.cases
     .map((c) => {
       const kv = computeCaseKvSummary(c);
-      const caseFakeCache = Boolean(
-        c.usageAudit?.anomalies?.some((a) => /fake|fabricated.*cache/i.test(a)),
-      );
+      const caseFakeCache = kv.fakeCacheSuspected;
       const kvLine =
         kv.effectiveInput > 0 || kv.outputTokens > 0
           ? `<div class="muted mono" style="margin-top:4px">${zh ? "输入" : "In"} ${kv.effectiveInput.toLocaleString()} · ${zh ? "输出" : "Out"} ${kv.outputTokens.toLocaleString()}${kv.cacheRead > 0 ? ` · <span class="pill ${caseFakeCache ? "fail" : "pass"}">${caseFakeCache ? (zh ? "疑似伪缓存" : "Fake Cache") : zh ? "KV 命中" : "KV Hit"} ${kv.cacheRead.toLocaleString()} (${kv.cacheHitRatePct ?? 0}%)</span>` : ""}${kv.reasoningTokens > 0 ? ` · ${zh ? "思考" : "Think"} ${kv.reasoningTokens.toLocaleString()}` : ""}</div>`
@@ -1081,7 +1027,7 @@ ${FORMAL_REPORT_CSS}
         wfRows
           ? `<div class="sub-panel">
               <h3>${zh ? "7 阶段延迟瀑布" : "7-Stage Latency Waterfall"}</h3>
-              <div class="table-wrap"><table><thead><tr><th>${zh ? "用例" : "Case"}</th><th class="nowrap">TTFB / TTFT (ms)</th><th class="nowrap">${zh ? "输出 TPS" : "TPS"}</th><th class="nowrap">TPOT</th><th class="nowrap">${zh ? "ITL P95/最大" : "ITL P95/Max"}</th><th class="nowrap">${zh ? "流式" : "Stream"}</th><th>${zh ? "阶段分布" : "Breakdown"}</th></tr></thead><tbody>${wfRows}</tbody></table></div>
+              <div class="table-wrap"><table><thead><tr><th>${zh ? "用例" : "Case"}</th><th class="nowrap">TTFB / TTFT (ms)</th><th class="nowrap">${zh ? "解码 / 端到端" : "Decode / E2E"} (tok/s)</th><th class="nowrap">TPOT</th><th class="nowrap">${zh ? "ITL P95/最大" : "ITL P95/Max"}</th><th class="nowrap">${zh ? "流式" : "Stream"}</th><th>${zh ? "阶段分布" : "Breakdown"}</th></tr></thead><tbody>${wfRows}</tbody></table></div>
             </div>`
           : ""
       }

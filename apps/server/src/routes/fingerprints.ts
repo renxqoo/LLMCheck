@@ -1,7 +1,6 @@
 import { Hono } from "hono";
-import { streamSSE } from "hono/streaming";
+import { eventStream } from "./event-stream.ts";
 import type { RelayAuditEngine } from "@llmcheck/core";
-import type { CalibrationProgressEvent } from "@llmcheck/fingerprint";
 import {
   BlindTestPacketRequestSchema,
   BlindTestSubmitSchema,
@@ -15,8 +14,6 @@ export interface FingerprintRoutesDeps {
   readonly engine: RelayAuditEngine;
   readonly allowRemoteEnvRefs: boolean;
 }
-
-const SSE_KEEPALIVE_MS = 15_000;
 
 export function createFingerprintRoutes(deps: FingerprintRoutesDeps): Hono {
   const { engine, allowRemoteEnvRefs } = deps;
@@ -97,178 +94,54 @@ export function createFingerprintRoutes(deps: FingerprintRoutesDeps): Hono {
     return c.json({ removed });
   });
 
-  routes.get("/calibrations/:id/events", (c) => {
-    const jobId = c.req.param("id");
-    const reqSignal = c.req.raw.signal;
-
-    return streamSSE(c, async (stream) => {
-      const disconnectAc = new AbortController();
-      const onDisconnect = () => disconnectAc.abort();
-      stream.onAbort(onDisconnect);
-      if (reqSignal.aborted) {
-        disconnectAc.abort();
-      } else {
-        reqSignal.addEventListener("abort", onDisconnect, { once: true });
-      }
-
-      const isAborted = () =>
-        disconnectAc.signal.aborted || reqSignal.aborted || stream.closed;
-
-      let seq = 0;
-      let resolveDone!: () => void;
-      const donePromise = new Promise<void>((resolve) => {
-        resolveDone = resolve;
+  // Job IDs never contain commas. One stream carries a snapshot and updates
+  // for each requested job, leaving browser connections free for cancel/start.
+  routes.get("/calibrations/:ids/events", (c) => {
+    const jobIds = new Set(c.req.param("ids").split(","));
+    return eventStream(c, async (stream, signal) => {
+      let finish!: () => void;
+      const done = new Promise<void>((resolve) => {
+        finish = resolve;
       });
-      const finish = () => {
-        resolveDone();
+      signal.addEventListener("abort", finish, { once: true });
+      let writes = Promise.resolve();
+      const send = (event: string, value: unknown) => {
+        const data = JSON.stringify(value);
+        writes = writes
+          .then(async () => {
+            if (!signal.aborted) await stream.writeSSE({ event, data });
+          })
+          .catch(() => stream.abort());
       };
-      disconnectAc.signal.addEventListener("abort", finish, { once: true });
-
-      const keepalive = setInterval(() => {
-        if (isAborted()) {
-          clearInterval(keepalive);
-          return;
-        }
-        void stream.write(": keepalive\n\n").catch(() => disconnectAc.abort());
-      }, SSE_KEEPALIVE_MS);
-
-      let writeChain: Promise<void> = Promise.resolve();
-      const unsubscribe = engine.subscribeCalibrationJob(jobId, (ev) => {
-        if (isAborted()) return;
-        seq += 1;
-        const id = String(seq);
-        const payload = JSON.stringify(ev);
-        writeChain = writeChain.then(() => {
-          if (isAborted()) return;
-          return stream
-            .writeSSE({ id, event: ev.type, data: payload })
-            .catch(() => disconnectAc.abort());
-        });
-        if (
-          ev.type === "completed" ||
-          ev.type === "cancelled" ||
-          ev.type === "error"
-        ) {
-          finish();
-        }
-      });
-
-      if (!unsubscribe) {
-        clearInterval(keepalive);
-        reqSignal.removeEventListener("abort", onDisconnect);
-        if (!isAborted()) {
-          await stream.writeSSE({
-            event: "error",
-            data: JSON.stringify({
+      const unsubscribes: Array<() => void> = [];
+      let remaining = jobIds.size;
+      try {
+        for (const jobId of jobIds) {
+          const unsubscribe = engine.subscribeCalibrationJob(jobId, (ev) => {
+            if (signal.aborted) return;
+            send(ev.type, ev);
+            if (
+              ev.type === "completed" ||
+              ev.type === "cancelled" ||
+              ev.type === "error"
+            ) {
+              if (--remaining === 0) finish();
+            }
+          });
+          if (unsubscribe) unsubscribes.push(unsubscribe);
+          else {
+            send("error", {
               code: "CALIBRATION_NOT_FOUND",
               message: `Calibration job ${jobId} not found`,
-            }),
-          });
+              jobId,
+            });
+            if (--remaining === 0) finish();
+          }
         }
-        return;
-      }
-
-      try {
-        await donePromise;
-        await writeChain;
+        await done;
+        await writes;
       } finally {
-        unsubscribe();
-        clearInterval(keepalive);
-        reqSignal.removeEventListener("abort", onDisconnect);
-      }
-    });
-  });
-
-  // Streaming SSE calibration endpoint pushing live per-stage & per-probe progress
-  routes.post("/calibrate/stream", async (c) => {
-    const body = CalibrateInputSchema.parse(await parseJsonObject(c));
-    const reqSignal = c.req.raw.signal;
-
-    return streamSSE(c, async (stream) => {
-      const disconnectAc = new AbortController();
-      const onDisconnect = () => disconnectAc.abort();
-      stream.onAbort(onDisconnect);
-      if (reqSignal.aborted) {
-        disconnectAc.abort();
-      } else {
-        reqSignal.addEventListener("abort", onDisconnect, { once: true });
-      }
-
-      const isAborted = () =>
-        disconnectAc.signal.aborted || reqSignal.aborted || stream.closed;
-
-      let seq = 0;
-      const stats = {
-        totalProbes: 0,
-        completedProbes: 0,
-        okProbes: 0,
-        failedProbes: 0,
-      };
-      const started = performance.now();
-      let writeChain: Promise<void> = Promise.resolve();
-
-      const enqueue = (event: string, data: unknown) => {
-        if (isAborted()) return;
-        seq += 1;
-        const id = String(seq);
-        const payload = JSON.stringify(data);
-        writeChain = writeChain.then(() => {
-          if (isAborted()) return;
-          return stream
-            .writeSSE({ id, event, data: payload })
-            .catch(() => disconnectAc.abort());
-        });
-      };
-
-      const keepalive = setInterval(() => {
-        if (isAborted()) {
-          clearInterval(keepalive);
-          return;
-        }
-        void stream.write(": keepalive\n\n").catch(() => disconnectAc.abort());
-      }, SSE_KEEPALIVE_MS);
-
-      try {
-        const profile = await engine.calibrateFingerprint(body, {
-          allowEnvRefs: allowRemoteEnvRefs,
-          signal: disconnectAc.signal,
-          onProgress: (ev: CalibrationProgressEvent) => {
-            stats.totalProbes = ev.totalProbes;
-            stats.completedProbes = ev.completedProbes;
-            stats.okProbes = ev.okProbes;
-            stats.failedProbes = ev.failedProbes;
-            enqueue("progress", ev);
-          },
-        });
-        await writeChain;
-        if (!isAborted()) {
-          await stream.writeSSE({
-            id: String(++seq),
-            event: "completed",
-            data: JSON.stringify({
-              profile,
-              stats: {
-                durationMs: Math.round(performance.now() - started),
-                ...stats,
-              },
-            }),
-          });
-        }
-      } catch (err) {
-        await writeChain;
-        if (!isAborted()) {
-          const code =
-            err instanceof LLMCheckError ? err.code : "CALIBRATION_FAILED";
-          const message = err instanceof Error ? err.message : String(err);
-          await stream.writeSSE({
-            id: String(++seq),
-            event: "error",
-            data: JSON.stringify({ code, message }),
-          });
-        }
-      } finally {
-        clearInterval(keepalive);
-        reqSignal.removeEventListener("abort", onDisconnect);
+        for (const unsubscribe of unsubscribes) unsubscribe();
       }
     });
   });

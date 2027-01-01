@@ -114,6 +114,7 @@ export interface SuiteCaseOutcome {
 
 export interface SuiteCaseDefinition {
   readonly suiteId: SuiteId;
+  readonly usesExternalJudge?: boolean;
   readonly caseId: string;
   readonly title: string;
   readonly protocol: ProtocolId;
@@ -122,15 +123,13 @@ export interface SuiteCaseDefinition {
   readonly estimatedTokens: number;
   readonly totalSteps?: number;
   readonly estimatedOutputTokens?: number;
-  /**
-   * Optional per-case proxy output token cap override:
-   * - `number`: override run-level `modelParams.maxTokens` cap for this case
-   * - `null`: disable proxy output token clamping for this case (e.g. thinking-enabled variant)
-   * - `undefined`: inherit run-level `modelParams.maxTokens` policy
-   */
-  readonly maxOutputTokens?: number | null;
+  /** Per-output estimate for services that do not report token usage. */
+  readonly estimatedUsd?: number;
+  /** Per-case proxy limit takes precedence over the run-level cap. */
+  readonly maxOutputTokens?: number;
   readonly timeoutMs?: number;
   readonly probeId?: string;
+  readonly scenarioId?: string;
   readonly required?: boolean;
   readonly weight?: number;
   readonly tags?: readonly string[];

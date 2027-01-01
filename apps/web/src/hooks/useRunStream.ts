@@ -4,7 +4,6 @@ import { subscribeRunEvents } from "../api/sse.ts";
 import {
   applyRunEventToLiveState,
   createInitialLiveRunState,
-  formatLiveRunEvent,
   type LiveRunState,
 } from "../shared/live/liveRunState.ts";
 import type { Locale } from "../shared/i18n/index.tsx";
@@ -33,10 +32,6 @@ export interface UseRunStreamResult {
   stopStream: () => void;
   clearLogs: () => void;
   clearError: () => void;
-}
-
-export function defaultFormatRunEvent(ev: RunEvent): string {
-  return formatLiveRunEvent(ev, "en");
 }
 
 export function useRunStream(): UseRunStreamResult {
@@ -68,9 +63,6 @@ export function useRunStream(): UseRunStreamResult {
 
       const maxLogs = opts?.maxLogs ?? 300;
       const locale = opts?.locale ?? "zh";
-      const format =
-        opts?.formatEvent ?? ((ev: RunEvent) => formatLiveRunEvent(ev, locale));
-
       setStreamError(null);
       setActiveRunId(runId);
       setLiveState(createInitialLiveRunState(runId));
@@ -83,9 +75,9 @@ export function useRunStream(): UseRunStreamResult {
       unsubRef.current = subscribeRunEvents(
         runId,
         (ev) => {
-          const line = format(ev);
-          if (line !== null) {
-            setLogs((prev) => [...prev.slice(-maxLogs), line]);
+          const line = opts?.formatEvent?.(ev);
+          if (line != null) {
+            setLogs((prev) => [...prev, line].slice(-maxLogs));
           }
           setLiveState((prev) => applyRunEventToLiveState(prev, ev, locale));
           opts?.onEvent?.(ev);

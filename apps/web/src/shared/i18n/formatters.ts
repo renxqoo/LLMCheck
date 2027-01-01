@@ -840,8 +840,15 @@ export function localizeRunText(text: string, locale: Locale): string {
   return out;
 }
 
-export function formatDateTime(iso: string, locale: Locale): string {
+export function formatDateTime(
+  iso: string,
+  locale: Locale,
+  mode: "date" | "datetime" = "datetime",
+): string {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return iso;
-  return date.toLocaleString(locale === "zh" ? "zh-CN" : "en-US");
+  const tag = locale === "zh" ? "zh-CN" : "en-US";
+  return mode === "date"
+    ? date.toLocaleDateString(tag)
+    : date.toLocaleString(tag);
 }

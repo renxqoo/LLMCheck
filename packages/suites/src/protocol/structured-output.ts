@@ -1,6 +1,6 @@
 import type { AssertionResult, ProtocolId } from "@llmcheck/spec";
-import { parseJsonObject } from "@llmcheck/protocols";
-import { isPlainRecord, stripMarkdownFence } from "../helpers/json-extract.ts";
+import { streamFailure } from "@llmcheck/protocols";
+import { structuredOutputFailure } from "../helpers/assertions.ts";
 import { createUsageTracker, sendRaw } from "../helpers/raw-client.ts";
 import {
   deriveStatusFromAssertions,
@@ -39,14 +39,9 @@ export function buildStructuredOutputCase(params: {
         { timeoutMs: ctx.timeoutMs ?? 45_000 },
       );
 
-      const parsed = parseJsonObject(stripMarkdownFence(jsonResp.text));
-      const schemaValid = Boolean(
-        parsed &&
-        typeof parsed.status === "string" &&
-        typeof parsed.score === "number" &&
-        Number.isFinite(parsed.score) &&
-        Array.isArray(parsed.tags) &&
-        parsed.tags.every((t) => typeof t === "string"),
+      const schemaFailure = structuredOutputFailure(
+        jsonResp,
+        AUDIT_PAYLOAD_SCHEMA.schema,
       );
 
       const truncResp = await tracker.send(
@@ -68,13 +63,11 @@ export function buildStructuredOutputCase(params: {
         {
           id: "structured_json",
           name: "Structured JSON output complies with schema",
-          passed: jsonResp.ok && schemaValid,
+          passed: !schemaFailure,
           severity: "error",
           expected: "valid JSON with status/score/tags",
           actual: jsonResp.text.slice(0, 120),
-          message: schemaValid
-            ? "Structured JSON output parsed and matched schema"
-            : "Output did not match requested JSON schema",
+          message: schemaFailure ?? "Structured JSON output matched schema",
         },
         {
           id: "finish_reason_length",
@@ -139,59 +132,39 @@ export function buildStructuredOutputDeepCase(params: {
         { timeoutMs: ctx.timeoutMs ?? 45_000 },
       );
 
-      const parsed = parseJsonObject(stripMarkdownFence(resp.text));
-      const meta = isPlainRecord(parsed?.metadata) ? parsed.metadata : null;
-      const checks = Array.isArray(parsed?.checks) ? parsed.checks : null;
-      const deepSchemaValid = Boolean(
-        parsed &&
-        ["low", "medium", "high"].includes(String(parsed.severity)) &&
-        (parsed.note === null || typeof parsed.note === "string") &&
-        meta &&
-        typeof meta.region === "string" &&
-        typeof meta.retries === "number" &&
-        Number.isInteger(meta.retries) &&
-        checks &&
-        checks.length >= 1 &&
-        checks.every(
-          (c) =>
-            isPlainRecord(c) &&
-            typeof c.id === "string" &&
-            typeof c.passed === "boolean",
-        ),
+      const schemaFailure = structuredOutputFailure(
+        resp,
+        AUDIT_REPORT_V2_SCHEMA.schema,
       );
-      const streamClean = Boolean(
-        resp.ok &&
-        resp.streamValidation?.isEventStream &&
-        !resp.streamValidation.utf8Corrupted,
-      );
+      const deepSchemaValid = !schemaFailure;
+      const failure = streamFailure(resp);
+      const streamClean = !failure;
 
       const assertions: AssertionResult[] = [
         {
           id: "deep_structured_json_schema",
           ruleId: "LC-PROTO-009",
           name: "Streaming nested JSON Schema (enum + anyOf/nullable + array items) complies strictly",
-          passed: resp.ok && deepSchemaValid,
+          passed: deepSchemaValid,
           severity: "error",
           expected:
             "valid JSON matching audit_report_v2 (enum, nullable, nested object, typed array)",
           actual: resp.ok ? resp.text.slice(0, 140) : `HTTP ${resp.statusCode}`,
-          message: deepSchemaValid
-            ? "Nested streaming JSON Schema parsed and passed all field/enum/nullable checks"
-            : `Deep JSON Schema validation failed (HTTP ${resp.statusCode})`,
+          message: schemaFailure ?? "Nested JSON output matched schema",
         },
         {
           id: "deep_structured_stream_clean",
           ruleId: "LC-PROTO-009",
           name: "Structured output streamed cleanly over SSE",
           passed: streamClean,
-          severity: "warning",
-          expected: "valid text/event-stream without UTF-8 corruption",
+          severity: "error",
+          expected: "complete text/event-stream with valid UTF-8",
           actual: resp.streamValidation
             ? `sse=${resp.streamValidation.isEventStream}, frames=${resp.streamValidation.frameCount}`
             : `HTTP ${resp.statusCode}`,
-          message: streamClean
-            ? `Streamed structured output cleanly in ${resp.streamValidation?.frameCount ?? 0} SSE frame(s)`
-            : "Structured output stream did not return clean SSE framing",
+          message:
+            failure ??
+            `Streamed structured output cleanly in ${resp.streamValidation?.frameCount ?? 0} SSE frame(s)`,
         },
       ];
 

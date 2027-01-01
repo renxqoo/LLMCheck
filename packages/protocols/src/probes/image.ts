@@ -1,6 +1,5 @@
 import type { AuthScheme, ProtocolId } from "@llmcheck/spec";
-import { joinGeminiUrl, joinRelayUrl } from "@llmcheck/wire-proxy";
-import { asRecord, buildAuthHeaders } from "../adapters/helpers.ts";
+import { asRecord, buildAuthHeaders, probeUrl } from "../adapters/helpers.ts";
 import { safeDownloadUrl } from "../http/transport.ts";
 import { parseJsonObject } from "../json.ts";
 
@@ -132,11 +131,9 @@ export async function callImageGeneration(params: {
 }): Promise<ImageProbeResult> {
   const started = performance.now();
   if (params.protocol === "gemini-generate") {
-    const useQueryKey = params.authScheme === "query-key";
-    const url = joinGeminiUrl(
-      params.baseUrl,
-      `/models/${encodeURIComponent(params.model)}:generateContent`,
-      useQueryKey ? `?key=${encodeURIComponent(params.apiKey)}` : "",
+    const url = probeUrl(
+      params,
+      `/v1beta/models/${encodeURIComponent(params.model)}:generateContent`,
     );
     const headers = buildAuthHeaders(
       params.apiKey,
@@ -192,7 +189,7 @@ export async function callImageGeneration(params: {
     };
   }
 
-  const url = joinRelayUrl(params.baseUrl, "/v1/images/generations");
+  const url = probeUrl(params, "/v1/images/generations");
   const resp = await fetch(url, {
     method: "POST",
     headers: buildAuthHeaders(params.apiKey, params.authScheme, "bearer", {
@@ -232,7 +229,7 @@ export async function callImageEdit(params: {
   signal?: AbortSignal;
 }): Promise<ImageProbeResult> {
   const started = performance.now();
-  const url = joinRelayUrl(params.baseUrl, "/v1/images/edits");
+  const url = probeUrl(params, "/v1/images/edits");
   const form = new FormData();
   form.append("model", params.model);
   form.append("prompt", params.prompt);

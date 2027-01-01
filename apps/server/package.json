@@ -22,6 +22,7 @@
     "@llmcheck/fingerprint": "workspace:*",
     "@llmcheck/protocols": "workspace:*",
     "@llmcheck/suites": "workspace:*",
+    "@llmcheck/test-fixtures": "workspace:*",
     "@llmcheck/wire-proxy": "workspace:*"
   }
 }

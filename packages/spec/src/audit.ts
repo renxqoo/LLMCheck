@@ -12,6 +12,7 @@ import {
 export const UsageMetricsSchema = z.object({
   inputTokens: z.number().int().nonnegative().optional(),
   outputTokens: z.number().int().nonnegative().optional(),
+  toolInputTokens: z.number().int().nonnegative().optional(),
   reasoningTokens: z.number().int().nonnegative().optional(),
   cacheCreationInputTokens: z.number().int().nonnegative().optional(),
   cacheReadInputTokens: z.number().int().nonnegative().optional(),

@@ -7,8 +7,11 @@ import {
 } from "@llmcheck/protocols";
 import {
   ALL_PROTOCOLS,
+  hasReplayablePlan,
   LLMCheckError,
   RunPlanInputSchema,
+  RunRequestSchema,
+  type RunRequest,
   type CaseResult,
   type EvaluationReport,
   type FingerprintReport,
@@ -20,7 +23,6 @@ import {
   type RunStatus,
   type RunSummary,
   type Scorecard,
-  type TestSetSnapshot,
 } from "@llmcheck/spec";
 import {
   buildPlannedRun,
@@ -50,6 +52,7 @@ import { executeSingleCase } from "./case-runner.ts";
 import {
   type ConnectionResolver,
   collectConnectionSecrets,
+  getSavedTarget,
 } from "./connection-resolver.ts";
 import type { ProxySessionManager } from "./proxy-session.ts";
 import { resolveTestSetForRunPlan } from "./test-set-resolver.ts";
@@ -59,63 +62,6 @@ const IDEMPOTENCY_TTL_MS = 10 * 60_000;
 const DEFAULT_RUN_BUDGET: RunBudget = {
   maxUsd: 1.0,
 };
-
-const SCHEMA_DEFAULT_KEYS = [
-  "preset",
-  "protocols",
-  "crossProtocolMatrix",
-  "drivers",
-  "concurrency",
-] as const;
-
-function isUnchangedSchemaDefault(key: string, value: unknown): boolean {
-  switch (key) {
-    case "preset":
-      return value === "standard";
-    case "protocols":
-      return (
-        Array.isArray(value) && value.length === 1 && value[0] === "openai-chat"
-      );
-    case "crossProtocolMatrix":
-      return value === false;
-    case "drivers":
-      return Array.isArray(value) && value.length === 1 && value[0] === "raw";
-    case "rubric":
-      return value === "relay-production";
-    case "traceMode":
-      return value === "compact";
-    case "flakeRetries":
-      return value === 0;
-    case "concurrency":
-      return value === 3;
-    case "budget":
-      return value === undefined;
-    default:
-      return false;
-  }
-}
-
-/**
- * Infers which keys a programmatic caller explicitly supplied when `opts.explicitKeys`
- * is omitted. If the caller already ran `RunPlanInputSchema.parse(...)`, all schema-default
- * keys are present; unchanged schema defaults are excluded so TestSet `defaults.*` still apply.
- */
-function inferExplicitKeys(
-  rawInput: unknown,
-  explicitKeys?: ReadonlySet<string>,
-): ReadonlySet<string> | undefined {
-  if (explicitKeys) return explicitKeys;
-  if (!rawInput || typeof rawInput !== "object" || Array.isArray(rawInput)) {
-    return undefined;
-  }
-  const rec = rawInput as Record<string, unknown>;
-  const keys = Object.keys(rec);
-  const looksPreParsed = SCHEMA_DEFAULT_KEYS.every((k) => k in rec);
-  if (!looksPreParsed) {
-    return new Set(keys);
-  }
-  return new Set(keys.filter((k) => !isUnchangedSchemaDefault(k, rec[k])));
-}
 
 export interface RunHandle {
   readonly runId: string;
@@ -165,16 +111,13 @@ function canonicalJson(value: unknown): string {
   return `{${entries.join(",")}}`;
 }
 
-export function computeIdempotencyPayloadHash(
-  input: RunPlanInput,
-  opts?: { allowEnvRefs?: boolean },
+function computeIdempotencyPayloadHash(
+  { idempotencyKey: _omit, ...plan }: RunRequest,
+  allowEnvRefs: boolean,
 ): string {
-  const { idempotencyKey: _omit, ...payloadWithoutKey } = input;
-  const payload =
-    opts?.allowEnvRefs === undefined
-      ? payloadWithoutKey
-      : { ...payloadWithoutKey, __allowEnvRefs: opts.allowEnvRefs };
-  return createHash("sha256").update(canonicalJson(payload)).digest("hex");
+  return createHash("sha256")
+    .update(canonicalJson({ plan, allowEnvRefs }))
+    .digest("hex");
 }
 
 function extractRunSummary(detail: RunDetail): RunSummary {
@@ -186,6 +129,12 @@ function extractRunSummary(detail: RunDetail): RunSummary {
     ...summary
   } = detail;
   return summary;
+}
+
+function caseIdentity(
+  c: Pick<CaseResult, "suiteId" | "caseId" | "model" | "driver" | "protocol">,
+): string {
+  return JSON.stringify([c.suiteId, c.caseId, c.model, c.driver, c.protocol]);
 }
 
 export class RunOrchestrator {
@@ -214,17 +163,12 @@ export class RunOrchestrator {
     this.allowCustomSandbox = options.allowCustomSandbox ?? false;
   }
 
-  async plan(
-    rawInput: RunPlanInput,
-    opts?: { explicitKeys?: ReadonlySet<string> },
-  ): Promise<PlannedRun> {
-    const rawKeys = inferExplicitKeys(rawInput, opts?.explicitKeys);
-    const parsed = RunPlanInputSchema.parse(rawInput);
-    const { plan: input } = resolveTestSetForRunPlan(
-      parsed,
-      this.testSetService,
-      rawKeys,
-    );
+  async plan(rawInput: RunRequest): Promise<PlannedRun> {
+    const parsed = RunRequestSchema.parse(rawInput);
+    const input = resolveTestSetForRunPlan(parsed, this.testSetService);
+    if (input.expectedTarget && input.targetName) {
+      getSavedTarget(this.store, input.targetName, input.expectedTarget);
+    }
     const label =
       input.targetName ??
       (input.baseUrl ? new URL(input.baseUrl).host : "ad-hoc");
@@ -232,11 +176,10 @@ export class RunOrchestrator {
   }
 
   async startRun(
-    rawInput: RunPlanInput,
-    opts?: { allowEnvRefs?: boolean; explicitKeys?: ReadonlySet<string> },
+    rawInput: RunRequest,
+    opts?: { allowEnvRefs?: boolean },
   ): Promise<RunHandle> {
-    const rawKeys = inferExplicitKeys(rawInput, opts?.explicitKeys);
-    const parsed = RunPlanInputSchema.parse(rawInput);
+    const parsed = RunRequestSchema.parse(rawInput);
     this.sweepIdempotencyCache();
 
     // Synchronous promise-level idempotency deduplication BEFORE resolving TestSet
@@ -244,9 +187,7 @@ export class RunOrchestrator {
     const effectiveAllowEnvRefs = opts?.allowEnvRefs ?? this.allowEnvRefs;
     const idemKey = parsed.idempotencyKey;
     const payloadHash = idemKey
-      ? computeIdempotencyPayloadHash(parsed, {
-          allowEnvRefs: effectiveAllowEnvRefs,
-        })
+      ? computeIdempotencyPayloadHash(parsed, effectiveAllowEnvRefs)
       : undefined;
 
     if (idemKey && payloadHash) {
@@ -270,15 +211,10 @@ export class RunOrchestrator {
       }
     }
 
-    const { plan: input, snapshot } = resolveTestSetForRunPlan(
-      parsed,
-      this.testSetService,
-      rawKeys,
-    );
+    const input = resolveTestSetForRunPlan(parsed, this.testSetService);
 
     const startPromise = this.launchNewRun(input, {
       allowEnvRefs: effectiveAllowEnvRefs,
-      snapshot,
     });
     if (idemKey && payloadHash) {
       const entry: IdempotencyEntry = {
@@ -304,6 +240,49 @@ export class RunOrchestrator {
 
   getActiveRun(runId: string): RunHandle | undefined {
     return this.activeRuns.get(runId);
+  }
+
+  async rerun(
+    runId: string,
+    failedOnly: boolean,
+    allowEnvRefs: boolean,
+  ): Promise<RunHandle> {
+    const source = this.store.getRunDetail(runId);
+    if (!source) throw new LLMCheckError("RUN_NOT_FOUND", "Run not found");
+    if (!hasReplayablePlan(source)) {
+      throw new LLMCheckError(
+        "RUN_CONFLICT",
+        "The original target or full configuration is unavailable. Relaunch from Workbench.",
+      );
+    }
+    const {
+      idempotencyKey: _previous,
+      rerunTargetUpdatedAt,
+      ...config
+    } = source.config;
+    const selected = source.cases.filter(
+      (c) => !failedOnly || c.status === "failed" || c.status === "error",
+    );
+    if (!selected.length)
+      throw new LLMCheckError(
+        "RUN_CONFLICT",
+        "No recorded cases match the requested rerun.",
+      );
+    // Rebuild from the saved snapshot, never from a mutable TestSet name or a new preset.
+    const parsed = RunPlanInputSchema.safeParse(config);
+    if (!parsed.success)
+      throw new LLMCheckError(
+        "RUN_CONFLICT",
+        "The saved plan is no longer valid. Relaunch from Workbench.",
+      );
+    return this.launchNewRun(parsed.data, {
+      allowEnvRefs,
+      rerun: {
+        targetId: source.targetId,
+        updatedAt: rerunTargetUpdatedAt,
+        cases: selected,
+      },
+    });
   }
 
   async cancelRun(runId: string, reason?: string): Promise<RunSummary> {
@@ -353,7 +332,10 @@ export class RunOrchestrator {
 
   private async launchNewRun(
     input: RunPlanInput,
-    opts?: { allowEnvRefs?: boolean; snapshot?: TestSetSnapshot },
+    opts?: {
+      allowEnvRefs?: boolean;
+      rerun?: { targetId: string; updatedAt: string; cases: CaseResult[] };
+    },
   ): Promise<RunHandle> {
     // Reserve concurrency slot synchronously BEFORE any await to eliminate race window
     this.proxySession.tryReserveSlot(
@@ -368,6 +350,17 @@ export class RunOrchestrator {
       const conn = this.connectionResolver.resolve(input, {
         allowEnvRefs: opts?.allowEnvRefs ?? this.allowEnvRefs,
       });
+      const rerun = opts?.rerun;
+      if (
+        rerun &&
+        (conn.targetId !== rerun.targetId ||
+          conn.targetUpdatedAt !== rerun.updatedAt)
+      ) {
+        throw new LLMCheckError(
+          "RUN_CONFLICT",
+          "The saved target changed. Review the connection in Workbench before running again.",
+        );
+      }
       await validateOutboundUrl(conn.baseUrl, {
         blockPrivateNetwork: this.proxySession.blockPrivateNetwork,
       });
@@ -377,15 +370,32 @@ export class RunOrchestrator {
       const resolvedProtocols = input.crossProtocolMatrix
         ? [...ALL_PROTOCOLS]
         : input.protocols;
-      const caseDefs = buildSuiteCases({ ...input, suites });
+      let caseDefs = buildSuiteCases({ ...input, suites });
+      if (rerun) {
+        const wanted = new Set(rerun.cases.map(caseIdentity));
+        caseDefs = caseDefs.filter((c) => wanted.has(caseIdentity(c)));
+        if (
+          caseDefs.length !== rerun.cases.length ||
+          new Set(caseDefs.map(caseIdentity)).size !== rerun.cases.length
+        ) {
+          throw new LLMCheckError(
+            "RUN_CONFLICT",
+            "The original cases cannot be matched exactly. Review the plan in Workbench.",
+          );
+        }
+      }
       const rubric = resolveStandardRubric(input.rubric, input.rubricOverrides);
       const traceMode = input.traceMode ?? "compact";
       const flakeRetries = input.flakeRetries ?? 0;
       const budgetCfg = input.budget ?? DEFAULT_RUN_BUDGET;
 
       const knownSecrets = collectConnectionSecrets(conn);
-      const { apiKey: _secret, ...safeConfig } = input;
-      const redactedConfig: Omit<RunPlanInput, "apiKey"> = {
+      const {
+        apiKey: _secret,
+        expectedTarget: _expected,
+        ...safeConfig
+      } = input;
+      const redactedConfig: RunDetail["config"] = {
         ...safeConfig,
         multimodal:
           safeConfig.multimodal &&
@@ -393,9 +403,6 @@ export class RunOrchestrator {
         scenarios:
           safeConfig.scenarios &&
           redactUnknownValue(safeConfig.scenarios, knownSecrets),
-        ...(safeConfig.testSet
-          ? { testSet: redactUnknownValue(safeConfig.testSet, knownSecrets) }
-          : {}),
         ...(safeConfig.testSetSnapshot
           ? {
               testSetSnapshot: redactUnknownValue(
@@ -422,7 +429,27 @@ export class RunOrchestrator {
           : {}),
       };
 
-      const snapshot = opts?.snapshot ?? input.testSetSnapshot;
+      if (
+        conn.targetUpdatedAt &&
+        !input.apiKey &&
+        // The target version only pins the model connection, not another judge.
+        !caseDefs.some((c) => c.usesExternalJudge) &&
+        canonicalJson({
+          ...safeConfig,
+          protocols: resolvedProtocols,
+          suites,
+        }) === canonicalJson(redactedConfig)
+      ) {
+        redactedConfig.rerunTargetUpdatedAt = conn.targetUpdatedAt;
+      }
+      if (rerun) {
+        redactedConfig.rerunScope = {
+          models: [...new Set(caseDefs.map((c) => c.model))],
+          protocols: [...new Set(caseDefs.map((c) => c.protocol))],
+          suites: [...new Set(caseDefs.map((c) => c.suiteId))],
+        };
+      }
+      const snapshot = input.testSetSnapshot;
       this.store.createRun({
         id: runId,
         targetId: conn.targetId,
@@ -614,7 +641,10 @@ export class RunOrchestrator {
                       usage,
                       judgeProtocol,
                     );
-                    judgeTotals.outputTokens += effectiveOutputTokens(usage);
+                    judgeTotals.outputTokens += effectiveOutputTokens(
+                      usage,
+                      judgeProtocol,
+                    );
                   },
                   driverRegistry: this.driverRegistry,
                   fingerprintRegistry: this.fingerprintRegistry,

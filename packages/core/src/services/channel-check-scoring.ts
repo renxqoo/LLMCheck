@@ -1,4 +1,4 @@
-import { effectiveInputTokens } from "@llmcheck/protocols";
+import { summarizeCache } from "@llmcheck/protocols";
 import {
   CURSOR_PROTOCOL,
   RunPlanInputSchema,
@@ -9,26 +9,31 @@ import {
   type ProtocolCheckBreakdown,
   type ProtocolId,
   type RunDetail,
-  type RunPlanInput,
+  type RunRequest,
 } from "@llmcheck/spec";
 
 export function channelPlan(
   input: ChannelCheckInput,
   connection: ChannelConnection,
   model: string,
-): RunPlanInput {
+): RunRequest {
+  // The batch schedules channel/model pairs. Keep cases within a pair serial
+  // so playbook defaults cannot multiply the requested batch concurrency.
+  const run = {
+    ...connection,
+    models: [model],
+    concurrency: 1,
+    budget: { maxUsd: input.maxUsd },
+  };
   if (input.testSetId || input.testSetName) {
-    return RunPlanInputSchema.parse({
-      ...connection,
-      models: [model],
+    return {
+      ...run,
+      expectedTestSet: input.expectedTestSet,
       ...(input.testSetId ? { testSetId: input.testSetId } : {}),
       ...(input.testSetName ? { testSetName: input.testSetName } : {}),
       ...(input.protocols.length > 0 ? { protocols: input.protocols } : {}),
       ...(input.agents.length > 0 ? { drivers: input.agents } : {}),
-      budget: {
-        maxUsd: input.maxUsd,
-      },
-    });
+    };
   }
 
   const basic = input.level !== "agent";
@@ -97,8 +102,7 @@ export function channelPlan(
     : undefined;
 
   return RunPlanInputSchema.parse({
-    ...connection,
-    models: [model],
+    ...run,
     protocols,
     drivers: [...(basic ? ["raw"] : []), ...input.agents],
     suites: [
@@ -112,13 +116,9 @@ export function channelPlan(
     longTask: agent
       ? { templates: input.tasks, steps: input.steps, stepTimeoutMs: 65000 }
       : undefined,
-    concurrency: 1,
     flakeRetries: 0,
     traceMode: "compact",
     qualityGate: { maxFailedCases: 0 },
-    budget: {
-      maxUsd: input.maxUsd,
-    },
   });
 }
 
@@ -221,44 +221,11 @@ export function recordCheck(sample: CheckSample, run: RunDetail): void {
     mean(metrics.map((c) => c.waterfall?.decodeTps ?? c.tps)) ??
     mean(metrics.map((c) => c.waterfall?.e2eTps));
 
-  // KV / Prompt Cache metrics across all executed cases in the run
-  let totalEffIn = 0;
-  let totalCacheRead = 0;
-  let verifiedCacheRead = 0;
-  let totalCacheWrite = 0;
-  const speedups: number[] = [];
-  for (const c of run.cases) {
-    const fakeCache = Boolean(
-      c.usageAudit?.anomalies?.some((a) => /fake|fabricated.*cache/i.test(a)),
-    );
-    if (c.usage) {
-      const read = Math.max(0, c.usage.cacheReadInputTokens ?? 0);
-      totalEffIn += effectiveInputTokens(c.usage, c.protocol);
-      totalCacheRead += read;
-      if (!fakeCache) {
-        verifiedCacheRead += read;
-      }
-      totalCacheWrite += Math.max(0, c.usage.cacheCreationInputTokens ?? 0);
-    }
-    if (
-      !fakeCache &&
-      c.usageAudit?.cacheReadObserved !== false &&
-      c.usageAudit?.cacheSpeedupRatio &&
-      c.usageAudit.cacheSpeedupRatio > 0
-    ) {
-      speedups.push(c.usageAudit.cacheSpeedupRatio);
-    }
-  }
-  sample.cacheReadTokens = totalCacheRead > 0 ? totalCacheRead : undefined;
-  sample.cacheCreationTokens =
-    totalCacheWrite > 0 ? totalCacheWrite : undefined;
-  sample.cacheHitRatePct =
-    verifiedCacheRead > 0 && totalEffIn > 0
-      ? Math.min(100, Math.round((verifiedCacheRead / totalEffIn) * 1000) / 10)
-      : totalCacheRead > 0 && totalEffIn > 0
-        ? 0
-        : undefined;
-  sample.cacheSpeedupRatio = mean(speedups);
+  const cache = summarizeCache(run.cases, run.economics?.totalInputTokens);
+  sample.cacheReadTokens = cache.read || undefined;
+  sample.cacheCreationTokens = cache.created || undefined;
+  sample.cacheHitRatePct = cache.hitRatePct;
+  sample.cacheSpeedupRatio = cache.speedupRatio;
 
   // Per-protocol breakdown so multi-protocol checks expose protocol-level gaps
   const protoGroups = new Map<ProtocolId, typeof run.cases>();
@@ -271,24 +238,7 @@ export function recordCheck(sample: CheckSample, run: RunDetail): void {
     sample.protocolBreakdown = [...protoGroups.entries()].map(
       ([protocol, list]) => {
         const passedList = list.filter((c) => c.status === "passed");
-        let pEffIn = 0;
-        let pCacheRead = 0;
-        let pVerifiedCacheRead = 0;
-        for (const c of list) {
-          const pFakeCache = Boolean(
-            c.usageAudit?.anomalies?.some((a) =>
-              /fake|fabricated.*cache/i.test(a),
-            ),
-          );
-          if (c.usage) {
-            const read = Math.max(0, c.usage.cacheReadInputTokens ?? 0);
-            pEffIn += effectiveInputTokens(c.usage, c.protocol);
-            pCacheRead += read;
-            if (!pFakeCache) {
-              pVerifiedCacheRead += read;
-            }
-          }
-        }
+        const group = summarizeCache(list);
         return {
           protocol,
           passed: passedList.length,
@@ -298,16 +248,8 @@ export function recordCheck(sample: CheckSample, run: RunDetail): void {
             mean(passedList.map((c) => c.waterfall?.decodeTps ?? c.tps)) ??
             mean(passedList.map((c) => c.waterfall?.e2eTps)),
           latencyMs: mean(passedList.map((c) => c.durationMs)),
-          cacheReadTokens: pCacheRead > 0 ? pCacheRead : undefined,
-          cacheHitRatePct:
-            pVerifiedCacheRead > 0 && pEffIn > 0
-              ? Math.min(
-                  100,
-                  Math.round((pVerifiedCacheRead / pEffIn) * 1000) / 10,
-                )
-              : pCacheRead > 0 && pEffIn > 0
-                ? 0
-                : undefined,
+          cacheReadTokens: group.read || undefined,
+          cacheHitRatePct: group.hitRatePct,
         };
       },
     );

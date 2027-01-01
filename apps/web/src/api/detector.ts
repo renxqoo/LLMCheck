@@ -1,8 +1,6 @@
 import type {
   CalibrateInput,
   DetectorBankStatus,
-  DetectorCheckInput,
-  DetectorEnrollInput,
   DetectorSyncInput,
   LocalShellCommandInput,
   LocalShellCommandOutput,
@@ -13,8 +11,12 @@ import type {
   SequenceChallengeSet,
   SequenceDetectorAnalysis,
 } from "@llmcheck/spec";
-import { ApiError, authHeaders, reqJson } from "./client.ts";
-import { parseSseErrorData, parseSseFrameBlock } from "./sse.ts";
+import { reqJson } from "./client.ts";
+import {
+  streamError,
+  subscribeEvents,
+  type SubscribeRunEventsOptions,
+} from "./sse.ts";
 
 export type CalibrationStageId =
   | "single_token"
@@ -36,19 +38,6 @@ export interface CalibrationProgressEvent {
   readonly message: string;
   readonly lastStatusCode?: number;
   readonly lastDurationMs?: number;
-}
-
-export interface CalibrationStreamStats {
-  readonly durationMs: number;
-  readonly totalProbes: number;
-  readonly completedProbes: number;
-  readonly okProbes: number;
-  readonly failedProbes: number;
-}
-
-export interface CalibrationStreamCompleted {
-  readonly profile: ModelFingerprintProfile;
-  readonly stats: CalibrationStreamStats;
 }
 
 export interface CalibrationJobStageState {
@@ -97,12 +86,6 @@ export type CalibrationJobStreamEvent =
       readonly job: CalibrationJobRecord;
       readonly message: string;
     };
-
-export type DetectorCheckRequest = Omit<
-  DetectorCheckInput,
-  "mode" | "includeAbilityQuickCheck"
-> &
-  Partial<Pick<DetectorCheckInput, "mode" | "includeAbilityQuickCheck">>;
 
 export type DetectorSyncRequest = Partial<DetectorSyncInput>;
 
@@ -175,205 +158,57 @@ export const detectorApi = {
     }),
 
   subscribeCalibrationJob: (
-    id: string,
+    ids: string,
     onEvent: (ev: CalibrationJobStreamEvent) => void,
     onClose?: () => void,
-    onError?: (err: Error) => void,
-  ): (() => void) => {
-    const ac = new AbortController();
-    let closed = false;
-
-    void (async () => {
-      try {
-        const resp = await fetch(
-          `/api/fingerprints/calibrations/${encodeURIComponent(id)}/events`,
-          {
-            method: "GET",
-            headers: authHeaders({ accept: "text/event-stream" }),
-            signal: ac.signal,
-          },
-        );
-        if (!resp.ok || !resp.body) {
-          throw new ApiError(
-            `Calibration stream failed (${resp.status})`,
-            resp.status,
-          );
-        }
-        const reader = resp.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = "";
-
-        const processBlock = (rawBlock: string) => {
-          const frame = parseSseFrameBlock(rawBlock);
-          if (!frame) return;
-          let parsed: Record<string, unknown>;
-          try {
-            parsed = JSON.parse(frame.data) as Record<string, unknown>;
-          } catch {
-            if (frame.event === "error") {
-              const errInfo = parseSseErrorData(frame.data);
-              closed = true;
-              onError?.(
-                new ApiError(
-                  errInfo.message,
-                  errInfo.code === "CALIBRATION_NOT_FOUND" ? 404 : 500,
-                  { code: errInfo.code },
-                ),
-              );
-              ac.abort();
-            }
-            return;
-          }
-          if (
-            frame.event === "error" &&
-            (typeof parsed.type !== "string" || !parsed.job)
-          ) {
-            const code =
-              typeof parsed.code === "string" ? parsed.code : undefined;
-            const msg =
-              typeof parsed.message === "string" && parsed.message.trim()
-                ? parsed.message
-                : "Calibration stream error";
-            closed = true;
-            onError?.(
-              new ApiError(msg, code === "CALIBRATION_NOT_FOUND" ? 404 : 500, {
-                code,
-              }),
-            );
-            ac.abort();
-            return;
-          }
-          onEvent(parsed as unknown as CalibrationJobStreamEvent);
-        };
-
+    onError?: (err: Error, jobId?: string) => void,
+    options?: SubscribeRunEventsOptions,
+  ) => {
+    const jobIds = new Set(ids.split(","));
+    const pending = new Map([...jobIds].map((id) => [id, 0]));
+    return subscribeEvents(
+      `/api/fingerprints/calibrations/${[...jobIds].map(encodeURIComponent).join(",")}/events`,
+      (frame) => {
+        let ev: CalibrationJobStreamEvent;
         try {
-          while (!ac.signal.aborted) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            buffer += decoder.decode(value, { stream: true });
-            const blocks = buffer.split(/\r?\n\r?\n/);
-            buffer = blocks.pop() ?? "";
-            for (const block of blocks) {
-              processBlock(block);
-              if (ac.signal.aborted) break;
-            }
-          }
-          buffer += decoder.decode();
-          if (buffer.trim() && !ac.signal.aborted) processBlock(buffer);
-        } finally {
-          reader.releaseLock();
+          ev = JSON.parse(frame.data) as CalibrationJobStreamEvent;
+        } catch (err) {
+          if (frame.event === "error") throw streamError(frame.data);
+          throw err;
         }
-        if (!closed && !ac.signal.aborted) {
-          closed = true;
-          onClose?.();
+        if (frame.event === "error" && !ev?.job) {
+          const error = streamError(frame.data);
+          const id = (ev as { jobId?: string })?.jobId;
+          if (!id || !jobIds.has(id) || error.status !== 404) throw error;
+          if (pending.delete(id)) onError?.(error, id);
+          return pending.size ? undefined : "done";
         }
-      } catch (err) {
-        if (ac.signal.aborted || closed) return;
-        closed = true;
-        onError?.(err instanceof Error ? err : new Error(String(err)));
-      }
-    })();
-
-    return () => {
-      closed = true;
-      ac.abort();
-    };
-  },
-
-  calibrateFingerprint: (input: CalibrateInput, signal?: AbortSignal) =>
-    reqJson<{ profile: ModelFingerprintProfile }>(
-      "/api/fingerprints/calibrate",
-      {
-        method: "POST",
-        body: JSON.stringify(input),
-        ...(signal ? { signal } : {}),
+        const id = ev.job?.id;
+        if (!jobIds.has(id)) throw new Error("Invalid calibration event");
+        // Reconnection replays all snapshots, including previously finished jobs.
+        const completedProbes = pending.get(id);
+        if (completedProbes === undefined) return;
+        onEvent(ev);
+        if (
+          ev.type === "completed" ||
+          ev.type === "cancelled" ||
+          ev.type === "error"
+        ) {
+          pending.delete(id);
+          return pending.size ? "progress" : "done";
+        }
+        if (
+          Number.isSafeInteger(ev.job.completedProbes) &&
+          ev.job.completedProbes > completedProbes
+        ) {
+          pending.set(id, ev.job.completedProbes);
+          return "progress";
+        }
       },
-    ),
-
-  calibrateFingerprintStream: async (
-    input: CalibrateInput,
-    opts?: {
-      onProgress?: (event: CalibrationProgressEvent) => void;
-      signal?: AbortSignal;
-    },
-  ): Promise<CalibrationStreamCompleted> => {
-    const headers = authHeaders({
-      "content-type": "application/json",
-      accept: "text/event-stream",
-    });
-    const resp = await fetch("/api/fingerprints/calibrate/stream", {
-      method: "POST",
-      headers,
-      body: JSON.stringify(input),
-      signal: opts?.signal,
-    });
-    if (!resp.ok) {
-      const text = await resp.text().catch(() => "");
-      let msg = `Request failed (${resp.status})`;
-      let code: string | undefined;
-      try {
-        const parsed = JSON.parse(text) as {
-          error?: { code?: string; message?: string };
-        };
-        if (parsed.error?.message) msg = parsed.error.message;
-        code = parsed.error?.code;
-      } catch {
-        if (text.trim()) msg = `${msg}: ${text.trim().slice(0, 140)}`;
-      }
-      throw new ApiError(msg, resp.status, { code });
-    }
-    if (!resp.body) {
-      throw new ApiError("Streaming response body unavailable", 500);
-    }
-
-    const reader = resp.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
-    let completed: CalibrationStreamCompleted | null = null;
-    let streamError: ApiError | null = null;
-
-    const processBlock = (rawBlock: string) => {
-      const frame = parseSseFrameBlock(rawBlock);
-      if (!frame) return;
-      const eventName = frame.event ?? "message";
-      const payload = JSON.parse(frame.data) as Record<string, unknown>;
-      if (eventName === "progress") {
-        opts?.onProgress?.(payload as unknown as CalibrationProgressEvent);
-      } else if (eventName === "completed") {
-        completed = payload as unknown as CalibrationStreamCompleted;
-      } else if (eventName === "error") {
-        const msg =
-          typeof payload.message === "string"
-            ? payload.message
-            : "Calibration failed";
-        const code =
-          typeof payload.code === "string" ? payload.code : undefined;
-        streamError = new ApiError(msg, 500, { code });
-      }
-    };
-
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const blocks = buffer.split(/\r?\n\r?\n/);
-        buffer = blocks.pop() ?? "";
-        for (const block of blocks) {
-          processBlock(block);
-        }
-      }
-      buffer += decoder.decode();
-      if (buffer.trim()) processBlock(buffer);
-    } finally {
-      reader.releaseLock();
-    }
-
-    if (streamError) throw streamError;
-    if (!completed) {
-      throw new ApiError("Calibration stream closed before completion", 500);
-    }
-    return completed;
+      onClose,
+      onError,
+      options,
+    );
   },
 
   detectorStatus: (signal?: AbortSignal) =>
@@ -409,20 +244,6 @@ export const detectorApi = {
         ...(signal ? { signal } : {}),
       },
     ),
-
-  detectorCheck: (input: DetectorCheckRequest, signal?: AbortSignal) =>
-    reqJson<{ analysis: SequenceDetectorAnalysis }>("/api/detector/check", {
-      method: "POST",
-      body: JSON.stringify(input),
-      ...(signal ? { signal } : {}),
-    }),
-
-  detectorEnroll: (input: DetectorEnrollInput, signal?: AbortSignal) =>
-    reqJson<DetectorEnrollResponse>("/api/detector/enroll", {
-      method: "POST",
-      body: JSON.stringify(input),
-      ...(signal ? { signal } : {}),
-    }),
 
   detectorSync: (input?: DetectorSyncRequest, signal?: AbortSignal) =>
     reqJson<DetectorSyncResponse>("/api/detector/sync", {

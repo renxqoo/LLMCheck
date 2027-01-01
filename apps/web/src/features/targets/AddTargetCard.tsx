@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useState } from "react";
 import {
   ALL_PROTOCOLS,
   type AuthScheme,
@@ -42,90 +42,67 @@ export function AddTargetCard({
   const [defaultModel, setDefaultModel] = useState(
     editingTarget?.defaultModel ?? "",
   );
-  const [authScheme, setAuthScheme] = useState<AuthScheme | "">(
-    editingTarget?.authOverrides
-      ? (Object.values(editingTarget.authOverrides)[0] ?? "")
-      : "",
+  const [authScheme, setAuthScheme] = useState<AuthScheme | "" | "keep">(
+    isEditing ? "keep" : "",
   );
-  const [queryParamsText, setQueryParamsText] = useState(
-    editingTarget?.queryParams
-      ? Object.entries(editingTarget.queryParams)
-          .map(([k, v]) => `${k}=${v}`)
-          .join(", ")
-      : "",
-  );
+  const [queryParamsText, setQueryParamsText] = useState("");
+  const [replaceQuery, setReplaceQuery] = useState(false);
   const [notes, setNotes] = useState(editingTarget?.notes ?? "");
-
-  useEffect(() => {
-    if (!editingTarget) {
-      setName("");
-      setBaseUrl("");
-      setApiKeyRef("");
-      setProtocols(["openai-chat", "anthropic-messages"]);
-      setDefaultModel("");
-      setAuthScheme("");
-      setQueryParamsText("");
-      setNotes("");
-      return;
-    }
-    setName(editingTarget.name);
-    setBaseUrl(editingTarget.baseUrl);
-    setApiKeyRef("");
-    setProtocols(
-      editingTarget.protocols.length
-        ? [...editingTarget.protocols]
-        : ["openai-chat"],
-    );
-    setDefaultModel(editingTarget.defaultModel ?? "");
-    setAuthScheme(
-      editingTarget.authOverrides
-        ? (Object.values(editingTarget.authOverrides)[0] ?? "")
-        : "",
-    );
-    setQueryParamsText(
-      editingTarget.queryParams
-        ? Object.entries(editingTarget.queryParams)
-            .map(([k, v]) => `${k}=${v}`)
-            .join(", ")
-        : "",
-    );
-    setNotes(editingTarget.notes ?? "");
-  }, [editingTarget]);
+  const [saving, setSaving] = useState(false);
+  const moved = isEditing && baseUrl.trim() !== editingTarget!.baseUrl;
+  const needsKey = !isEditing || moved;
+  const sendQuery = needsKey || replaceQuery;
+  const incomplete =
+    !name.trim() || !baseUrl.trim() || (needsKey && !apiKeyRef.trim());
 
   const handleSave = async () => {
     onError(null);
+    setSaving(true);
     try {
-      const queryParams: Record<string, string> = {};
-      for (const pair of queryParamsText
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean)) {
+      const queryParams: Record<string, string> = Object.create(null);
+      for (const item of sendQuery ? queryParamsText.split(",") : []) {
+        const pair = item.trim();
+        if (!pair) continue;
         const idx = pair.indexOf("=");
-        if (idx > 0) {
-          queryParams[pair.slice(0, idx).trim()] = pair.slice(idx + 1).trim();
-        }
+        const key = pair.slice(0, idx).trim();
+        if (idx < 1 || !key)
+          throw new Error(
+            t(
+              "请按名称=值的格式输入查询参数。",
+              "Use name=value for each query parameter.",
+            ),
+          );
+        queryParams[key] = pair.slice(idx + 1).trim();
       }
-      const authOverrides =
-        authScheme !== ""
-          ? Object.fromEntries(protocols.map((p) => [p, authScheme]))
-          : undefined;
-      await api.addTarget({
-        name,
-        baseUrl,
-        apiKeyRef,
+      const options = {
         protocols,
-        defaultModel: defaultModel.trim() || undefined,
-        authOverrides,
-        queryParams: Object.keys(queryParams).length ? queryParams : undefined,
-        notes: notes.trim() || undefined,
-      });
-      setName("");
-      setBaseUrl("");
-      setApiKeyRef("");
-      setDefaultModel("");
-      setAuthScheme("");
-      setQueryParamsText("");
-      setNotes("");
+        authOverrides:
+          authScheme === "keep"
+            ? undefined
+            : authScheme
+              ? Object.fromEntries(protocols.map((p) => [p, authScheme]))
+              : {},
+        queryParams: sendQuery ? queryParams : undefined,
+      };
+      if (editingTarget) {
+        await api.updateTarget(editingTarget.id, {
+          ...options,
+          expectedUpdatedAt: editingTarget.updatedAt,
+          baseUrl: moved ? baseUrl.trim() : undefined,
+          apiKeyRef: apiKeyRef.trim() || undefined,
+          defaultModel: defaultModel.trim() || null,
+          notes: notes.trim() || null,
+        });
+      } else {
+        await api.addTarget({
+          ...options,
+          name: name.trim(),
+          baseUrl: baseUrl.trim(),
+          apiKeyRef: apiKeyRef.trim(),
+          defaultModel: defaultModel.trim() || undefined,
+          notes: notes.trim() || undefined,
+        });
+      }
       onSaved(
         isEditing
           ? t(
@@ -139,6 +116,8 @@ export function AddTargetCard({
       );
     } catch (err) {
       onError(toErrorMessage(err));
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -157,8 +136,8 @@ export function AddTargetCard({
           <p className="card-desc">
             {isEditing
               ? t(
-                  "修改配置并重新输入 API Key 后即可原地更新（密钥落盘时自动 AES-256-GCM 加密）。",
-                  "Update settings and re-enter the API Key to save in place (encrypted with AES-256-GCM).",
+                  "留空可保留当前密钥。更换地址时需填写新密钥，原请求头和查询参数将清空。",
+                  "Leave the key blank to keep it. Changing the URL requires a new key and clears stored headers and query parameters.",
                 )
               : t(
                   "密钥落盘时自动 AES-256-GCM 加密；如需绑定环境变量 ",
@@ -230,11 +209,8 @@ export function AddTargetCard({
             type={showKey ? "text" : "password"}
             autoComplete="new-password"
             placeholder={
-              isEditing
-                ? t(
-                    "重新输入 API Key 以确认更新…",
-                    "Re-enter API Key to update…",
-                  )
+              !needsKey
+                ? t("留空保留当前密钥", "Leave blank to keep the current key")
                 : "sk-..."
             }
             value={apiKeyRef}
@@ -289,8 +265,15 @@ export function AddTargetCard({
             {t("鉴权头覆写", "Auth Header Override")}
             <select
               value={authScheme}
-              onChange={(e) => setAuthScheme(e.target.value as AuthScheme | "")}
+              onChange={(e) =>
+                setAuthScheme(e.target.value as typeof authScheme)
+              }
             >
+              {isEditing && (
+                <option value="keep">
+                  {t("保留各协议当前配置", "Keep per-protocol settings")}
+                </option>
+              )}
               <option value="">{t("按协议默认", "Protocol Default")}</option>
               <option value="bearer">Authorization: Bearer</option>
               <option value="x-api-key">x-api-key</option>
@@ -301,16 +284,38 @@ export function AddTargetCard({
               </option>
             </select>
           </label>
-          <label className="field">
-            {t("查询参数（k=v 逗号分隔）", "Query Params (k=v, comma-sep)")}
+          <div className="field">
+            {isEditing && !moved ? (
+              <label>
+                <input
+                  type="checkbox"
+                  checked={replaceQuery}
+                  onChange={(e) => setReplaceQuery(e.target.checked)}
+                />
+                {t(
+                  "替换全部查询参数（留空清除）",
+                  "Replace all query parameters (blank clears all)",
+                )}
+              </label>
+            ) : (
+              t("查询参数（k=v 逗号分隔）", "Query Params (k=v, comma-sep)")
+            )}
             <input
+              aria-label={t("查询参数", "Query parameters")}
+              disabled={!sendQuery}
+              autoComplete="off"
               type="text"
               className="mono"
-              placeholder="api-version=2024-10-21"
-              value={queryParamsText}
+              placeholder={
+                editingTarget && !sendQuery
+                  ? Object.keys(editingTarget.queryParams).join(", ") ||
+                    t("无查询参数", "No query parameters")
+                  : "api-version=2024-10-21"
+              }
+              value={sendQuery ? queryParamsText : ""}
               onChange={(e) => setQueryParamsText(e.target.value)}
             />
-          </label>
+          </div>
         </div>
         <div className="field-row mb-0">
           <label className="field">
@@ -340,7 +345,7 @@ export function AddTargetCard({
           type="button"
           className="btn btn-primary"
           onClick={() => void handleSave()}
-          disabled={!name.trim() || !baseUrl.trim() || !apiKeyRef.trim()}
+          disabled={saving || incomplete}
         >
           <span>
             {isEditing
@@ -358,12 +363,17 @@ export function AddTargetCard({
             {t("取消", "Cancel")}
           </button>
         )}
-        {(!name.trim() || !baseUrl.trim() || !apiKeyRef.trim()) && (
+        {incomplete && (
           <span className="form-hint-inline warn">
-            {t(
-              "请补全名称、Base URL 与 API Key",
-              "Enter name, Base URL, and API Key",
-            )}
+            {moved
+              ? t(
+                  "更换地址后请填写新密钥。",
+                  "Enter a new key for the changed URL.",
+                )
+              : t(
+                  "请补全渠道名称、地址和必填密钥。",
+                  "Complete all required fields.",
+                )}
           </span>
         )}
       </div>

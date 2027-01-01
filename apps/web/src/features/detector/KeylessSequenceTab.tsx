@@ -21,8 +21,11 @@ import { formatByteSize } from "../../shared/utils/download.ts";
 import { toErrorMessage } from "../../shared/utils/errors.ts";
 import {
   compactPastedSequenceOutput,
-  verdictAlertVariant,
-} from "./detectorHelpers.ts";
+  parsePastedSequence,
+  defaultSequenceLength,
+  minimumSequenceLength,
+} from "@llmcheck/fingerprint/sequence-input";
+import { verdictAlertVariant } from "./detectorHelpers.ts";
 import {
   exportDetectorReport,
   type DetectorHistoryItem,
@@ -51,14 +54,6 @@ interface KeylessSequenceTabProps {
   ) => void;
 }
 
-function estimateIntegerCount(raw: string): number {
-  const trimmed = raw.trim();
-  if (!trimmed) return 0;
-  const compacted = compactPastedSequenceOutput(trimmed);
-  const matches = compacted.match(/\b\d{1,4}\b/g);
-  return matches ? matches.length : 0;
-}
-
 export function KeylessSequenceTab({
   handoff,
   selectedHistory,
@@ -76,7 +71,9 @@ export function KeylessSequenceTab({
   const [activeRound, setActiveRound] = useState<0 | 1 | 2>(0);
   const [seqProtocol, setSeqProtocol] =
     useState<SequenceChallengeProtocol>("adaptive128-v2");
-  const [challenge, setChallenge] = useState<SequenceChallengeSet | null>(null);
+  const [loaded, setChallenge] = useState<SequenceChallengeSet | null>(null);
+  const challenge = loaded?.protocol === seqProtocol ? loaded : null;
+  const [promptRevision, setPromptRevision] = useState(0);
   const [generating, setGenerating] = useState(false);
   const [claimedModel, setClaimedModel] = useState("");
   const [replies, setReplies] = useState<[string, string, string]>([
@@ -116,9 +113,14 @@ export function KeylessSequenceTab({
   }, [selectedHistory]);
 
   const replyCounts = useMemo(
-    () => replies.map((r) => estimateIntegerCount(r)),
+    () => replies.map((r) => parsePastedSequence(r).parsed.numbers.length),
     [replies],
   );
+  const required = (idx: number) =>
+    minimumSequenceLength(
+      challenge?.questions[idx]?.expectedCount ??
+        defaultSequenceLength(seqProtocol),
+    );
   const filledCount = useMemo(
     () => replies.filter((r) => r.trim().length > 0).length,
     [replies],
@@ -134,42 +136,36 @@ export function KeylessSequenceTab({
 
   const handleProtocolChange = (next: SequenceChallengeProtocol) => {
     setSeqProtocol(next);
-    if (challenge && challenge.protocol !== next) {
-      setChallenge(null);
-      setManualAnalysis(null);
-    }
+    setManualAnalysis(null);
     setLocalError(null);
   };
 
-  const handleGenerateChallenge = async () => {
+  const handleGenerateChallenge = () => {
     onError(null);
     onStatus(null);
     setLocalError(null);
-    setGenerating(true);
-    try {
-      const res = await api.detectorChallenge(seqProtocol);
-      setChallenge(res.challenge);
-      setManualAnalysis(null);
-      setActiveRound(0);
-    } catch (err) {
-      const msg = toErrorMessage(err);
-      setLocalError(msg);
-      onError(msg);
-    } finally {
-      setGenerating(false);
-    }
+    setManualAnalysis(null);
+    setActiveRound(0);
+    setPromptRevision((value) => value + 1);
   };
 
-  // Auto-generate initial challenge on first mount so users don't face an empty wall
-  const autoGenRef = useRef(false);
   useEffect(() => {
-    if (autoGenRef.current || challenge) return;
-    autoGenRef.current = true;
+    const ac = new AbortController();
+    setGenerating(true);
+    setChallenge(null);
     void api
-      .detectorChallenge(seqProtocol)
-      .then((res) => setChallenge(res.challenge))
-      .catch(() => undefined);
-  }, [challenge, seqProtocol]);
+      .detectorChallenge(seqProtocol, undefined, ac.signal)
+      .then(({ challenge }) => {
+        if (!ac.signal.aborted) setChallenge(challenge);
+      })
+      .catch((err) => {
+        if (!ac.signal.aborted) setLocalError(toErrorMessage(err));
+      })
+      .finally(() => {
+        if (!ac.signal.aborted) setGenerating(false);
+      });
+    return () => ac.abort();
+  }, [seqProtocol, promptRevision]);
 
   const handleAnalyzeSequence = async () => {
     onError(null);
@@ -360,7 +356,7 @@ export function KeylessSequenceTab({
                 type="button"
                 className="btn btn-secondary btn-sm"
                 disabled={generating}
-                onClick={() => void handleGenerateChallenge()}
+                onClick={handleGenerateChallenge}
               >
                 <Icons.Refresh size={12} />
                 <span>
@@ -454,7 +450,10 @@ export function KeylessSequenceTab({
                         {idx === 2 ? t(" (可选)", " (opt)") : ""}
                       </span>
                       {hasReply && (
-                        <span className="chip-count">✓ {count}</span>
+                        <span className="chip-count">
+                          {count >= required(idx) ? "✓ " : ""}
+                          {count}
+                        </span>
                       )}
                     </button>
                   );
@@ -499,7 +498,7 @@ export function KeylessSequenceTab({
             )}
 
             <label className="field mb-md">
-              <div className="row-between gap-xs">
+              <div className="row-between row-wrap gap-xs">
                 <span>
                   {t(
                     `粘贴第 ${activeRound + 1} 轮模型回复（支持纯文本 / JSON / SSE）`,
@@ -509,14 +508,14 @@ export function KeylessSequenceTab({
                 {replies[activeRound].trim().length > 0 && (
                   <span
                     className={
-                      (replyCounts[activeRound] ?? 0) >= 40
+                      (replyCounts[activeRound] ?? 0) >= required(activeRound)
                         ? "badge-alert-ok"
                         : "badge-alert-warn"
                     }
                   >
                     {t(
-                      `已识别约 ${replyCounts[activeRound]} 个整数`,
-                      `~${replyCounts[activeRound]} ints detected`,
+                      `已识别 ${replyCounts[activeRound]} 个整数，至少需要 ${required(activeRound)} 个`,
+                      `${replyCounts[activeRound]} integers, minimum ${required(activeRound)}`,
                     )}
                   </span>
                 )}

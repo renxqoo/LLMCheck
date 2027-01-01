@@ -556,6 +556,7 @@ export function diagnoseEmptySuccess(params: {
 
   if (
     !response.ok ||
+    response.finishReason === "content_filter" ||
     response.text.trim().length > 0 ||
     response.toolCalls.length > 0
   ) {

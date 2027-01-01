@@ -1,3 +1,4 @@
+import {ConcurrencySelect} from "../../shared/ui/ConcurrencyField.tsx";
 import React, {
   useCallback,
   useEffect,
@@ -1930,27 +1931,12 @@ export function TestSetsView({
 
                     <div className="field-row-3 mb-0">
                       <label className="field">
-                        {t("默认并发数 (1–20)", "Concurrency (1–20)")}
-                        <input
-                          type="number"
-                          min={1}
-                          max={20}
+                        {t("方案默认并发数","Default concurrency")}
+                        <ConcurrencySelect
                           value={defaults.concurrency}
-                          onChange={(e) =>
-                            patchDraft((prev) => ({
-                              ...prev,
-                              definition: {
-                                ...prev.definition,
-                                defaults: {
-                                  ...prev.definition.defaults,
-                                  concurrency: Math.max(
-                                    1,
-                                    Math.min(20, Number(e.target.value) || 1),
-                                  ),
-                                },
-                              },
-                            }))
-                          }
+                          onChange={(value)=>patchDraft(prev=>({
+                            ...prev,definition:{...prev.definition,defaults:{...prev.definition.defaults,concurrency:value!}}
+                          }))}
                         />
                       </label>
                       <label className="field">

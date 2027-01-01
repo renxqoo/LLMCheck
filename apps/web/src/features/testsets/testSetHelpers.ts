@@ -1,5 +1,5 @@
+import { countCaseMatrixVariants, DEFAULT_CONCURRENCY } from "@llmcheck/spec";
 import type {
-  CaseMatrix,
   EvaluationRule,
   MetricCatalogEntry,
   ProbeBlock,
@@ -1294,28 +1294,6 @@ export function slugifyTestSetTitle(
   return fallback;
 }
 
-export function countCaseMatrixVariants(
-  c: TestSetCase,
-  defaultMatrix?: CaseMatrix,
-): number {
-  const effStreams = c.matrix?.streams ?? defaultMatrix?.streams ?? c.streams;
-  const effThinking =
-    c.matrix?.thinkingModes ?? defaultMatrix?.thinkingModes ?? c.thinkingModes;
-  const effEfforts =
-    c.matrix?.thinkingEfforts ?? defaultMatrix?.thinkingEfforts;
-  const effTemps = c.matrix?.temperatures ?? defaultMatrix?.temperatures;
-  const effMaxToks = c.matrix?.maxTokens ?? defaultMatrix?.maxTokens;
-  const effVariants = c.matrix?.variants ?? defaultMatrix?.variants;
-
-  const streams = Math.max(1, effStreams.length);
-  const thinking = Math.max(1, effThinking.length);
-  const efforts = Math.max(1, effEfforts?.length ?? 1);
-  const temps = Math.max(1, effTemps?.length ?? 1);
-  const maxToks = Math.max(1, effMaxToks?.length ?? 1);
-  const named = Math.max(1, effVariants?.length ?? 1);
-  return streams * thinking * efforts * temps * maxToks * named;
-}
-
 export function summarizeTestSetScope(def: TestSetDefinition): {
   enabledProbes: number;
   customCases: number;
@@ -1323,7 +1301,6 @@ export function summarizeTestSetScope(def: TestSetDefinition): {
   totalRules: number;
   hardSummaryRules: number;
   summaryRules: number;
-  estimatedExecutions: number;
   hasOversizedMatrix: boolean;
 } {
   const enabledProbes = def.probes.filter((p) => p.enabled !== false).length;
@@ -1342,10 +1319,6 @@ export function summarizeTestSetScope(def: TestSetDefinition): {
   const hardSummaryRules = summaryRulesList.filter(
     (r) => r.severity === "hard_fail",
   ).length;
-  const protocolsCount = Math.max(1, def.defaults.protocols.length);
-  const driversCount = Math.max(1, def.defaults.drivers.length);
-  const estimatedExecutions =
-    (enabledProbes + expandedVariants) * protocolsCount * driversCount;
   return {
     enabledProbes,
     customCases,
@@ -1353,7 +1326,6 @@ export function summarizeTestSetScope(def: TestSetDefinition): {
     totalRules: summaryRules + caseRuleCount,
     hardSummaryRules,
     summaryRules,
-    estimatedExecutions,
     hasOversizedMatrix,
   };
 }
@@ -1366,7 +1338,7 @@ export function createStarterTestSetDraft(
     protocols: ["openai-chat"],
     crossProtocolMatrix: false,
     drivers: ["raw"],
-    concurrency: 3,
+    concurrency: DEFAULT_CONCURRENCY,
     flakeRetries: 0,
     traceMode: "compact",
     budget: { maxUsd: 1.5 },
@@ -1723,7 +1695,7 @@ export function getImportSampleContent(
           defaults: {
             protocols: ["openai-chat"],
             drivers: ["raw"],
-            concurrency: 3,
+            concurrency: DEFAULT_CONCURRENCY,
           },
           probes: [],
           tools: [],
@@ -1773,7 +1745,7 @@ export function getImportSampleContent(
     "  defaults:",
     "    protocols: [openai-chat]",
     "    drivers: [raw]",
-    "    concurrency: 3",
+    `    concurrency: ${DEFAULT_CONCURRENCY}`,
     "  probes: []",
     "  cases:",
     "    - id: ping",

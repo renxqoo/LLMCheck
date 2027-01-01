@@ -1,5 +1,8 @@
 import {
   ALL_PROTOCOLS,
+  LLMCheckError,
+  RunPlanInputSchema,
+  testSetSuites,
   type PlannedCase,
   type PlannedRun,
   type ProbeBlock,
@@ -12,7 +15,6 @@ import { findCatalogRuleForCase } from "./catalog.ts";
 import {
   getSuiteModule,
   listSuiteModules,
-  type SuitePerModelContext,
   type SuitePerProtocolContext,
   type SuitePlanBaseContext,
 } from "./registry.ts";
@@ -20,16 +22,8 @@ import { buildScenarioCases } from "./scenario-suite.ts";
 import { PRESET_SUITES, type SuiteCaseDefinition } from "./types.ts";
 
 export function resolveSuitesForPlan(plan: RunPlanInput): SuiteId[] {
-  if (plan.testSetSnapshot) {
-    const out = new Set<SuiteId>();
-    for (const probe of plan.testSetSnapshot.definition.probes) {
-      if (probe.enabled !== false) out.add(probe.suite);
-    }
-    if (plan.testSetSnapshot.definition.cases.length > 0) {
-      out.add("scenario");
-    }
-    if (out.size > 0) return Array.from(out);
-  }
+  if (plan.testSetSnapshot)
+    return testSetSuites(plan.testSetSnapshot.definition);
   if (plan.suites && plan.suites.length > 0) {
     return Array.from(new Set(plan.suites));
   }
@@ -77,155 +71,70 @@ function buildEffectivePlanForProbe(
   basePlan: RunPlanInput,
   probe: ProbeBlock,
 ): RunPlanInput {
-  const opts = probe.options;
-  return {
+  const result: RunPlanInput = {
     ...basePlan,
     protocols: probe.protocols ?? basePlan.protocols,
+    crossProtocolMatrix: probe.protocols ? false : basePlan.crossProtocolMatrix,
     drivers: probe.drivers ?? basePlan.drivers,
     suites: [probe.suite],
-    ...(opts?.longTask
-      ? {
-          longTask: {
-            steps: opts.longTask.steps ?? basePlan.longTask?.steps ?? 5,
-            templates: opts.longTask.templates ??
-              basePlan.longTask?.templates ?? [
-                "deterministic-chain",
-                "parallel-tools",
-              ],
-            contextPressureTokens:
-              opts.longTask.contextPressureTokens ??
-              basePlan.longTask?.contextPressureTokens ??
-              0,
-            stepTimeoutMs:
-              opts.longTask.stepTimeoutMs ??
-              basePlan.longTask?.stepTimeoutMs ??
-              45_000,
-          },
-        }
-      : {}),
-    ...(opts?.longContext
-      ? { longContext: { ...basePlan.longContext, ...opts.longContext } }
-      : {}),
-    ...(opts?.fingerprint
-      ? {
-          fingerprint: {
-            depth:
-              opts.fingerprint.depth ??
-              basePlan.fingerprint?.depth ??
-              "standard",
-            samplesPerCell:
-              opts.fingerprint.samplesPerCell ??
-              basePlan.fingerprint?.samplesPerCell ??
-              6,
-            contextDepths: opts.fingerprint.contextDepths ??
-              basePlan.fingerprint?.contextDepths ?? [2000, 8000, 16000],
-            batchConsistencyRuns:
-              opts.fingerprint.batchConsistencyRuns ??
-              basePlan.fingerprint?.batchConsistencyRuns ??
-              4,
-            ...basePlan.fingerprint,
-            ...opts.fingerprint,
-          },
-        }
-      : {}),
-    ...(opts?.capability
-      ? {
-          capability: {
-            sandboxMode:
-              opts.capability.sandboxMode ??
-              basePlan.capability?.sandboxMode ??
-              "subprocess",
-            ...basePlan.capability,
-            ...opts.capability,
-          },
-        }
-      : {}),
-    ...(opts?.safety ? { safety: { ...basePlan.safety, ...opts.safety } } : {}),
-    ...(opts?.multimodal
-      ? {
-          multimodal: {
-            modalities: opts.multimodal.modalities ??
-              basePlan.multimodal?.modalities ?? [
-                "image-vision",
-                "image-gen",
-                "audio-tts",
-                "audio-stt",
-                "video-gen",
-              ],
-            pollTimeoutMs:
-              opts.multimodal.pollTimeoutMs ??
-              basePlan.multimodal?.pollTimeoutMs ??
-              60_000,
-            pollIntervalMs:
-              opts.multimodal.pollIntervalMs ??
-              basePlan.multimodal?.pollIntervalMs ??
-              500,
-            ...basePlan.multimodal,
-            ...opts.multimodal,
-          },
-        }
-      : {}),
-    ...(opts?.stability
-      ? {
-          stability: {
-            concurrency:
-              opts.stability.concurrency ??
-              basePlan.stability?.concurrency ??
-              4,
-            waves: opts.stability.waves ?? basePlan.stability?.waves ?? 1,
-            maxP95TtftMs:
-              opts.stability.maxP95TtftMs ??
-              basePlan.stability?.maxP95TtftMs ??
-              5000,
-            ...basePlan.stability,
-            ...opts.stability,
-          },
-        }
-      : {}),
-    ...(opts?.thinking
-      ? {
-          thinking: {
-            enabled:
-              opts.thinking.enabled ?? basePlan.thinking?.enabled ?? true,
-            lowEffort:
-              opts.thinking.lowEffort ?? basePlan.thinking?.lowEffort ?? "low",
-            highEffort:
-              opts.thinking.highEffort ??
-              basePlan.thinking?.highEffort ??
-              "high",
-            budgetTokens:
-              opts.thinking.budgetTokens ??
-              basePlan.thinking?.budgetTokens ??
-              2048,
-            verifyTamperedSignature:
-              opts.thinking.verifyTamperedSignature ??
-              basePlan.thinking?.verifyTamperedSignature ??
-              true,
-          },
-        }
-      : {}),
-    ...(opts?.protocolOptions
-      ? {
-          protocolOptions: {
-            testBuiltInTools:
-              opts.protocolOptions.testBuiltInTools ??
-              basePlan.protocolOptions?.testBuiltInTools ??
-              true,
-            testStatefulResponses:
-              opts.protocolOptions.testStatefulResponses ??
-              basePlan.protocolOptions?.testStatefulResponses ??
-              true,
-            testAuxiliaryEndpoints:
-              opts.protocolOptions.testAuxiliaryEndpoints ??
-              basePlan.protocolOptions?.testAuxiliaryEndpoints ??
-              false,
-            ...basePlan.protocolOptions,
-            ...opts.protocolOptions,
-          },
-        }
-      : {}),
-    ...(opts?.embeddingModel ? { embeddingModel: opts.embeddingModel } : {}),
   };
+  const { embeddingModel, ...options } = probe.options ?? {};
+  if (embeddingModel) result.embeddingModel = embeddingModel;
+  for (const key of Object.keys(options) as (keyof typeof options)[]) {
+    const patch = options[key];
+    if (patch)
+      Object.assign(result, {
+        [key]: RunPlanInputSchema.shape[key].parse({
+          ...basePlan[key],
+          ...patch,
+        }),
+      });
+  }
+  // Images and cursor chains constrain the transport as well as individual
+  // fields. Validate the effective probe in isolation from sibling suites.
+  if (probe.suite === "multimodal" || probe.suite === "long-task") {
+    const checked = RunPlanInputSchema.safeParse({
+      models: result.models,
+      protocols: result.protocols,
+      crossProtocolMatrix: result.crossProtocolMatrix,
+      drivers: result.drivers,
+      suites: result.suites,
+      ...(probe.suite === "multimodal"
+        ? { multimodal: result.multimodal }
+        : { longTask: result.longTask, thinking: result.thinking }),
+    });
+    if (!checked.success)
+      throw new LLMCheckError(
+        "VALIDATION_ERROR",
+        `Probe "${probe.id}": ${checked.error.issues[0]!.message}`,
+      );
+  }
+  return result;
+}
+
+// Both presets and TestSets must assign the same suffixes to colliding models.
+function* modelEntries(models: string[]) {
+  const used = new Set<string>();
+  const nextSuffix = new Map<string, number>();
+  for (const model of models) {
+    const base = sanitizeModelSlug(model);
+    let slug = base;
+    let suffix = nextSuffix.get(base) ?? 2;
+    while (used.has(slug)) slug = `${base}_${suffix++}`;
+    used.add(slug);
+    nextSuffix.set(base, suffix);
+    yield {
+      model,
+      identify: (c: SuiteCaseDefinition) =>
+        models.length === 1
+          ? c
+          : {
+              ...c,
+              caseId: `${c.caseId}@${slug}`,
+              title: `[${model}] ${c.title}`,
+            },
+    };
+  }
 }
 
 function buildCasesFromTestSetSnapshot(
@@ -243,18 +152,38 @@ function buildCasesFromTestSetSnapshot(
     ? [...ALL_PROTOCOLS]
     : Array.from(new Set(plan.protocols));
   const baseDrivers = Array.from(new Set(plan.drivers));
-  const multiModel = plan.models.length > 1;
-  const usedModelSlugs = new Set<string>();
-  const nextSuffix = new Map<string, number>();
   const allCases: SuiteCaseDefinition[] = [];
+  const maxCases = 1000;
+  function appendCase(c: SuiteCaseDefinition): void {
+    if (allCases.length >= maxCases) {
+      throw new LLMCheckError(
+        "VALIDATION_ERROR",
+        `TestSet expands to more than ${maxCases} cases. Reduce models, probes or matrix variants.`,
+      );
+    }
+    allCases.push(c);
+  }
+
+  const probes = enabledProbes.map((probe) => {
+    const ctx: SuitePlanBaseContext = {
+      plan: buildEffectivePlanForProbe(plan, probe),
+      protocols: probe.protocols ?? baseProtocols,
+      drivers: probe.drivers ?? baseDrivers,
+      smokeOnly: false,
+    };
+    return { probe, mod: getSuiteModule(probe.suite), ctx };
+  });
 
   const decorateCase = (
     c: SuiteCaseDefinition,
     probe: ProbeBlock,
-    needsProbePrefix: boolean,
+    probePlan: RunPlanInput,
   ): SuiteCaseDefinition => ({
     ...c,
-    caseId: needsProbePrefix ? `${probe.id}::${c.caseId}` : c.caseId,
+    caseId:
+      (suiteProbeCounts.get(probe.suite) ?? 0) > 1
+        ? `${probe.id}::${c.caseId}`
+        : c.caseId,
     title: probe.label ? `[${probe.label}] ${c.title}` : c.title,
     timeoutMs: c.timeoutMs ?? def.defaults.caseTimeoutMs,
     probeId: probe.id,
@@ -262,7 +191,6 @@ function buildCasesFromTestSetSnapshot(
     weight: probe.weight,
     tags: probe.tags,
     run: async (ctx) => {
-      const probePlan = buildEffectivePlanForProbe(ctx.plan, probe);
       const outcome = await c.run({ ...ctx, plan: probePlan });
       return {
         ...outcome,
@@ -278,13 +206,7 @@ function buildCasesFromTestSetSnapshot(
     },
   });
 
-  for (const model of plan.models) {
-    const baseSlug = sanitizeModelSlug(model);
-    let modelSlug = baseSlug;
-    let suffix = nextSuffix.get(baseSlug) ?? 2;
-    while (usedModelSlugs.has(modelSlug)) modelSlug = `${baseSlug}_${suffix++}`;
-    usedModelSlugs.add(modelSlug);
-    nextSuffix.set(baseSlug, suffix);
+  for (const { model, identify } of modelEntries(plan.models)) {
     const modelCases: SuiteCaseDefinition[] = [];
 
     // 1. Custom cases
@@ -310,27 +232,11 @@ function buildCasesFromTestSetSnapshot(
       }
     }
 
-    // 2. Built-in probe blocks (per-protocol & per-model)
-    for (const probe of enabledProbes) {
-      const mod = getSuiteModule(probe.suite);
+    // 2. Built-in probe blocks for each model/protocol pair
+    for (const { probe, mod, ctx: baseCtx } of probes) {
       if (!mod) continue;
-      const probePlan = buildEffectivePlanForProbe(plan, probe);
-      const probeProtocols = probe.protocols
-        ? Array.from(new Set(probe.protocols))
-        : baseProtocols;
-      const probeDrivers = probe.drivers
-        ? Array.from(new Set(probe.drivers))
-        : baseDrivers;
-      const needsPrefix = (suiteProbeCounts.get(probe.suite) ?? 0) > 1;
-      const baseCtx: SuitePlanBaseContext = {
-        plan: probePlan,
-        protocols: probeProtocols,
-        drivers: probeDrivers,
-        smokeOnly: false,
-      };
-
       if (mod.buildPerProtocol) {
-        for (const protocol of probeProtocols) {
+        for (const protocol of baseCtx.protocols) {
           const protoCtx: SuitePerProtocolContext = {
             ...baseCtx,
             protocol,
@@ -339,7 +245,7 @@ function buildCasesFromTestSetSnapshot(
           const built = mod
             .buildPerProtocol(protoCtx)
             .filter((c) => matchesProbeFilter(c, probe))
-            .map((c) => decorateCase(c, probe, needsPrefix));
+            .map((c) => decorateCase(c, probe, baseCtx.plan));
           if (built.length > 0) {
             if (mod.prependPerProtocol?.(protoCtx)) {
               modelCases.unshift(...built);
@@ -349,64 +255,62 @@ function buildCasesFromTestSetSnapshot(
           }
         }
       }
-
-      if (mod.buildPerModel) {
-        const built = mod
-          .buildPerModel({ ...baseCtx, model })
-          .filter((c) => matchesProbeFilter(c, probe))
-          .map((c) => decorateCase(c, probe, needsPrefix));
-        modelCases.push(...built);
-      }
     }
 
-    for (const c of modelCases) {
-      allCases.push(
-        multiModel
-          ? {
-              ...c,
-              caseId: `${c.caseId}@${modelSlug}`,
-              title: `[${model}] ${c.title}`,
-            }
-          : c,
-      );
-    }
+    for (const c of modelCases) appendCase(identify(c));
   }
 
-  // 3. Shared (model-independent) probes (kept ahead of any safety cap)
-  const sharedCases: SuiteCaseDefinition[] = [];
-  for (const probe of enabledProbes) {
-    const mod = getSuiteModule(probe.suite);
+  // 3. Shared (model-independent) probes count toward the same limit.
+  for (const { probe, mod, ctx: baseCtx } of probes) {
     if (!mod?.buildShared) continue;
-    const probePlan = buildEffectivePlanForProbe(plan, probe);
-    const probeProtocols = probe.protocols
-      ? Array.from(new Set(probe.protocols))
-      : baseProtocols;
-    const probeDrivers = probe.drivers
-      ? Array.from(new Set(probe.drivers))
-      : baseDrivers;
-    const needsPrefix = (suiteProbeCounts.get(probe.suite) ?? 0) > 1;
     const built = mod
-      .buildShared({
-        plan: probePlan,
-        protocols: probeProtocols,
-        drivers: probeDrivers,
-        smokeOnly: false,
-      })
+      .buildShared(baseCtx)
       .filter((c) => matchesProbeFilter(c, probe))
-      .map((c) => decorateCase(c, probe, needsPrefix));
-    sharedCases.push(...built);
+      .map((c) => decorateCase(c, probe, baseCtx.plan));
+    for (const c of built) appendCase(c);
   }
 
-  const MAX_TESTSET_CASES = 1000;
-  const remainingSlots = Math.max(0, MAX_TESTSET_CASES - sharedCases.length);
-  return [...allCases.slice(0, remainingSlots), ...sharedCases];
+  const coveredProbes = new Set(allCases.map((c) => c.probeId));
+  const coveredScenarios = new Set(allCases.map((c) => c.scenarioId));
+  for (const probe of enabledProbes) {
+    if (probe.required && !coveredProbes.has(probe.id))
+      throw new LLMCheckError(
+        "VALIDATION_ERROR",
+        `Required probe "${probe.id}" matched no cases. Check its filters.`,
+      );
+  }
+  for (const item of def.cases) {
+    if (item.required && !coveredScenarios.has(item.id))
+      throw new LLMCheckError(
+        "VALIDATION_ERROR",
+        `Required case "${item.id}" has no matching protocol and driver.`,
+      );
+  }
+  return allCases;
 }
 
 export function buildSuiteCases(plan: RunPlanInput): SuiteCaseDefinition[] {
-  if (plan.testSetSnapshot) {
-    return buildCasesFromTestSetSnapshot(plan, plan.testSetSnapshot);
+  const cases = plan.testSetSnapshot
+    ? buildCasesFromTestSetSnapshot(plan, plan.testSetSnapshot)
+    : buildPresetCases(plan);
+  if (!cases.length)
+    throw new LLMCheckError(
+      "VALIDATION_ERROR",
+      "No cases selected. Check the selected protocols, drivers and filters.",
+    );
+  const ids = new Set<string>();
+  for (const c of cases) {
+    if (ids.has(c.caseId))
+      throw new LLMCheckError(
+        "VALIDATION_ERROR",
+        `Duplicate planned case "${c.caseId}"`,
+      );
+    ids.add(c.caseId);
   }
+  return cases;
+}
 
+function buildPresetCases(plan: RunPlanInput): SuiteCaseDefinition[] {
   const suites = resolveSuitesForPlan(plan);
   const selectedSuites = new Set<SuiteId>(suites);
   const activeModules = listSuiteModules().filter((mod) =>
@@ -417,9 +321,6 @@ export function buildSuiteCases(plan: RunPlanInput): SuiteCaseDefinition[] {
     : Array.from(new Set(plan.protocols));
   const drivers = Array.from(new Set(plan.drivers));
   const smokeOnly = plan.preset === "smoke";
-  const multiModel = plan.models.length > 1;
-  const usedModelSlugs = new Set<string>();
-  const nextSuffix = new Map<string, number>();
   const cases: SuiteCaseDefinition[] = [];
 
   const baseCtx: SuitePlanBaseContext = {
@@ -429,13 +330,7 @@ export function buildSuiteCases(plan: RunPlanInput): SuiteCaseDefinition[] {
     smokeOnly,
   };
 
-  for (const model of plan.models) {
-    const baseSlug = sanitizeModelSlug(model);
-    let modelSlug = baseSlug;
-    let suffix = nextSuffix.get(baseSlug) ?? 2;
-    while (usedModelSlugs.has(modelSlug)) modelSlug = `${baseSlug}_${suffix++}`;
-    usedModelSlugs.add(modelSlug);
-    nextSuffix.set(baseSlug, suffix);
+  for (const { model, identify } of modelEntries(plan.models)) {
     const modelCases: SuiteCaseDefinition[] = [];
 
     for (const protocol of protocols) {
@@ -456,23 +351,7 @@ export function buildSuiteCases(plan: RunPlanInput): SuiteCaseDefinition[] {
       }
     }
 
-    const modelCtx: SuitePerModelContext = { ...baseCtx, model };
-    for (const mod of activeModules) {
-      if (!mod.buildPerModel) continue;
-      modelCases.push(...mod.buildPerModel(modelCtx));
-    }
-
-    for (const c of modelCases) {
-      cases.push(
-        multiModel
-          ? {
-              ...c,
-              caseId: `${c.caseId}@${modelSlug}`,
-              title: `[${model}] ${c.title}`,
-            }
-          : c,
-      );
-    }
+    for (const c of modelCases) cases.push(identify(c));
   }
 
   // Hoist model-independent suites outside the model loop so multi-model runs
@@ -492,14 +371,16 @@ export function buildPlannedRun(
   const suites = resolveSuitesForPlan(plan);
   const defs = buildSuiteCases(plan);
   const cases: PlannedCase[] = defs.map((d) => {
-    const estUsd = estimateCostUsd(d.model, {
-      inputTokens:
-        d.estimatedOutputTokens === undefined
-          ? Math.round(d.estimatedTokens * 0.7)
-          : d.estimatedTokens - d.estimatedOutputTokens,
-      outputTokens:
-        d.estimatedOutputTokens ?? Math.round(d.estimatedTokens * 0.3),
-    });
+    const estUsd =
+      d.estimatedUsd ??
+      estimateCostUsd(d.model, {
+        inputTokens:
+          d.estimatedOutputTokens === undefined
+            ? Math.round(d.estimatedTokens * 0.7)
+            : d.estimatedTokens - d.estimatedOutputTokens,
+        outputTokens:
+          d.estimatedOutputTokens ?? Math.round(d.estimatedTokens * 0.3),
+      });
     return {
       suiteId: d.suiteId,
       caseId: d.caseId,

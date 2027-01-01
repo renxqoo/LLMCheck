@@ -1,9 +1,11 @@
+import { isRunActive } from "@llmcheck/spec";
 import React, { Suspense, lazy, useCallback, useEffect, useState } from "react";
 import type { PresetId } from "@llmcheck/spec";
 import { version as WEB_VERSION } from "../package.json";
 import { api } from "./api/index.ts";
 import type { HomeQuickLaunchOptions } from "./features/home/HomeView.tsx";
 import { useWorkspaceData } from "./hooks/index.ts";
+import {ConcurrencyProvider} from "./shared/ui/ConcurrencyField.tsx";
 import { useI18n } from "./shared/i18n/index.tsx";
 import {
   AlertBanner,
@@ -157,6 +159,9 @@ export function App() {
     refreshTargets,
     refreshTestSets,
   } = useWorkspaceData();
+  const refreshConfiguration = useCallback(async () => {
+    await Promise.all([refreshTargets(), refreshTestSets()]);
+  }, [refreshTargets, refreshTestSets]);
 
   const initialRoute = readInitialRoute();
   const [tab, setTab] = useState<TabId>(initialRoute.tab);
@@ -280,7 +285,7 @@ export function App() {
     void applyToken(tokenDraft);
   };
 
-  const runningRuns = runs.filter((r) => r.status === "running");
+  const runningRuns = runs.filter((r) => isRunActive(r.status));
   const availableDriverCount = drivers.filter((d) => d.available).length;
 
   const navGroups: NavGroup[] = [
@@ -573,7 +578,7 @@ export function App() {
               />
             </section>
           ) : (
-            <>
+            <ConcurrencyProvider capacity={health?.maxConcurrentRuns}>
               {visitedTabs.has("home") && (
                 <LazyTabPanel
                   active={tab === "home"}
@@ -581,14 +586,12 @@ export function App() {
                 >
                   <HomeView
                     targets={targets}
+                    onRefreshTargets={refreshTargets}
                     runs={runs}
                     monitorsCount={health?.monitors ?? 0}
                     onNavigateTab={handleHomeNavigate}
                     onOpenRun={openRunDetail}
-                    onQuickRunStarted={(runId) => {
-                      void refreshRuns();
-                      navigateTab("runs", runId);
-                    }}
+                    onQuickRunStarted={openRunDetail}
                   />
                 </LazyTabPanel>
               )}
@@ -602,6 +605,7 @@ export function App() {
                     targets={targets}
                     testSets={testSets}
                     drivers={drivers}
+                    onRefreshConfiguration={refreshConfiguration}
                     onOpen={openRunDetail}
                     onMonitor={() => {
                       void refreshHealth();
@@ -651,11 +655,9 @@ export function App() {
                     initialTestSetName={workbenchTestSet}
                     initialPrefill={workbenchPrefill}
                     drivers={drivers}
-                    onRunStarted={() => void refreshRuns()}
-                    onRunFinished={async (runId) => {
-                      await refreshRuns();
-                      navigateTab("runs", runId);
-                    }}
+                    onRefreshConfiguration={refreshConfiguration}
+                    onRunsChanged={refreshRuns}
+                    onOpenReport={openRunDetail}
                     onNavigateTestSets={() => navigateTab("testsets")}
                   />
                 </LazyTabPanel>
@@ -668,6 +670,7 @@ export function App() {
                 >
                   <DetectorView
                     targets={targets}
+                    onRefreshTargets={refreshTargets}
                     profiles={profiles}
                     runs={runs}
                     active={tab === "detector"}
@@ -687,6 +690,7 @@ export function App() {
                   loadingMessage={t("正在加载视图…", "Loading view…")}
                 >
                   <RunDetailView
+                    targets={targets}
                     runs={runs}
                     selectedRunId={selectedRunId}
                     onSelectRun={handleSelectRun}
@@ -740,7 +744,7 @@ export function App() {
                   />
                 </LazyTabPanel>
               )}
-            </>
+            </ConcurrencyProvider>
           )}
         </main>
       </div>

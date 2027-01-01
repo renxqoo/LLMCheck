@@ -1,3 +1,4 @@
+import {ConcurrencySchema, DEFAULT_CONCURRENCY} from "./concurrency.ts";
 import { z } from "zod";
 import { StandardRubricSchema } from "./diagnostics.ts";
 import {
@@ -6,6 +7,7 @@ import {
   ProtocolIdSchema,
   RubricProfileIdSchema,
   SuiteIdSchema,
+  type SuiteId,
   ThinkingEffortSchema,
   TraceModeSchema,
 } from "./protocols.ts";
@@ -306,13 +308,7 @@ export const CaseMatrixSchema = z
       .optional(),
   })
   .superRefine((m, ctx) => {
-    const combos =
-      (m.variants?.length ?? 1) *
-      (m.streams?.length ?? 1) *
-      (m.thinkingModes?.length ?? 1) *
-      (m.thinkingEfforts?.length ?? 1) *
-      (m.temperatures?.length ?? 1) *
-      (m.maxTokens?.length ?? 1);
+    const combos = countCaseMatrixVariants({ matrix: m });
     if (combos > 24) {
       ctx.addIssue({
         code: "custom",
@@ -321,6 +317,60 @@ export const CaseMatrixSchema = z
     }
   });
 export type CaseMatrix = z.infer<typeof CaseMatrixSchema>;
+
+export function resolveCaseMatrix(
+  item: MatrixSource,
+  defaults?: CaseMatrix,
+): CaseMatrix {
+  const m = item.matrix;
+  return {
+    streams: m?.streams ?? defaults?.streams ?? item.streams,
+    thinkingModes:
+      m?.thinkingModes ?? defaults?.thinkingModes ?? item.thinkingModes,
+    thinkingEfforts: m?.thinkingEfforts ?? defaults?.thinkingEfforts,
+    temperatures: m?.temperatures ?? defaults?.temperatures,
+    maxTokens: m?.maxTokens ?? defaults?.maxTokens,
+    variants: m?.variants ?? defaults?.variants,
+  };
+}
+
+type MatrixSource = Pick<CaseMatrix, "streams" | "thinkingModes"> & {
+  matrix?: CaseMatrix;
+};
+
+/** Named overrides fix an axis to one value before counting, validating or expanding. */
+export function caseMatrixAxes(item: MatrixSource, defaults?: CaseMatrix) {
+  const m = resolveCaseMatrix(item, defaults);
+  return (m.variants ?? [undefined]).map((variant) => ({
+    variant,
+    streams:
+      variant?.stream === undefined ? (m.streams ?? [false]) : [variant.stream],
+    thinkingModes: variant?.thinkingMode
+      ? [variant.thinkingMode]
+      : (m.thinkingModes ?? ["default" as const]),
+    efforts: variant?.thinkingEffort
+      ? [variant.thinkingEffort]
+      : (m.thinkingEfforts ?? [undefined]),
+    temperatures: m.temperatures ?? [undefined],
+    maxTokens: m.maxTokens ?? [undefined],
+  }));
+}
+
+export function countCaseMatrixVariants(
+  item: MatrixSource,
+  defaults?: CaseMatrix,
+): number {
+  return caseMatrixAxes(item, defaults).reduce(
+    (count, axes) =>
+      count +
+      axes.streams.length *
+        axes.thinkingModes.length *
+        axes.efforts.length *
+        axes.temperatures.length *
+        axes.maxTokens.length,
+    0,
+  );
+}
 
 const toolNameSchema = z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/);
 const jsonObjectSchema = z.record(z.string(), z.unknown());
@@ -408,43 +458,38 @@ export const TestSetCaseSchema = z
         message: "Named toolChoice needs at least one expected call",
       });
     }
-    if (!item.useTools && item.calls.length) {
+    if ((!item.useTools || item.toolChoice === "none") && item.calls.length) {
       ctx.addIssue({
         code: "custom",
         path: ["calls"],
         message: "A tool-free case cannot expect calls",
       });
     }
-    if (item.matrix) {
-      const m = item.matrix;
-      const combos =
-        (m.variants?.length ?? 1) *
-        (m.streams?.length ?? 1) *
-        (m.thinkingModes?.length ?? 1) *
-        (m.thinkingEfforts?.length ?? 1) *
-        (m.temperatures?.length ?? 1) *
-        (m.maxTokens?.length ?? 1);
-      if (combos > 24) {
-        ctx.addIssue({
-          code: "custom",
-          path: ["matrix"],
-          message: `Matrix expands to ${combos} variants (max 24 per case)`,
-        });
-      }
-    }
   });
 export type TestSetCase = z.infer<typeof TestSetCaseSchema>;
 
+// Zod's partial() still materializes inner defaults. For patches,
+// defer defaults until after merging it with the run's options.
+export function optionPatch<T extends z.ZodObject>(schema: T) {
+  const fields = Object.fromEntries(
+    Object.entries(schema.shape).map(([key, field]) => [
+      key,
+      field instanceof z.ZodDefault ? field.removeDefault() : field,
+    ]),
+  );
+  return z.object(fields as T["shape"]).partial();
+}
+
 export const ProbeBlockOptionsSchema = z.object({
-  longTask: LongTaskOptionsSchema.partial().optional(),
-  longContext: LongContextOptionsSchema.partial().optional(),
-  fingerprint: FingerprintOptionsSchema.partial().optional(),
-  capability: CapabilityOptionsSchema.partial().optional(),
-  safety: SafetyOptionsSchema.partial().optional(),
-  multimodal: MultimodalOptionsSchema.partial().optional(),
-  stability: StabilityOptionsSchema.partial().optional(),
-  thinking: ThinkingTestOptionsSchema.partial().optional(),
-  protocolOptions: ProtocolOptionsSchema.partial().optional(),
+  longTask: optionPatch(LongTaskOptionsSchema).optional(),
+  longContext: optionPatch(LongContextOptionsSchema).optional(),
+  fingerprint: optionPatch(FingerprintOptionsSchema).optional(),
+  capability: optionPatch(CapabilityOptionsSchema).optional(),
+  safety: optionPatch(SafetyOptionsSchema).optional(),
+  multimodal: optionPatch(MultimodalOptionsSchema).optional(),
+  stability: optionPatch(StabilityOptionsSchema).optional(),
+  thinking: optionPatch(ThinkingTestOptionsSchema).optional(),
+  protocolOptions: optionPatch(ProtocolOptionsSchema).optional(),
   embeddingModel: z.string().trim().min(1).max(256).optional(),
 });
 export type ProbeBlockOptions = z.infer<typeof ProbeBlockOptionsSchema>;
@@ -480,7 +525,7 @@ export const TestSetExecutionDefaultsSchema = z.object({
   protocols: z.array(ProtocolIdSchema).min(1).default(["openai-chat"]),
   crossProtocolMatrix: z.boolean().default(false),
   drivers: z.array(DriverIdSchema).min(1).default(["raw"]),
-  concurrency: z.number().int().min(1).max(20).default(3),
+  concurrency: ConcurrencySchema.default(DEFAULT_CONCURRENCY),
   flakeRetries: z.number().int().min(0).max(3).default(0),
   traceMode: TraceModeSchema.default("compact"),
   budget: RunBudgetSchema.optional(),
@@ -538,13 +583,100 @@ export const TestSetStandardSchema = z.object({
 });
 export type TestSetStandard = z.infer<typeof TestSetStandardSchema>;
 
+export function validateScenarioCases(
+  def: {
+    tools: TestSetTool[];
+    cases: TestSetCase[];
+    defaults?: TestSetExecutionDefaults;
+  },
+  ctx: z.RefinementCtx,
+) {
+  const toolNames = new Set(def.tools.map((t) => t.name));
+  if (toolNames.size !== def.tools.length) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["tools"],
+      message: "Duplicate tool name",
+    });
+  }
+  const caseIds = new Set<string>();
+  const placeholders = ["{{code}}", "{{receipt}}"];
+  for (const [idx, item] of def.cases.entries()) {
+    const merged = CaseMatrixSchema.safeParse(
+      resolveCaseMatrix(item, def.defaults?.matrix),
+    );
+    if (!merged.success) {
+      for (const issue of merged.error.issues) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["cases", idx, "matrix", ...issue.path],
+          message: issue.message,
+        });
+      }
+    }
+    if (caseIds.has(item.id)) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["cases", idx, "id"],
+        message: `Duplicate case ID "${item.id}"`,
+      });
+    }
+    caseIds.add(item.id);
+    const returned = new Set<string>();
+    for (const step of item.calls) {
+      if (!toolNames.has(step.name)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["cases", idx, "calls"],
+          message: `Expected call references undeclared tool "${step.name}"`,
+        });
+      }
+      for (const token of placeholders) {
+        if (
+          !returned.has(token) &&
+          JSON.stringify(step.arguments).includes(token)
+        ) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["cases", idx, "calls"],
+            message: `A tool must return ${token} before another call can use it`,
+          });
+        }
+        if (step.output.includes(token)) returned.add(token);
+      }
+    }
+    if (item.expectedText) {
+      for (const token of placeholders) {
+        if (item.expectedText.includes(token) && !returned.has(token)) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["cases", idx, "expectedText"],
+            message: `The expected ${token} must be returned by a tool`,
+          });
+        }
+      }
+    }
+    if (item.aiReview?.enabled !== false && item.aiReview) {
+      const effectiveJudge = item.aiReview.judge ?? def.defaults?.judge;
+      if (!effectiveJudge) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["cases", idx, "aiReview"],
+          message:
+            "aiReview requires a judge configuration on the case or in defaults.judge (or explicit { mode: 'self' })",
+        });
+      }
+    }
+  }
+}
+
 export const TestSetDefinitionSchema = z
   .object({
     defaults: TestSetExecutionDefaultsSchema.default({
       protocols: ["openai-chat"],
       crossProtocolMatrix: false,
       drivers: ["raw"],
-      concurrency: 3,
+      concurrency: DEFAULT_CONCURRENCY,
       flakeRetries: 0,
       traceMode: "compact",
       caseTimeoutMs: 60_000,
@@ -574,71 +706,7 @@ export const TestSetDefinitionSchema = z
       }
       probeIds.add(p.id);
     }
-    const toolNames = new Set(def.tools.map((t) => t.name));
-    if (toolNames.size !== def.tools.length) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["tools"],
-        message: "Duplicate tool name",
-      });
-    }
-    const caseIds = new Set<string>();
-    const placeholders = ["{{code}}", "{{receipt}}"];
-    for (const [idx, item] of def.cases.entries()) {
-      if (caseIds.has(item.id)) {
-        ctx.addIssue({
-          code: "custom",
-          path: ["cases", idx, "id"],
-          message: `Duplicate case ID "${item.id}"`,
-        });
-      }
-      caseIds.add(item.id);
-      const returned = new Set<string>();
-      for (const step of item.calls) {
-        if (!toolNames.has(step.name)) {
-          ctx.addIssue({
-            code: "custom",
-            path: ["cases", idx, "calls"],
-            message: `Expected call references undeclared tool "${step.name}"`,
-          });
-        }
-        for (const token of placeholders) {
-          if (
-            !returned.has(token) &&
-            JSON.stringify(step.arguments).includes(token)
-          ) {
-            ctx.addIssue({
-              code: "custom",
-              path: ["cases", idx, "calls"],
-              message: `A tool must return ${token} before another call can use it`,
-            });
-          }
-          if (step.output.includes(token)) returned.add(token);
-        }
-      }
-      if (item.expectedText) {
-        for (const token of placeholders) {
-          if (item.expectedText.includes(token) && !returned.has(token)) {
-            ctx.addIssue({
-              code: "custom",
-              path: ["cases", idx, "expectedText"],
-              message: `The expected ${token} must be returned by a tool`,
-            });
-          }
-        }
-      }
-      if (item.aiReview?.enabled !== false && item.aiReview) {
-        const effectiveJudge = item.aiReview.judge ?? def.defaults.judge;
-        if (!effectiveJudge) {
-          ctx.addIssue({
-            code: "custom",
-            path: ["cases", idx, "aiReview"],
-            message:
-              "aiReview requires a judge configuration on the case or in defaults.judge (or explicit { mode: 'self' })",
-          });
-        }
-      }
-    }
+    validateScenarioCases(def, ctx);
     if (def.standard?.rules) {
       const ruleIds = new Set<string>();
       for (const [idx, r] of def.standard.rules.entries()) {
@@ -654,6 +722,15 @@ export const TestSetDefinitionSchema = z
     }
   });
 export type TestSetDefinition = z.infer<typeof TestSetDefinitionSchema>;
+
+export function testSetSuites(definition: TestSetDefinition): SuiteId[] {
+  const suites = new Set<SuiteId>();
+  for (const probe of definition.probes) {
+    if (probe.enabled) suites.add(probe.suite);
+  }
+  if (definition.cases.length) suites.add("scenario");
+  return [...suites];
+}
 
 export const TestSetNameSchema = z
   .string()
@@ -704,6 +781,7 @@ export const TestSetSummarySchema = z.object({
   description: z.string(),
   tags: z.array(z.string()),
   version: z.number().int().positive(),
+  defaultConcurrency: ConcurrencySchema,
   probeCount: z.number().int().nonnegative(),
   caseCount: z.number().int().nonnegative(),
   ruleCount: z.number().int().nonnegative(),

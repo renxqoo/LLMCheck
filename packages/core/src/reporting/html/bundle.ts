@@ -1,3 +1,5 @@
+import { hasFakeCache } from "@llmcheck/protocols";
+import { classifyRunOutcome } from "@llmcheck/spec";
 import type {
   CaseTrajectoryArtifact,
   RunDetail,
@@ -40,6 +42,8 @@ export function formatReportHtml(
   const bundle = {
     locale,
     detail,
+    outcome: classifyRunOutcome(detail),
+    hasFakeCache: detail.cases.some(hasFakeCache),
     wires: extras.wires ?? [],
     events: extras.events ?? [],
     artifacts: extras.artifacts ?? [],

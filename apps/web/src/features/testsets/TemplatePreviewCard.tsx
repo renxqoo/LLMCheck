@@ -1,3 +1,4 @@
+import { countCaseMatrixVariants } from "@llmcheck/spec";
 import React from "react";
 import type { MetricCatalogEntry, TestSetRecord } from "@llmcheck/spec";
 import {
@@ -9,7 +10,6 @@ import { Icons, StatusPill } from "../../shared/ui/index.ts";
 import {
   PROBE_SUITE_META,
   buildVerdictTierPreviews,
-  countCaseMatrixVariants,
   formatAutoRuleLabel,
   localizeProbeLabel,
   localizeRuleLabel,

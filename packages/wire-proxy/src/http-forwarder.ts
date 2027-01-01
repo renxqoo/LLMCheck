@@ -146,7 +146,6 @@ export function streamSseResponse(params: StreamSseResponseParams): Response {
   const reader = params.upstreamResp.body!.getReader();
   let chunkCount = 0;
   let totalBytes = 0;
-  let firstChunkMs: number | undefined;
   let finalized = false;
   let clientAborted = params.reqSignal.aborted;
 
@@ -167,7 +166,6 @@ export function streamSseResponse(params: StreamSseResponseParams): Response {
       abortedByClient: wasClientAbort,
       abortedMidStream: wasMidStream,
     });
-    const ttftRef = firstChunkMs ?? params.firstByteAtMs;
     const respSliced = redactAndSlice(
       inspected.assembledText,
       params.knownSecrets,
@@ -184,7 +182,6 @@ export function streamSseResponse(params: StreamSseResponseParams): Response {
         timings: {
           startedAtMs: params.startedAtMs,
           firstByteAtMs: params.firstByteAtMs,
-          firstTokenAtMs: ttftRef,
           completedAtMs,
           lastFrameAtMs: inspected.lastFrameAtMs,
           maxItlMs: inspected.maxItlMs,
@@ -193,6 +190,7 @@ export function streamSseResponse(params: StreamSseResponseParams): Response {
           p95ItlMs: inspected.p95ItlMs,
           chunkCount,
         },
+        hasProtocolError: inspected.hasProtocolError,
         sseStats: inspected.stats,
         sseFrames: inspected.frames,
         error:
@@ -222,7 +220,6 @@ export function streamSseResponse(params: StreamSseResponseParams): Response {
           return;
         }
         const now = performance.now();
-        if (firstChunkMs === undefined) firstChunkMs = now;
         chunkCount += 1;
         totalBytes += value.byteLength;
         inspector.pushChunk(value, now);
@@ -473,6 +470,7 @@ export async function forwardHttpRequest(params: {
   const respSliced = isTextualContentType(respContentType)
     ? responsePreview(respBytes, knownSecrets, traceMode)
     : {
+        hasProtocolError: false,
         preview: `[binary ${respContentType || "application/octet-stream"} ${respBytes.byteLength} bytes]`,
         truncated: false,
       };
@@ -482,6 +480,7 @@ export async function forwardHttpRequest(params: {
       ...base,
       statusCode: upstreamResp.status,
       responseHeaders: redactedRespHeaders,
+      hasProtocolError: respSliced.hasProtocolError,
       responseBodyPreview: respSliced.preview,
       responseBodyTruncated: respSliced.truncated,
       responseByteLength: respBytes.byteLength,

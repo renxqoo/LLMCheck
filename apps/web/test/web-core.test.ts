@@ -1,5 +1,6 @@
+import { SseDecoder, classifyRunOutcome } from "@llmcheck/spec";
 import { afterEach, describe, expect, test } from "bun:test";
-import type { RunEvent } from "@llmcheck/spec";
+import { RunStatusSchema, type RunEvent } from "@llmcheck/spec";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
@@ -8,7 +9,6 @@ import {
   authHeaders,
   getToken,
   parseSseErrorData,
-  parseSseFrameBlock,
   reqJson,
   setToken,
   subscribeRunEvents,
@@ -33,10 +33,7 @@ import {
   LOCALE_STORAGE_KEY,
   useI18n,
 } from "../src/shared/i18n/index.tsx";
-import {
-  classifyRunFilterBucket,
-  formatFriendlyCaseTitle,
-} from "../src/features/runs/runDiagnosisHelper.ts";
+import { formatFriendlyCaseTitle } from "../src/features/runs/runDiagnosisHelper.ts";
 import {
   classifyTimelineCategory,
   describeTimelineEvent,
@@ -48,13 +45,20 @@ import {
 } from "../src/shared/ui/index.ts";
 import { toggleItem } from "../src/shared/utils/collections.ts";
 import { toErrorMessage } from "../src/shared/utils/errors.ts";
+import {
+  buildRunConnection,
+  handleRunLaunchError,
+} from "../src/shared/utils/runConnection.ts";
 import { formatHashRoute, parseHashRoute } from "../src/shared/utils/router.ts";
+import {
+  buildRunPayload,
+  createInitialWorkbenchState,
+} from "../src/features/workbench/buildRunPayload.ts";
 
 const originalFetch = globalThis.fetch;
 const originalSessionStorage = globalThis.sessionStorage;
 const originalLocalStorage = globalThis.localStorage;
 const originalNavigator = globalThis.navigator;
-const originalEventSource = globalThis.EventSource;
 
 function mockFetch(
   handler: (
@@ -115,11 +119,6 @@ afterEach(() => {
   setGlobalStorage("sessionStorage", originalSessionStorage);
   setGlobalStorage("localStorage", originalLocalStorage);
   setGlobalNavigator(originalNavigator);
-  Object.defineProperty(globalThis, "EventSource", {
-    value: originalEventSource,
-    configurable: true,
-    writable: true,
-  });
 });
 
 describe("ApiError & reqJson", () => {
@@ -189,6 +188,128 @@ describe("ApiError & reqJson", () => {
     expect(authHeaders()).toEqual({});
   });
 
+  test("Workbench sends the same selected revisions on estimate and launch", async () => {
+    const target = {
+      id: "tgt_a",
+      name: "saved",
+      updatedAt: "2027-01-01T00:00:00.000Z",
+      apiKeyPreview: "preview",
+    };
+    const playbook = { name: "custom", id: "ts_a", version: 3 };
+    const calls: Record<string, unknown>[] = [];
+    globalThis.fetch = mockFetch(async (_url, init) => {
+      calls.push(JSON.parse(String(init?.body)));
+      return Response.json({});
+    });
+    for (const channel of [null, target]) {
+      const state = {
+        ...createInitialWorkbenchState(channel?.name),
+        baseUrl: "https://example.test",
+        apiKey: "direct-secret",
+      };
+      for (const set of [null, playbook]) {
+        const payload = buildRunPayload(
+          { ...state, testSetName: set?.name ?? "" },
+          set,
+          channel,
+        );
+        await api.planRun(payload);
+        await api.startRun(payload);
+        const preview = calls.shift()!;
+        expect(preview.expectedTarget).toEqual(
+          channel
+            ? { id: channel.id, updatedAt: channel.updatedAt }
+            : undefined,
+        );
+        expect(preview.expectedTestSet).toEqual(
+          set ? { id: set.id, version: set.version } : undefined,
+        );
+        expect(preview).not.toHaveProperty("apiKey");
+        expect(calls.shift()).toEqual(
+          channel ? preview : { ...preview, apiKey: state.apiKey },
+        );
+      }
+    }
+  });
+
+  test("a quick or forensic launch pins only the selected record and refreshes on conflict without retrying", async () => {
+    const target = {
+      name: "relay",
+      id: "tgt_a",
+      updatedAt: "2027-01-01T00:00:00.000Z",
+      apiKeyPreview: "masked",
+    };
+    const form = {
+      targetName: target.name,
+      baseUrl: " https://example.test ",
+      apiKey: " direct-key ",
+    };
+    const calls: unknown[] = [];
+    globalThis.fetch = mockFetch(async (_url, init) => {
+      calls.push(JSON.parse(String(init?.body)));
+      return Response.json(
+        {
+          error: {
+            code: "RUN_CONFLICT",
+            message: "The selected channel changed.",
+          },
+        },
+        { status: 409 },
+      );
+    });
+    let refreshes = 0;
+    const refresh = () => {
+      refreshes++;
+    };
+    for (const preset of ["smoke", "forensic"] as const) {
+      const connection = buildRunConnection(form, target);
+      const message = await api
+        .startRun({ ...connection, models: ["m"], preset })
+        .catch((err) => handleRunLaunchError(err, "en", refresh));
+      expect(message).toContain("No run started");
+      expect(calls.splice(0)).toEqual([
+        {
+          targetName: target.name,
+          expectedTarget: { id: target.id, updatedAt: target.updatedAt },
+          models: ["m"],
+          preset,
+        },
+      ]);
+    }
+    expect(buildRunConnection({ ...form, targetName: "" }, null)).toEqual({
+      baseUrl: "https://example.test",
+      apiKey: "direct-key",
+    });
+    const other = new ApiError("Denied", 403, { code: "FORBIDDEN" });
+    expect(handleRunLaunchError(other, "zh", refresh)).toBe("Denied");
+    expect(refreshes).toBe(2);
+  });
+
+  test("only a launch sends the endpoint key, and re-audits reference a stored run", async () => {
+    setGlobalStorage("sessionStorage", createMemoryStorage());
+    const calls: { url: string; body: unknown }[] = [];
+    globalThis.fetch = mockFetch(async (url, init) => {
+      calls.push({ url: String(url), body: JSON.parse(String(init?.body)) });
+      return Response.json({});
+    });
+    const body = { baseUrl: "https://example.com", models: ["gpt-5"] };
+    for (const key of ["a", "b", "sk-example-key"]) {
+      const payload = { ...body, apiKey: key };
+      await api.planRun(payload);
+      await api.startRun(payload);
+      expect(calls.shift()).toEqual({ url: "/api/runs/plan", body });
+      expect(calls.shift()).toEqual({ url: "/api/runs", body: payload });
+      expect(payload.apiKey).toBe(key);
+    }
+    for (const failedOnly of [true, false]) {
+      await api.rerun("run_demo", failedOnly);
+      expect(calls.shift()).toEqual({
+        url: "/api/runs/run_demo/rerun",
+        body: { failedOnly },
+      });
+    }
+  });
+
   test("reqJson throws ApiError with parsed server error envelope", async () => {
     globalThis.fetch = mockFetch(async () => {
       return new Response(
@@ -216,7 +337,10 @@ describe("ApiError & reqJson", () => {
 });
 
 describe("SSE parsing & subscribeRunEvents", () => {
-  test("parseSseFrameBlock parses standard events, id, retry, and multiline data", () => {
+  const parseSseFrameBlock = (block: string) =>
+    [...new SseDecoder().push(block + "\n\n")].find((f) => !f.isComment) ??
+    null;
+  test("SSE decoder parses standard events, id, retry, and multiline data", () => {
     const frame = parseSseFrameBlock(
       [
         "id: 42",
@@ -226,7 +350,7 @@ describe("SSE parsing & subscribeRunEvents", () => {
         "data:  indented-line-2",
       ].join("\n"),
     );
-    expect(frame).toEqual({
+    expect(frame).toMatchObject({
       id: "42",
       event: "case.finished",
       retry: 2500,
@@ -234,14 +358,14 @@ describe("SSE parsing & subscribeRunEvents", () => {
     });
   });
 
-  test("parseSseFrameBlock parses event: error and ignores comments/keepalives", () => {
+  test("SSE decoder parses event: error and ignores comments/keepalives", () => {
     expect(parseSseFrameBlock(": keepalive\n")).toBeNull();
     expect(parseSseFrameBlock("")).toBeNull();
 
     const errFrame = parseSseFrameBlock(
       'event: error\r\ndata: {"code":"RUN_NOT_FOUND","message":"Run r9 not found"}',
     );
-    expect(errFrame).toEqual({
+    expect(errFrame).toMatchObject({
       event: "error",
       data: '{"code":"RUN_NOT_FOUND","message":"Run r9 not found"}',
     });
@@ -251,57 +375,185 @@ describe("SSE parsing & subscribeRunEvents", () => {
     });
   });
 
-  test("subscribeRunEvents token branch handles event: error via onError and never calls onEvent", async () => {
+  test("event delivery survives a clean EOF, replay and arbitrary byte splits", async () => {
     setGlobalStorage("sessionStorage", createMemoryStorage());
-    setToken("secret-token");
-
-    const encoder = new TextEncoder();
-    let fetchCount = 0;
-    globalThis.fetch = mockFetch(async () => {
-      fetchCount += 1;
-      const stream = new ReadableStream<Uint8Array>({
-        start(controller) {
-          controller.enqueue(
-            encoder.encode(
-              'event: error\ndata: {"code":"RUN_NOT_FOUND","message":"Run r404 not found"}\n\n',
-            ),
-          );
-          controller.close();
-        },
-      });
-      return new Response(stream, {
-        status: 200,
-        headers: { "content-type": "text/event-stream" },
-      });
-    });
-
-    const events: RunEvent[] = [];
-    const errors: Error[] = [];
-    let closed = false;
-
-    await new Promise<void>((resolve) => {
-      subscribeRunEvents(
-        "r404",
-        (ev) => events.push(ev),
-        () => {
-          closed = true;
-          resolve();
-        },
-        (err) => errors.push(err),
-        { maxReconnects: 3, baseDelayMs: 5 },
-      );
-    });
-
-    expect(fetchCount).toBe(1);
-    expect(closed).toBe(true);
-    expect(events).toHaveLength(0);
-    expect(errors).toHaveLength(1);
-    expect(errors[0]).toBeInstanceOf(ApiError);
-    expect((errors[0] as ApiError).code).toBe("RUN_NOT_FOUND");
-    expect((errors[0] as ApiError).status).toBe(404);
+    const encode = new TextEncoder();
+    for (const token of ["secret-token", ""]) {
+      setToken(token);
+      for (const sep of ["\n", "\r\n", "\r"]) {
+        for (const width of [1, 11, 128]) {
+          const attempts: (string | null)[] = [];
+          const events: RunEvent[] = [];
+          const errors: Error[] = [];
+          const frame = (seq: number, type: string) =>
+            [
+              "id: " + seq,
+              "event: " + type,
+              "data: " +
+                JSON.stringify({
+                  seq,
+                  type,
+                  runId: "r1",
+                  targetName: "通道🌐",
+                }),
+              "",
+              "",
+            ].join(sep);
+          globalThis.fetch = mockFetch(async (_url, init) => {
+            attempts.push(new Headers(init?.headers).get("last-event-id"));
+            const bytes = encode.encode(
+              attempts.length === 1
+                ? frame(1, "run.started") + "id: 2" + sep + 'data: {"seq":2'
+                : frame(1, "run.started") +
+                    frame(2, "run.completed") +
+                    frame(3, "run.completed"),
+            );
+            return new Response(
+              new ReadableStream<Uint8Array>({
+                start(ctrl) {
+                  for (let pos = 0; pos < bytes.length; pos += width) {
+                    ctrl.enqueue(bytes.subarray(pos, pos + width));
+                  }
+                  ctrl.close();
+                },
+              }),
+            );
+          });
+          await new Promise<void>((resolve) => {
+            subscribeRunEvents(
+              "r1",
+              (ev) => events.push(ev),
+              resolve,
+              (err) => errors.push(err),
+              { maxReconnects: 1, baseDelayMs: 0 },
+            );
+          });
+          expect(attempts).toEqual([null, "1"]);
+          expect(errors).toHaveLength(0);
+          expect(events.map((ev) => ev.seq)).toEqual([1, 2]);
+          expect(events[0]).toMatchObject({ targetName: "通道🌐" });
+        }
+      }
+    }
   });
 
-  test("subscribeRunEvents token branch tracks Last-Event-ID and reconnects on transient drop", async () => {
+  test("empty successful streams cannot reset the reconnect limit", async () => {
+    setGlobalStorage("sessionStorage", createMemoryStorage());
+    setToken("token");
+    for (const maxReconnects of [0, 1, 2]) {
+      let calls = 0;
+      const errors: Error[] = [];
+      globalThis.fetch = mockFetch(async () => {
+        calls += 1;
+        return calls > 4
+          ? new Response("Unexpected attempt", { status: 400 })
+          : new Response(": keepalive\n\n");
+      });
+      await new Promise<void>((resolve) => {
+        subscribeRunEvents(
+          "r1",
+          () => expect.unreachable(),
+          resolve,
+          (err) => errors.push(err),
+          { maxReconnects, baseDelayMs: 0 },
+        );
+      });
+      expect(calls).toBe(1 + maxReconnects);
+      expect(errors).toHaveLength(1);
+    }
+  });
+
+  test("run and calibration retries preserve the final HTTP error", async () => {
+    for (const subscribe of [subscribeRunEvents, api.subscribeCalibrationJob]) {
+      for (const status of [408, 429, 503]) {
+        for (const maxReconnects of [0, 1, 2]) {
+          let calls = 0;
+          const errors: Error[] = [];
+          globalThis.fetch = mockFetch(async () => {
+            const attempt = ++calls;
+            return Response.json(
+              {
+                error: { code: `CODE_${attempt}`, message: `error ${attempt}` },
+              },
+              { status: attempt <= maxReconnects ? 500 : status },
+            );
+          });
+          await new Promise<void>((resolve) => {
+            subscribe(
+              "id",
+              () => expect.unreachable(),
+              resolve,
+              (err) => errors.push(err),
+              { maxReconnects, baseDelayMs: 0 },
+            );
+          });
+          expect(calls).toBe(maxReconnects + 1);
+          expect(errors).toHaveLength(1);
+          expect(errors[0]).toBeInstanceOf(ApiError);
+          expect(errors[0]).toMatchObject({
+            status,
+            code: `CODE_${calls}`,
+            message: `error ${calls}`,
+          });
+        }
+      }
+    }
+  });
+
+  test.each(["", "secret-token"])(
+    "subscribeRunEvents handles structured error once with token %s",
+    async (token) => {
+      setGlobalStorage("sessionStorage", createMemoryStorage());
+      setToken(token);
+
+      const encoder = new TextEncoder();
+      let fetchCount = 0;
+      globalThis.fetch = mockFetch(async () => {
+        fetchCount += 1;
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode(
+                'event: error\ndata: {"code":"RUN_NOT_FOUND","message":"Run r404 not found"}\n\n',
+              ),
+            );
+            controller.close();
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      });
+
+      const events: RunEvent[] = [];
+      const errors: Error[] = [];
+      let closed = false;
+
+      await new Promise<void>((resolve) => {
+        subscribeRunEvents(
+          "r404",
+          (ev) => events.push(ev),
+          () => {
+            closed = true;
+            resolve();
+          },
+          (err) => errors.push(err),
+          { maxReconnects: 3, baseDelayMs: 5 },
+        );
+      });
+
+      expect(fetchCount).toBe(1);
+      expect(closed).toBe(true);
+      expect(events).toHaveLength(0);
+      expect(errors).toHaveLength(1);
+      expect(errors[0]).toBeInstanceOf(ApiError);
+      expect((errors[0] as ApiError).code).toBe("RUN_NOT_FOUND");
+      expect((errors[0] as ApiError).status).toBe(404);
+    },
+  );
+
+  test("subscribeRunEvents tracks Last-Event-ID and reconnects on transient drop", async () => {
     setGlobalStorage("sessionStorage", createMemoryStorage());
     setToken("secret-token");
 
@@ -388,7 +640,7 @@ describe("SSE parsing & subscribeRunEvents", () => {
     expect(errors).toHaveLength(0);
   });
 
-  test("subscribeRunEvents token branch does not retry permanent 401 and stops cleanly on unsubscribe", async () => {
+  test("subscribeRunEvents does not retry permanent 401 and stops cleanly on unsubscribe", async () => {
     setGlobalStorage("sessionStorage", createMemoryStorage());
     setToken("bad-token");
 
@@ -458,98 +710,6 @@ describe("SSE parsing & subscribeRunEvents", () => {
     expect(aborted).toBe(true);
     expect(unsubErrors).toBe(0);
     expect(unsubCloses).toBe(0);
-  });
-
-  test("subscribeRunEvents EventSource branch handles structured server error frames", () => {
-    setGlobalStorage("sessionStorage", createMemoryStorage());
-    setToken("");
-
-    type Listener = (ev: Event | MessageEvent) => void;
-    const created: FakeEventSource[] = [];
-
-    class FakeEventSource {
-      static readonly CONNECTING = 0;
-      static readonly OPEN = 1;
-      static readonly CLOSED = 2;
-
-      readonly CONNECTING = 0;
-      readonly OPEN = 1;
-      readonly CLOSED = 2;
-      readyState = 1;
-      closed = false;
-      listeners = new Map<string, Listener[]>();
-      url: string;
-
-      constructor(url: string) {
-        this.url = url;
-        created.push(this);
-      }
-
-      addEventListener(type: string, fn: Listener) {
-        const list = this.listeners.get(type) ?? [];
-        list.push(fn);
-        this.listeners.set(type, list);
-      }
-
-      emit(type: string, ev: Event | MessageEvent) {
-        for (const fn of this.listeners.get(type) ?? []) {
-          fn(ev);
-        }
-      }
-
-      close() {
-        this.closed = true;
-        this.readyState = FakeEventSource.CLOSED;
-      }
-    }
-
-    Object.defineProperty(globalThis, "EventSource", {
-      value: FakeEventSource,
-      configurable: true,
-      writable: true,
-    });
-
-    const events: RunEvent[] = [];
-    const errors: Error[] = [];
-    let closedCount = 0;
-
-    subscribeRunEvents(
-      "r-missing",
-      (ev) => events.push(ev),
-      () => {
-        closedCount += 1;
-      },
-      (err) => errors.push(err),
-    );
-
-    const instance = created[0];
-    expect(instance).toBeDefined();
-
-    // Transient transport error while CONNECTING should NOT close
-    instance!.readyState = FakeEventSource.CONNECTING;
-    instance!.emit("error", new Event("error"));
-    expect(instance!.closed).toBe(false);
-    expect(closedCount).toBe(0);
-    expect(errors).toHaveLength(0);
-
-    // Structured server `event: error` frame MUST trigger onError and close
-    instance!.readyState = FakeEventSource.OPEN;
-    instance!.emit(
-      "error",
-      new MessageEvent("error", {
-        data: JSON.stringify({
-          code: "RUN_NOT_FOUND",
-          message: "Run r-missing not found",
-        }),
-      }),
-    );
-
-    expect(instance!.closed).toBe(true);
-    expect(closedCount).toBe(1);
-    expect(events).toHaveLength(0);
-    expect(errors).toHaveLength(1);
-    expect(errors[0]).toBeInstanceOf(ApiError);
-    expect((errors[0] as ApiError).code).toBe("RUN_NOT_FOUND");
   });
 });
 
@@ -622,6 +782,19 @@ describe("i18n locale detection & formatters", () => {
 
   test("formatDateTime formats valid ISO strings and falls back gracefully on invalid input", () => {
     const iso = "2026-05-15T08:30:00.000Z";
+    for (const locale of ["zh", "en"] as const) {
+      for (const stamp of [
+        iso,
+        "2024-02-29T23:59:59Z",
+        "2025-12-31T00:00:00Z",
+      ]) {
+        expect(formatDateTime(stamp, locale, "date")).toBe(
+          new Date(stamp).toLocaleDateString(
+            locale === "zh" ? "zh-CN" : "en-US",
+          ),
+        );
+      }
+    }
     expect(formatDateTime(iso, "zh").length).toBeGreaterThan(0);
     expect(formatDateTime(iso, "en").length).toBeGreaterThan(0);
     expect(formatDateTime("not-a-date", "en")).toBe("not-a-date");
@@ -811,7 +984,7 @@ describe("toneForStatus, CONTEXT_DEPTHS, utils & router", () => {
     );
   });
 
-  test("classifyModelFamily, getMetricTermMeta, classifyRunFilterBucket, and formatFriendlyCaseTitle work cleanly", () => {
+  test("classifyModelFamily, getMetricTermMeta, classifyRunOutcome, and formatFriendlyCaseTitle work cleanly", () => {
     expect(classifyModelFamily("claude-opus-4-6")).toBe("Claude");
     expect(classifyModelFamily("gpt-5.4")).toBe("GPT / OpenAI");
     expect(classifyModelFamily("o3-mini")).toBe("GPT / OpenAI");
@@ -842,6 +1015,7 @@ describe("toneForStatus, CONTEXT_DEPTHS, utils & router", () => {
 
     const baseRun = {
       id: "r1",
+      gatePassed: true,
       createdAt: "2026-01-01T00:00:00Z",
       targetName: "demo",
       models: ["gpt-5"],
@@ -864,11 +1038,27 @@ describe("toneForStatus, CONTEXT_DEPTHS, utils & router", () => {
         safetyAlignment: { score: 0, passedCount: 0, testedCount: 0 },
       },
     };
-    expect(classifyRunFilterBucket(baseRun)).toBe("passed");
-    expect(classifyRunFilterBucket({ ...baseRun, caseFailed: 1 })).toBe(
-      "issue",
-    );
-    expect(classifyRunFilterBucket({ ...baseRun, status: "cancelled" })).toBe(
+    for (const status of RunStatusSchema.options) {
+      for (const gatePassed of [true, false]) {
+        for (const caseFailed of [0, 1]) {
+          const bucket = classifyRunOutcome({
+            ...baseRun,
+            status,
+            gatePassed,
+            caseFailed,
+          });
+          expect(bucket === "passed").toBe(
+            status === "completed" && gatePassed && !caseFailed,
+          );
+          expect(bucket === "active").toBe(
+            status === "running" || status === "pending",
+          );
+        }
+      }
+    }
+    expect(classifyRunOutcome(baseRun)).toBe("passed");
+    expect(classifyRunOutcome({ ...baseRun, caseFailed: 1 })).toBe("issue");
+    expect(classifyRunOutcome({ ...baseRun, status: "cancelled" })).toBe(
       "cancelled",
     );
 
@@ -913,4 +1103,127 @@ describe("toneForStatus, CONTEXT_DEPTHS, utils & router", () => {
     expect(budgetPres.category).toBe("budget");
     expect(budgetPres.budgetPct).toBeCloseTo(0.374, 2);
   });
+});
+
+test("calibration resumes from a fresh snapshot after truncated EOF, accepts all SSE line endings and stops once", async () => {
+  for (const nl of ["\n", "\r\n", "\r"]) {
+    const seen: string[] = [],
+      attempts: (string | null)[] = [];
+    const frame = (type: string, status: string) =>
+      [
+        "event: " + type,
+        "data: " +
+          JSON.stringify({
+            type,
+            job: { id: "cal_1", status, modelId: "模型🌍" },
+          }),
+        "",
+        "",
+      ].join(nl);
+    globalThis.fetch = mockFetch(async (_url, init) => {
+      attempts.push(new Headers(init?.headers).get("last-event-id"));
+      const data =
+        attempts.length === 1
+          ? frame("snapshot", "running") +
+            frame("cancelled", "cancelled").slice(0, -nl.length)
+          : frame("snapshot", "completed") +
+            frame("completed", "completed") +
+            frame("error", "failed");
+      return new Response(
+        new ReadableStream({
+          start(controller) {
+            for (const byte of new TextEncoder().encode(data))
+              controller.enqueue(Uint8Array.of(byte));
+            controller.close();
+          },
+        }),
+      );
+    });
+    await new Promise<void>((resolve, reject) =>
+      api.subscribeCalibrationJob(
+        "cal_1",
+        (ev) => seen.push(ev.type + " " + ev.job.modelId),
+        resolve,
+        reject,
+        { baseDelayMs: 0, maxReconnects: 1 },
+      ),
+    );
+    expect(attempts).toEqual([null, null]);
+    expect(seen).toEqual([
+      "snapshot 模型🌍",
+      "snapshot 模型🌍",
+      "completed 模型🌍",
+    ]);
+  }
+});
+
+test("calibration retries reset only when completedProbes exceeds every previous count", async () => {
+  for (const type of ["snapshot", "progress"]) {
+    for (const maxReconnects of [1, 2, 3]) {
+      const requests: (string | null)[] = [];
+      const errors: Error[] = [];
+      // Each group advances on its last available retry. The last group
+      // replays the same count (or an older count) until retries run out.
+      const limit = 1 + 3 * maxReconnects;
+      globalThis.fetch = mockFetch(async (_url, init) => {
+        const i = requests.length;
+        requests.push(new Headers(init?.headers).get("last-event-id"));
+        if (i >= limit)
+          return new Response("Too many attempts", { status: 400 });
+        const peak = 1 + Math.min(2, Math.floor(i / maxReconnects));
+        const count = i % maxReconnects === 1 ? peak - 1 : peak;
+        const job = {
+          id: "cal_1",
+          status: "running",
+          completedProbes: count,
+          durationMs: 100 * i,
+        };
+        return new Response(
+          `id: 1\nevent: ${type}\ndata: ${JSON.stringify({ type, job })}\n\n`,
+        );
+      });
+      await new Promise<void>((resolve) => {
+        api.subscribeCalibrationJob(
+          "cal_1",
+          () => {},
+          resolve,
+          (err) => errors.push(err),
+          { maxReconnects, baseDelayMs: 0 },
+        );
+      });
+      expect(requests).toEqual(Array(limit).fill(null));
+      expect(errors).toHaveLength(1);
+      expect(errors[0]?.message).toContain("ended before completion");
+    }
+  }
+});
+
+test("missing calibration jobs terminate immediately with 404 over HTTP or SSE", async () => {
+  for (const transport of ["http", "sse"]) {
+    let calls = 0;
+    const errors: Error[] = [];
+    globalThis.fetch = mockFetch(async () => {
+      calls++;
+      const error = { code: "CALIBRATION_NOT_FOUND", message: "Job missing" };
+      return transport === "http"
+        ? Response.json({ error }, { status: 404 })
+        : new Response(`event: error\ndata: ${JSON.stringify(error)}\n\n`);
+    });
+    await new Promise<void>((resolve) => {
+      api.subscribeCalibrationJob(
+        "cal_1",
+        () => expect.unreachable(),
+        resolve,
+        (err) => errors.push(err),
+        { maxReconnects: 3, baseDelayMs: 0 },
+      );
+    });
+    expect(calls).toBe(1);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toBeInstanceOf(ApiError);
+    expect(errors[0]).toMatchObject({
+      status: 404,
+      code: "CALIBRATION_NOT_FOUND",
+    });
+  }
 });

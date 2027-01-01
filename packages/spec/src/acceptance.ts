@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { ConcurrencySchema, DEFAULT_CONCURRENCY } from "./concurrency.ts";
 import {
   CURSOR_PROTOCOL,
   CursorTemplateSchema,
@@ -7,7 +8,7 @@ import {
   type CursorDriver,
 } from "./protocols.ts";
 import { TargetCreateInputSchema } from "./target.ts";
-import { RunStatusSchema } from "./run.ts";
+import { RunRequestSchema, RunStatusSchema } from "./run.ts";
 import { EvaluationVerdictSchema } from "./test-sets.ts";
 
 const CURSOR_DRIVERS = Object.keys(CURSOR_PROTOCOL) as [
@@ -26,7 +27,10 @@ export const ChannelCheckLevelSchema = z.enum([
 export type ChannelCheckLevel = z.infer<typeof ChannelCheckLevelSchema>;
 
 export const ConnectionSchema = z.union([
-  z.strictObject({ targetName: TargetCreateInputSchema.shape.name }),
+  z.strictObject({
+    targetName: TargetCreateInputSchema.shape.name,
+    expectedTarget: RunRequestSchema.shape.expectedTarget,
+  }),
   z.strictObject({ baseUrl: HttpUrlSchema, apiKey: z.string().trim().min(1) }),
 ]);
 export type ChannelConnection = z.infer<typeof ConnectionSchema>;
@@ -48,10 +52,12 @@ export const ChannelCheckSchema = z
       .default(["cursor-chain"]),
     steps: z.number().int().min(1).max(100),
     rounds: z.number().int().min(1).max(10),
+    concurrency: ConcurrencySchema.default(DEFAULT_CONCURRENCY),
     maxUsd: z.number().min(0.01).max(1000),
     includePromptCache: z.boolean().optional(),
-    testSetId: z.string().trim().min(1).max(64).optional(),
-    testSetName: z.string().trim().min(1).max(64).optional(),
+    testSetId: RunRequestSchema.shape.testSetId,
+    testSetName: RunRequestSchema.shape.testSetName,
+    expectedTestSet: RunRequestSchema.shape.expectedTestSet,
   })
   .superRefine((v, ctx) => {
     const problem = (message: string) =>
@@ -66,6 +72,8 @@ export const ChannelCheckSchema = z
     )
       problem("Duplicate channel, protocol, model or agent");
     const hasCustomTestSet = Boolean(v.testSetId || v.testSetName);
+    if (v.expectedTestSet && !hasCustomTestSet)
+      problem("A playbook revision requires a saved test set");
     if (
       !hasCustomTestSet &&
       (v.level === "agent" ? !v.agents.length : !v.protocols.length)

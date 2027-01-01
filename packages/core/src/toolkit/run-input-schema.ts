@@ -12,7 +12,7 @@ import {
   SuiteIdSchema,
   ThinkingEffortSchema,
   TraceModeSchema,
-  type RunPlanInput,
+  type RunRequest,
 } from "@llmcheck/spec";
 import { splitCsv } from "./shared.ts";
 
@@ -119,14 +119,14 @@ export const runInputSchema = z.object({
     .describe("Quality gate maximum P95 TTFT in ms"),
 });
 
-export function toRunPlanInput(
+export function toRunRequest(
   input: z.output<typeof runInputSchema>,
-): RunPlanInput {
+): RunRequest {
   const models = splitCsv<string>(input.models) ?? [];
-  const protocols = (splitCsv<string>(input.protocols) ?? ["openai-chat"]).map(
-    (p) => ProtocolIdSchema.parse(p),
+  const protocols = splitCsv<string>(input.protocols)?.map((p) =>
+    ProtocolIdSchema.parse(p),
   );
-  const drivers = (splitCsv<string>(input.drivers) ?? ["raw"]).map((d) =>
+  const drivers = splitCsv<string>(input.drivers)?.map((d) =>
     DriverIdSchema.parse(d),
   );
   const suites = splitCsv<string>(input.suites)?.map((s) =>
@@ -146,22 +146,22 @@ export function toRunPlanInput(
     apiKey: input.apiKey,
     models,
     protocols,
-    crossProtocolMatrix: Boolean(input.crossProtocol),
+    crossProtocolMatrix: input.crossProtocol,
     drivers,
     preset: input.preset ?? "standard",
-    rubric: input.rubric ?? "relay-production",
-    traceMode: input.traceMode ?? "compact",
-    flakeRetries: input.flakeRetries ?? 0,
+    rubric: input.rubric,
+    traceMode: input.traceMode,
+    flakeRetries: input.flakeRetries,
     embeddingModel: input.embeddingModel,
     suites,
     scenarios: input.scenarios,
-    concurrency: input.concurrency ?? 3,
+    concurrency: input.concurrency,
     budget:
       input.maxBudgetUsd !== undefined ||
       input.maxTokens !== undefined ||
       !input.testSet
         ? {
-            maxUsd: input.maxBudgetUsd ?? 1.0,
+            maxUsd: input.maxBudgetUsd,
             ...(input.maxTokens !== undefined
               ? { maxTokens: input.maxTokens }
               : {}),
@@ -174,11 +174,13 @@ export function toRunPlanInput(
     thinking:
       input.thinkingEffort || input.thinkingBudget
         ? {
-            enabled: input.thinkingEffort !== "none",
-            lowEffort: "low",
-            highEffort: input.thinkingEffort ?? "high",
-            budgetTokens: input.thinkingBudget ?? 2048,
-            verifyTamperedSignature: true,
+            ...(input.thinkingEffort
+              ? {
+                  enabled: input.thinkingEffort !== "none",
+                  highEffort: input.thinkingEffort,
+                }
+              : {}),
+            budgetTokens: input.thinkingBudget,
           }
         : undefined,
     longTask:

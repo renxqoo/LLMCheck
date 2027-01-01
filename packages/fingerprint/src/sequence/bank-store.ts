@@ -61,7 +61,7 @@ export function sanitizeSlug(modelId: string): string {
   );
 }
 
-export function isValidBankObject(obj: unknown): obj is SequenceDetectorBank {
+function isValidBankObject(obj: unknown): obj is SequenceDetectorBank {
   if (!obj || typeof obj !== "object") return false;
   const b = obj as Record<string, unknown>;
   return (
@@ -195,17 +195,17 @@ export function writeSharedV2CacheAtomic(
   cachedSharedV2 = null;
 }
 
-export function readLegacyBankFile(
-  filePath: string,
+export function readCompiledCustomBank(
+  bankDir: string,
 ): SequenceDetectorBank | null {
-  if (!existsSync(filePath)) return null;
+  const path = join(bankDir, "compiled-custom-bank.json");
+  if (!existsSync(path)) return null;
   try {
-    const rawBytes = readFileSync(filePath);
-    const decoded = filePath.endsWith(".gz")
-      ? new TextDecoder().decode(Bun.gunzipSync(rawBytes))
-      : rawBytes.toString("utf8");
-    const parsed = JSON.parse(decoded) as unknown;
-    return isValidBankObject(parsed) ? parsed : null;
+    const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
+    return isValidBankObject(parsed) &&
+      parsed.models.some((m) => m.source === "custom-enrolled")
+      ? parsed
+      : null;
   } catch {
     return null;
   }

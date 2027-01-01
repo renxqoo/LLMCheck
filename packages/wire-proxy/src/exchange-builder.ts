@@ -1,3 +1,4 @@
+import { isProtocolError } from "@llmcheck/spec";
 import type {
   ProtocolId,
   TraceMode,
@@ -26,6 +27,8 @@ const COMPACT_USAGE_NUMERIC_KEYS = new Set([
   "promptTokenCount",
   "candidatesTokenCount",
   "thoughtsTokenCount",
+  "toolUsePromptTokenCount",
+  "thinking_tokens",
   "cachedContentTokenCount",
   "totalTokenCount",
 ]);
@@ -106,13 +109,25 @@ export function extractCompactUsageJson(
     readonly redact?: (raw: string) => string;
   },
 ): string | null {
-  let body: unknown;
+  return compactUsage(parseObject(text), maxChars, options);
+}
+
+function parseObject(text: string) {
   try {
-    body = JSON.parse(text);
+    return asPlainObject(JSON.parse(text));
   } catch {
-    return null;
+    return undefined;
   }
-  const record = asPlainObject(body);
+}
+
+function compactUsage(
+  record: Record<string, unknown> | undefined,
+  maxChars: number,
+  options?: {
+    readonly includeType?: boolean;
+    readonly redact?: (raw: string) => string;
+  },
+): string | null {
   if (!record) return null;
 
   const typeField =
@@ -218,16 +233,20 @@ export function responsePreview(
   bytes: Uint8Array,
   knownSecrets: readonly string[],
   traceMode: TraceMode,
-): { preview: string; truncated: boolean } {
+): { preview: string; truncated: boolean; hasProtocolError: boolean } {
   const text = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
-  const result = redactAndSlice(text, knownSecrets, traceMode);
+  const body = parseObject(text);
+  const result = {
+    ...redactAndSlice(text, knownSecrets, traceMode),
+    hasProtocolError: isProtocolError(body),
+  };
   if (!result.truncated) return result;
   const limit = traceMode === "full" ? FULL_TRACE_MAX_CHARS : MAX_PREVIEW_CHARS;
-  const compact = extractCompactUsageJson(text, limit, {
+  const compact = compactUsage(body, limit, {
     redact: (raw) => redactSecretsInText(raw, knownSecrets),
   });
   if (compact !== null) {
-    return { preview: compact, truncated: true };
+    return { ...result, preview: compact };
   }
   return result;
 }
@@ -293,6 +312,7 @@ export interface BuildWireExchangeInput {
   readonly timings: WireExchangeTimingInput;
   readonly sseStats?: WireSseStats;
   readonly sseFrames?: WireSseFrame[];
+  readonly hasProtocolError?: boolean;
   readonly error?: string;
 }
 
@@ -344,6 +364,7 @@ export function buildWireExchange(input: BuildWireExchangeInput): WireExchange {
     timings: buildWireTimings(input.timings),
     sseStats: input.sseStats,
     sseFrames: input.sseFrames ?? [],
+    ...(input.hasProtocolError ? { hasProtocolError: true } : {}),
     error: input.error,
     createdAt: new Date().toISOString(),
   };

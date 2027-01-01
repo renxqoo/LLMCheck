@@ -11,7 +11,7 @@ import {
   parseRateLimitHeaders,
   type NormalizedResponse,
 } from "@llmcheck/protocols";
-import { sendRaw } from "./helpers/raw-client.ts";
+import { probeSignal, sendRaw } from "./helpers/raw-client.ts";
 import {
   deriveStatusFromAssertions,
   type SuiteCaseDefinition,
@@ -163,7 +163,7 @@ export function buildNegativeSuiteCases(params: {
           apiKey: ctx.apiKey,
           protocol: ctx.protocol,
           authScheme: ctx.authScheme,
-          signal: ctx.signal,
+          signal: probeSignal(ctx),
         });
 
         const advertised = res.modelIds.some((id) =>

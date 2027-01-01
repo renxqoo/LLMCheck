@@ -3,6 +3,8 @@ import {
   DiscoverySchema,
   LLMCheckError,
   TargetCreateInputSchema,
+  TargetUpdateInputSchema,
+  type TargetUpdateInput,
   type TargetCreateInput,
   type TargetRecord,
   type TargetSummary,
@@ -21,7 +23,7 @@ const MODEL_DISCOVERY_TIMEOUT_MS = 15_000;
 export interface TargetServiceOptions {
   readonly store: Pick<
     RelayStore,
-    "upsertTarget" | "listTargets" | "deleteTarget"
+    "upsertTarget" | "updateTarget" | "listTargets" | "deleteTarget"
   >;
   readonly proxySession: ProxySessionManager;
   readonly allowEnvRefs: boolean;
@@ -56,14 +58,27 @@ export class TargetService {
     opts?: { allowEnvRefs?: boolean },
   ): TargetSummary {
     const parsed = TargetCreateInputSchema.parse(input);
-    const allowEnv = opts?.allowEnvRefs ?? this.allowEnvRefs;
-    if (parsed.apiKeyRef.trim().startsWith("env:") && !allowEnv) {
+    this.checkKey(parsed.apiKeyRef, opts?.allowEnvRefs);
+    return toTargetSummary(this.store.upsertTarget(parsed));
+  }
+
+  updateTarget(
+    id: string,
+    patch: TargetUpdateInput,
+    opts?: { allowEnvRefs?: boolean },
+  ): TargetSummary {
+    const parsed = TargetUpdateInputSchema.parse(patch);
+    this.checkKey(parsed.apiKeyRef, opts?.allowEnvRefs);
+    return toTargetSummary(this.store.updateTarget(id, parsed));
+  }
+
+  private checkKey(key?: string, allowEnv = this.allowEnvRefs) {
+    if (key?.startsWith("env:") && !allowEnv) {
       throw new LLMCheckError(
         "VALIDATION_ERROR",
         "env:* API key references are disabled on remote endpoints; pass the raw key (stored AES-256-GCM encrypted) or configure the target locally",
       );
     }
-    return toTargetSummary(this.store.upsertTarget(parsed));
   }
 
   listTargets(): TargetSummary[] {

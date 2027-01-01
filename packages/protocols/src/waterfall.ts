@@ -1,5 +1,4 @@
 import type {
-  LatencyDistribution,
   LatencyWaterfall,
   ProtocolId,
   UsageMetrics,
@@ -7,7 +6,10 @@ import type {
 } from "@llmcheck/spec";
 import { getProtocolAdapter } from "./adapters/registry.ts";
 import { parseJsonObject } from "./json.ts";
-import { effectiveOutputTokens } from "./usage/accounting.ts";
+import {
+  effectiveOutputTokens,
+  effectiveInputTokens,
+} from "./usage/accounting.ts";
 
 function round2(v: number): number {
   return Math.round(v * 100) / 100;
@@ -188,19 +190,14 @@ export function computeLatencyWaterfall(params: {
     Math.min(totalMs, Math.max(0.01, rawDecodeDurationMs)),
   );
 
-  const outTokens = effectiveOutputTokens(params.usage);
+  const outTokens = effectiveOutputTokens(params.usage, params.protocol);
   const reasoningTokens =
     typeof params.usage.reasoningTokens === "number" &&
     Number.isFinite(params.usage.reasoningTokens) &&
     params.usage.reasoningTokens > 0
       ? params.usage.reasoningTokens
       : 0;
-  const inTokens =
-    typeof params.usage.inputTokens === "number" &&
-    Number.isFinite(params.usage.inputTokens) &&
-    params.usage.inputTokens > 0
-      ? params.usage.inputTokens
-      : 0;
+  const inTokens = effectiveInputTokens(params.usage, params.protocol);
 
   // When thinking duration is separated from decode duration, use visible output tokens for decode TPS
   const visibleDecodeTokens =
@@ -279,36 +276,5 @@ export function computeLatencyWaterfall(params: {
     frameCount,
     avgCharsPerFrame,
     fakeStreamingDetected,
-  };
-}
-
-export function computeLatencyDistribution(
-  samples: readonly number[],
-): LatencyDistribution {
-  const clean = samples
-    .filter((v) => Number.isFinite(v) && v >= 0)
-    .sort((a, b) => a - b);
-  if (clean.length === 0) return { count: 0 };
-
-  const pct = (p: number) => {
-    const idx = Math.min(
-      clean.length - 1,
-      Math.max(0, Math.ceil((p / 100) * clean.length) - 1),
-    );
-    return round2(clean[idx]!);
-  };
-  const avg = clean.reduce((s, v) => s + v, 0) / clean.length;
-  const variance = clean.reduce((s, v) => s + (v - avg) ** 2, 0) / clean.length;
-
-  return {
-    count: clean.length,
-    minMs: round2(clean[0]!),
-    avgMs: round2(avg),
-    p50Ms: pct(50),
-    p90Ms: pct(90),
-    p95Ms: pct(95),
-    p99Ms: pct(99),
-    maxMs: round2(clean[clean.length - 1]!),
-    stddevMs: round2(Math.sqrt(variance)),
   };
 }

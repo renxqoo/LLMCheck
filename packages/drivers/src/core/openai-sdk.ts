@@ -1,9 +1,5 @@
 import OpenAI from "openai";
-import {
-  DRIVER_SUPPORTED_PROTOCOLS,
-  type AuthScheme,
-  type ProtocolId,
-} from "@llmcheck/spec";
+import { DRIVER_SUPPORTED_PROTOCOLS, type ProtocolId } from "@llmcheck/spec";
 import {
   buildOpenAiChatRequest,
   buildOpenAiResponsesRequest,
@@ -18,7 +14,8 @@ import type {
   ExecutionDriver,
   ImagePrompt,
 } from "../types.ts";
-import { readSdkEvents, sdkErrorResponse } from "./sdk-stream.ts";
+import { sdkAuthOptions, withSdkRequest } from "./sdk-request.ts";
+import { readSdkEvents } from "./sdk-stream.ts";
 
 function normalizeOpenAiBaseUrl(proxyBaseUrl: string): string {
   const clean = proxyBaseUrl.replace(/\/+$/, "");
@@ -49,19 +46,12 @@ export class OpenAiSdkDriver implements ExecutionDriver {
 
   private createClient(
     ctx: DriverExecutionContext,
-    authScheme: AuthScheme | undefined,
     timeoutMs?: number,
   ): OpenAI {
-    const defaultHeaders: Record<string, string | null> | undefined =
-      authScheme === "api-key"
-        ? { "api-key": ctx.apiKey, authorization: null }
-        : authScheme === "x-api-key"
-          ? { "x-api-key": ctx.apiKey, authorization: null }
-          : undefined;
     return new OpenAI({
       apiKey: ctx.apiKey,
       baseURL: normalizeOpenAiBaseUrl(ctx.proxyBaseUrl),
-      defaultHeaders,
+      ...sdkAuthOptions(ctx),
       maxRetries: 0,
       ...(timeoutMs !== undefined ? { timeout: timeoutMs } : {}),
     });
@@ -78,7 +68,7 @@ export class OpenAiSdkDriver implements ExecutionDriver {
   }
 
   async generateImage(ctx: DriverExecutionContext, params: ImagePrompt) {
-    const client = this.createClient(ctx, ctx.authScheme, params.timeoutMs);
+    const client = this.createClient(ctx, params.timeoutMs);
     try {
       const { data, response } = await client.images
         .generate(
@@ -115,60 +105,15 @@ export class OpenAiSdkDriver implements ExecutionDriver {
     }
   }
 
-  async executePrompt(
-    ctx: DriverExecutionContext,
+  executePrompt(
+    context: DriverExecutionContext,
     req: NormalizedRequest,
   ): Promise<NormalizedResponse> {
-    const authScheme = req.authScheme ?? ctx.authScheme;
-    const client = this.createClient(ctx, authScheme);
-    const startedAt = performance.now();
-
-    if (ctx.protocol === "openai-responses") {
-      let opened = false;
-      try {
-        const { body } = buildOpenAiResponsesRequest(
-          ctx.proxyBaseUrl,
-          ctx.apiKey,
-          req,
-        );
-        const params =
-          body as unknown as OpenAI.Responses.ResponseCreateParamsNonStreaming;
-        const options = { signal: ctx.signal, headers: req.headers };
-        if (body.stream) {
-          const events = await client.responses.create(
-            { ...params, stream: true },
-            options,
-          );
-          opened = true;
-          return await readSdkEvents(events, ctx, startedAt);
-        }
-        const resp = await client.responses.create(params, options);
-        return parseOpenAiResponsesJson(
-          200,
-          JSON.stringify(resp),
-          {},
-          { totalMs: performance.now() - startedAt },
-        );
-      } catch (err) {
-        if (!opened && !ctx.signal.aborted && canRecoverHistory(err, req)) {
-          const retry = await this.executePrompt(ctx, {
-            ...req,
-            previousResponseId: undefined,
-            previousResponseHistory: undefined,
-            messages: [...(req.previousResponseHistory ?? []), ...req.messages],
-          });
-          return { ...retry, totalMs: performance.now() - startedAt };
-        }
-        return sdkErrorResponse(
-          ctx.protocol,
-          err,
-          performance.now() - startedAt,
-          ctx.signal.aborted,
-        );
+    return withSdkRequest(context, req, async (ctx, startedAt) => {
+      const client = this.createClient(ctx);
+      if (ctx.protocol === "openai-responses") {
+        return this.executeResponses(client, ctx, req, startedAt);
       }
-    }
-
-    try {
       const { body } = buildOpenAiChatRequest(
         ctx.proxyBaseUrl,
         ctx.apiKey,
@@ -182,7 +127,7 @@ export class OpenAiSdkDriver implements ExecutionDriver {
           { ...params, stream: true },
           options,
         );
-        return await readSdkEvents(events, ctx, startedAt);
+        return readSdkEvents(events, ctx, startedAt);
       }
       const completion = await client.chat.completions.create(params, options);
       return parseOpenAiChatJson(
@@ -191,13 +136,53 @@ export class OpenAiSdkDriver implements ExecutionDriver {
         {},
         { totalMs: performance.now() - startedAt },
       );
+    });
+  }
+
+  private async executeResponses(
+    client: OpenAI,
+    ctx: DriverExecutionContext,
+    req: NormalizedRequest,
+    startedAt: number,
+  ): Promise<NormalizedResponse> {
+    const { body } = buildOpenAiResponsesRequest(
+      ctx.proxyBaseUrl,
+      ctx.apiKey,
+      req,
+    );
+    const params =
+      body as unknown as OpenAI.Responses.ResponseCreateParamsNonStreaming;
+    const options = { signal: ctx.signal, headers: req.headers };
+    let events;
+    try {
+      if (!body.stream) {
+        const resp = await client.responses.create(params, options);
+        return parseOpenAiResponsesJson(
+          200,
+          JSON.stringify(resp),
+          {},
+          { totalMs: performance.now() - startedAt },
+        );
+      }
+      events = await client.responses.create(
+        { ...params, stream: true },
+        options,
+      );
     } catch (err) {
-      return sdkErrorResponse(
-        "openai-chat",
-        err,
-        performance.now() - startedAt,
-        ctx.signal.aborted,
+      if (ctx.signal.aborted || !canRecoverHistory(err, req)) throw err;
+      return this.executeResponses(
+        client,
+        ctx,
+        {
+          ...req,
+          previousResponseId: undefined,
+          previousResponseHistory: undefined,
+          messages: [...(req.previousResponseHistory ?? []), ...req.messages],
+        },
+        startedAt,
       );
     }
+    // Once a stream is open, even a matching API error must never replay it.
+    return readSdkEvents(events, ctx, startedAt);
   }
 }

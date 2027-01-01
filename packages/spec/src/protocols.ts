@@ -41,6 +41,15 @@ export const DRIVER_SUPPORTED_PROTOCOLS: Record<
   "codebuddy-sdk": ["openai-chat"],
 };
 
+export function isScenarioDriver(id: DriverId) {
+  return (
+    id === "raw" ||
+    id === "openai-sdk" ||
+    id === "anthropic-sdk" ||
+    id === "gemini-sdk"
+  );
+}
+
 export const CURSOR_PROTOCOL = {
   "codex-sdk": "openai-responses",
   "claude-agent-sdk": "anthropic-messages",
@@ -162,11 +171,23 @@ export const RubricProfileIdSchema = z.enum([
 ]);
 export type RubricProfileId = z.infer<typeof RubricProfileIdSchema>;
 
-const ADAPTIVE_THINKING_RE =
-  /^claude-(?:opus|sonnet|haiku|fable)-(?:5(?:[.-]\d)?|[6-9][.-]\d)(?:$|-|:)/i;
+export const RESPONSES_MIN_OUTPUT_TOKENS = 16;
 
-const NO_SAMPLING_TEMPERATURE_RE =
-  /^claude-(?:(?:opus|sonnet|haiku|fable)-(?:5(?:[.-]\d)?|[6-9][.-]\d)|opus-4[.-]7)(?:$|-|:)/i;
+// https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools
+const NO_FORCED_TOOL_RE =
+  /^claude-(?:(?:opus|sonnet)-5[.-][56]|(?:mythos|fable)-5[.-][12])(?:$|-|:)/i;
+export function supportsForcedMessagesTool(
+  model: string,
+  thinking: boolean,
+): boolean {
+  return (
+    !NO_FORCED_TOOL_RE.test(model.trim()) &&
+    (!thinking || usesAdaptiveThinking(model))
+  );
+}
+
+const ADAPTIVE_THINKING_RE =
+  /^claude-(?:opus|sonnet|haiku|fable|mythos)-(?:5(?:[.-]\d)?|[6-9][.-]\d)(?:$|-|:)/i;
 
 export function usesAdaptiveThinking(model: string): boolean {
   return ADAPTIVE_THINKING_RE.test(model.trim());
@@ -178,5 +199,8 @@ export function usesAdaptiveThinking(model: string): boolean {
  * and Claude 5.x+ adaptive-thinking models.
  */
 export function omitsSamplingTemperature(model: string): boolean {
-  return NO_SAMPLING_TEMPERATURE_RE.test(model.trim());
+  return (
+    usesAdaptiveThinking(model) ||
+    /^claude-opus-4[.-]7(?:$|-|:)/i.test(model.trim())
+  );
 }

@@ -14,3 +14,28 @@ export function toggleItem<T>(
   }
   return [...list, item];
 }
+
+export function parseCsvModels(modelsText: string): string[] {
+  return [
+    ...new Set(
+      modelsText
+        .split(/[,，\n]+/)
+        .map((s) => s.trim())
+        .filter(Boolean),
+    ),
+  ];
+}
+
+/** Toggle only the visible models, retaining manual entries and hidden selections. */
+export function toggleModelGroup(
+  selected: readonly string[],
+  visible: readonly string[],
+): string[] {
+  const current = new Set(selected);
+  const remove = visible.every((m) => current.has(m));
+  for (const model of visible) {
+    if (remove) current.delete(model);
+    else current.add(model);
+  }
+  return [...current];
+}

@@ -36,12 +36,20 @@ import type {
   LongTaskSpec,
 } from "../types.ts";
 
-interface CodeBuddySdkHandle {
-  readonly pkg: string;
-  readonly query: (
-    input: Record<string, unknown>,
-  ) => AsyncIterable<Record<string, unknown>>;
-}
+const CODEBUDDY_SDK = "@tencent-ai/agent-sdk";
+
+type CodeBuddyQuery = (input: {
+  prompt: string;
+  options: {
+    model: string;
+    cwd: string;
+    maxTurns: number;
+    abortController: AbortController;
+    env: Record<string, string>;
+    persistSession: boolean;
+    tools?: string[];
+  };
+}) => AsyncIterable<Record<string, unknown>>;
 
 /**
  * Tencent CodeBuddy / WorkBuddy Agent Driver (@tencent-ai/agent-sdk or headless CLI)
@@ -56,19 +64,11 @@ export class CodeBuddySdkDriver implements ExecutionDriver {
     private readonly loader: OptionalModuleLoader = defaultOptionalLoader,
   ) {}
 
-  private async sdk(): Promise<CodeBuddySdkHandle | null> {
-    for (const pkg of ["@tencent-ai/agent-sdk", "@tencent-ai/codebuddy-code"]) {
-      const mod = await this.loader(pkg);
-      if (typeof mod?.query === "function") {
-        return {
-          pkg,
-          query: mod.query as (
-            input: Record<string, unknown>,
-          ) => AsyncIterable<Record<string, unknown>>,
-        };
-      }
-    }
-    return null;
+  private async loadQuery(): Promise<CodeBuddyQuery | null> {
+    const sdk = await this.loader(CODEBUDDY_SDK);
+    return typeof sdk?.query === "function"
+      ? (sdk.query as CodeBuddyQuery)
+      : null;
   }
 
   private buildEnv(sandboxDir: string): Record<string, string> {
@@ -80,16 +80,16 @@ export class CodeBuddySdkDriver implements ExecutionDriver {
   }
 
   async checkAvailability(): Promise<DriverAvailability> {
-    const sdk = await this.sdk();
+    const query = await this.loadQuery();
     return {
       id: this.id,
       kind: this.kind,
-      available: !!sdk,
-      version: sdk?.pkg,
-      reason: sdk
+      available: !!query,
+      version: query ? CODEBUDDY_SDK : undefined,
+      reason: query
         ? undefined
         : "CodeBuddy prompt queries require an SDK with query()",
-      installHint: "bun add @tencent-ai/agent-sdk",
+      installHint: `bun add ${CODEBUDDY_SDK}`,
       supportedProtocols: [...this.supportedProtocols],
     };
   }
@@ -121,7 +121,7 @@ export class CodeBuddySdkDriver implements ExecutionDriver {
   }
 
   private async *events(
-    sdk: CodeBuddySdkHandle,
+    query: CodeBuddyQuery,
     ctx: DriverExecutionContext,
     cwd: string,
     prompt: string,
@@ -140,20 +140,10 @@ export class CodeBuddySdkDriver implements ExecutionDriver {
       persistSession: false,
       ...(single ? { tools: [] } : {}),
     };
-    const modern = sdk.pkg === "@tencent-ai/agent-sdk";
-    const args = modern
-      ? { prompt, options }
-      : {
-          prompt,
-          ...options,
-          signal: ctx.signal,
-          baseUrl: `${ctx.proxyBaseUrl.replace(/\/+$/, "")}/v1/chat/completions`,
-          apiKey: "lc-proxy-managed",
-        };
     let emitted = false;
     let terminal = false;
     const meter = agentMeter("CodeBuddy");
-    for await (const ev of sdk.query(args)) {
+    for await (const ev of query({ prompt, options })) {
       assertNotAborted(ctx.signal);
       const usage = meter(ev);
       if (ev.type === "result") terminal = true;
@@ -175,7 +165,7 @@ export class CodeBuddySdkDriver implements ExecutionDriver {
       yield { ...ev, text: value, usage };
     }
     assertNotAborted(ctx.signal);
-    if (modern && !terminal) {
+    if (!terminal) {
       throw new LLMCheckError(
         "UPSTREAM_ERROR",
         "CodeBuddy ended without a result",
@@ -188,11 +178,11 @@ export class CodeBuddySdkDriver implements ExecutionDriver {
     req: NormalizedRequest,
   ): Promise<NormalizedResponse> {
     assertNotAborted(ctx.signal);
-    const sdk = await this.sdk();
-    if (!sdk) {
+    const query = await this.loadQuery();
+    if (!query) {
       throw new LLMCheckError(
         "DRIVER_UNAVAILABLE",
-        "Install @tencent-ai/agent-sdk to run CodeBuddy",
+        `Install ${CODEBUDDY_SDK} to run CodeBuddy`,
       );
     }
     const started = performance.now();
@@ -203,7 +193,7 @@ export class CodeBuddySdkDriver implements ExecutionDriver {
         let text = "";
         let usage: UsageMetrics = {};
         for await (const ev of this.events(
-          sdk,
+          query,
           ctx,
           sandbox.dir,
           buildPromptText(req),
@@ -242,12 +232,14 @@ export class CodeBuddySdkDriver implements ExecutionDriver {
     task: LongTaskSpec,
   ): Promise<LongTaskResult> {
     assertNotAborted(ctx.signal);
-    const sdk = await this.sdk();
-    const bin = Bun.which("codebuddy", { PATH: process.env.PATH });
-    if (!sdk && !bin) {
+    const query = await this.loadQuery();
+    const bin = query
+      ? null
+      : Bun.which("codebuddy", { PATH: process.env.PATH });
+    if (!query && !bin) {
       throw new LLMCheckError(
         "DRIVER_UNAVAILABLE",
-        "CodeBuddy/WorkBuddy Agent SDK (@tencent-ai/agent-sdk) or `codebuddy` CLI is not installed.",
+        `CodeBuddy/WorkBuddy Agent SDK (${CODEBUDDY_SDK}) or \`codebuddy\` CLI is not installed.`,
       );
     }
 
@@ -260,11 +252,11 @@ export class CodeBuddySdkDriver implements ExecutionDriver {
       let totalUsage: UsageMetrics = {};
 
       await this.configure(ctx, sandbox, task.thinkingEnabled);
-      if (sdk) {
+      if (query) {
         await withLinkedAbortController(ctx.signal, async (abortController) => {
           let idx = 0;
           for await (const ev of this.events(
-            sdk,
+            query,
             ctx,
             sandbox.dir,
             buildTaskPrompt(task),

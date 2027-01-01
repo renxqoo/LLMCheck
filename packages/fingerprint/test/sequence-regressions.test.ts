@@ -13,8 +13,10 @@ import {
   clearActiveRuntimeCache,
   encodeSharedDetectorV2,
   generateArchetypeSequence,
+  getDetectorBankStatus,
   isTierCrossingRemainder,
   kNearestMeanSqDist,
+  loadActiveDetectorRuntime,
   matchTierSafePrefix,
   matchesClaimedModelName,
   normalizeModelSlug,
@@ -166,6 +168,10 @@ describe("@llmcheck/fingerprint sequence detector & bank sync regressions", () =
 
       expect(synced.sha256).toBe(decompressedSha);
       expect(synced.modelCount).toBe(2);
+      expect(getDetectorBankStatus(tmpDir)).toMatchObject({
+        source: "synced-open",
+        modelCount: 2,
+      });
       const bundleFetchCount = fetchedUrls.filter((u) =>
         u.endsWith("bundle.json"),
       ).length;
@@ -182,7 +188,33 @@ describe("@llmcheck/fingerprint sequence detector & bank sync regressions", () =
       expect(fetchedUrls.filter((u) => u.endsWith("bundle.json")).length).toBe(
         1,
       );
+
+      // Reject a mismatched explicit bundle without replacing the last good cache.
+      const badFetcher = (async (url: string | URL) => {
+        if (!String(url).endsWith("bundle.json")) return mockFetcher(url);
+        return Response.json({
+          ...bundle,
+          files: {
+            "shared_detector.bin": {
+              ...bundle.files?.["shared_detector.bin"],
+              sha256: "f".repeat(64),
+            },
+          },
+        });
+      }) as unknown as typeof fetch;
+      await expect(
+        syncDetectorBank({
+          manifestUrl: "https://cdn.example.com/lmfpd-data/bundle.json",
+          dataDir: tmpDir,
+          fetcher: badFetcher,
+        }),
+      ).rejects.toThrow("SHA-256 mismatch");
+      clearActiveRuntimeCache();
+      expect(loadActiveDetectorRuntime(tmpDir).sharedV2?.sha256).toBe(
+        decompressedSha,
+      );
     } finally {
+      clearActiveRuntimeCache();
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
@@ -222,6 +254,22 @@ describe("@llmcheck/fingerprint sequence detector & bank sync regressions", () =
       "reasoner",
     ]) {
       expect(MODEL_TIER_TOKENS.has(token)).toBe(true);
+      // A snapshot suffix must not hide a different tier.
+      const base = "gpt-5";
+      const tier = `${base}-${token}`;
+      for (const query of [
+        `${tier}-20260501`,
+        `${base}-preview-${token.toUpperCase()}`,
+        `${base}:preview-v2.${token}`,
+      ]) {
+        expect(matchesClaimedModelName(query, base), query).toBe(false);
+        expect(matchesClaimedModelName(base, query), query).toBe(false);
+        expect(
+          matchTierSafePrefix(query, [base], (id) => [id]),
+          query,
+        ).toBeUndefined();
+      }
+      expect(matchesClaimedModelName(`${tier}-20260501`, tier)).toBe(true);
     }
 
     expect(normalizeModelSlug("anthropic/claude-opus-5-6-20261201")).toBe(
@@ -275,6 +323,23 @@ describe("@llmcheck/fingerprint sequence detector & bank sync regressions", () =
         allowDotDelimiter: true,
       }),
     ).toBeUndefined();
+  });
+
+  test("Wilson intervals move monotonically and mirror when successes and failures are exchanged", () => {
+    for (let n = 1; n <= 32; n++) {
+      let previous: [number, number] = [0, 0];
+      for (let k = 0; k <= n; k++) {
+        const [lo, hi] = wilsonCi95(k, n);
+        const [mirrorLo, mirrorHi] = wilsonCi95(n - k, n);
+        expect(lo).toBeGreaterThanOrEqual(previous[0]);
+        expect(hi).toBeGreaterThanOrEqual(previous[1]);
+        expect(lo).toBeLessThanOrEqual(k / n);
+        expect(hi).toBeGreaterThanOrEqual(k / n);
+        expect(lo + mirrorHi).toBeCloseTo(1, 4);
+        expect(hi + mirrorLo).toBeCloseTo(1, 4);
+        previous = [lo, hi];
+      }
+    }
   });
 
   test("wilsonCi95, round4, kNearestMeanSqDist, and summarizeQuantizationAnswers match exact expected math", () => {
@@ -515,4 +580,33 @@ describe("@llmcheck/fingerprint sequence detector & bank sync regressions", () =
     expect(emptyStopCalls).toBe(2);
     expect(noRetry.probeErrors.length).toBe(2);
   });
+});
+
+test("a cancelled model observes sequence and companion rejections in any completion order",async()=>{
+  const dir=mkdtempSync(join(tmpdir(),"llmcheck-parallel-abort-"));
+  try{
+    for (const first of [0,1,2]){
+      const ac=new AbortController();
+      const gates=Array.from({length:3},()=>Promise.withResolvers<never>());
+      const started=Promise.withResolvers<void>();
+      let calls=0;
+      const result=runAdaptiveSequenceProbes({
+        protocol:"openai-chat",claimedModel:"fixture",dataDir:dir,
+        includeAbilityQuickCheck:true,signal:ac.signal,
+        send:()=>{
+          const gate=gates[calls++]!;
+          if(calls===gates.length)started.resolve();
+          return gate.promise;
+        },
+      });
+      const done=result.catch(e=>e);
+      await started.promise;
+      ac.abort();
+      gates[first]!.reject(ac.signal.reason);
+      await Bun.sleep(0);
+      for(const gate of gates)gate.reject(ac.signal.reason);
+      expect(await done).toBe(ac.signal.reason);
+      expect(calls).toBe(3);
+    }
+  }finally{rmSync(dir,{recursive:true,force:true});}
 });

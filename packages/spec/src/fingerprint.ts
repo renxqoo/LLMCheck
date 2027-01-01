@@ -1,5 +1,7 @@
 import { z } from "zod";
+import {ConcurrencySchema} from "./concurrency.ts";
 import { HttpUrlSchema, ProtocolIdSchema } from "./protocols.ts";
+import { TargetConnectionSchema } from "./target.ts";
 
 export const FingerprintVerdictLevelSchema = z.enum([
   "verified_genuine",
@@ -153,10 +155,7 @@ export const ProfileBundleSchema = z.object({
 });
 export type ProfileBundle = z.infer<typeof ProfileBundleSchema>;
 
-export const CalibrateInputSchema = z.object({
-  targetName: z.string().min(1).optional(),
-  baseUrl: HttpUrlSchema.optional(),
-  apiKey: z.string().min(1).optional(),
+export const CalibrateInputSchema = TargetConnectionSchema.safeExtend({
   protocol: ProtocolIdSchema,
   modelId: z.string().min(1),
   family: z.string().min(1),
@@ -460,32 +459,52 @@ export const DetectorBankStatusSchema = z.object({
 });
 export type DetectorBankStatus = z.infer<typeof DetectorBankStatusSchema>;
 
-export const DetectorCheckInputSchema = z.object({
-  targetName: z.string().min(1).optional(),
-  baseUrl: HttpUrlSchema.optional(),
-  apiKey: z.string().min(1).optional(),
+const DetectorCheckSettings = TargetConnectionSchema.safeExtend({
   protocol: ProtocolIdSchema.default("openai-chat"),
-  claimedModel: z.string().trim().min(1).max(128),
   sequenceProtocol: SequenceChallengeProtocolSchema.optional(),
   mode: z.enum(["standard", "precision"]).default("standard"),
   includeAbilityQuickCheck: z.boolean().default(false),
   seed: z.number().int().optional(),
 });
+export const DetectorCheckInputSchema = DetectorCheckSettings.safeExtend({
+  claimedModel: z.string().trim().min(1).max(128),
+});
 export type DetectorCheckInput = z.infer<typeof DetectorCheckInputSchema>;
+// The engine requires a resolved protocol. Detection settings can use defaults.
+export type DetectorCheckRequest = z.input<typeof DetectorCheckInputSchema> &
+  Pick<DetectorCheckInput, "protocol">;
 
-export const DetectorEnrollInputSchema = z.object({
-  targetName: z.string().min(1).optional(),
-  baseUrl: HttpUrlSchema.optional(),
-  apiKey: z.string().min(1).optional(),
+const DetectorEnrollSettings = TargetConnectionSchema.safeExtend({
   protocol: ProtocolIdSchema.default("openai-chat"),
+  samples: z.number().int().min(3).max(40).default(12),
+  sequenceProtocol: SequenceChallengeProtocolSchema.default("adaptive128-v2"),
+});
+export const DetectorEnrollInputSchema = DetectorEnrollSettings.safeExtend({
   modelId: z.string().trim().min(1).max(128),
   displayName: z.string().trim().min(1).max(128).optional(),
   family: z.string().trim().min(1).max(64),
   familyName: z.string().trim().min(1).max(64).optional(),
-  samples: z.number().int().min(3).max(40).default(12),
-  sequenceProtocol: SequenceChallengeProtocolSchema.default("adaptive128-v2"),
 });
 export type DetectorEnrollInput = z.infer<typeof DetectorEnrollInputSchema>;
+
+// One HTTP stream per batch. Individual IDs are checked against the single-model
+// schema at dispatch, so one unsupported ID does not reject its siblings.
+const BatchModelId = z.string().trim().min(1);
+export const DetectorBatchSchema = z.discriminatedUnion("kind",[
+  z.strictObject({
+    kind:z.literal("check"),
+    settings:DetectorCheckSettings,
+    models:z.array(BatchModelId).min(1),
+    concurrency:ConcurrencySchema,
+  }),
+  z.strictObject({
+    kind:z.literal("enroll"),
+    settings:DetectorEnrollSettings,
+    models:z.array(z.object({modelId:BatchModelId,family:DetectorEnrollInputSchema.shape.family})).min(1),
+    concurrency:ConcurrencySchema,
+  }),
+]);
+export type DetectorBatchRequest = z.input<typeof DetectorBatchSchema>;
 
 export const DetectorSyncInputSchema = z.object({
   manifestUrl: HttpUrlSchema.optional(),

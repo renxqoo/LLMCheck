@@ -1,12 +1,9 @@
 import type { AuthScheme, ProtocolId } from "@llmcheck/spec";
-import {
-  joinGeminiUrl,
-  joinRelayUrl,
-  validateOutboundUrl,
-} from "@llmcheck/wire-proxy";
-import { asRecord, buildAuthHeaders } from "../adapters/helpers.ts";
+import { joinGeminiUrl, validateOutboundUrl } from "@llmcheck/wire-proxy";
+import { asRecord, buildAuthHeaders, probeUrl } from "../adapters/helpers.ts";
 import {
   abortableSleep,
+  createLinkedAbortController,
   readResponseBytesWithLimit,
   safeDownloadUrl,
 } from "../http/transport.ts";
@@ -104,73 +101,77 @@ export async function pollAsyncJob<TState>(
   let pollCount = 0;
   let state = options.initialState;
 
-  while (!options.isDone(state)) {
-    if (options.signal?.aborted) {
-      return {
-        ok: false,
-        statusCode: 499,
-        pollCount,
-        finalStatus: "cancelled",
-        error: "Cancelled",
-      };
+  const interrupted = (): PollAsyncJobOutcome<TState> =>
+    options.signal?.aborted
+      ? {
+          ok: false,
+          statusCode: 499,
+          pollCount,
+          finalStatus: "cancelled",
+          error: "Cancelled",
+        }
+      : {
+          ok: false,
+          statusCode: 504,
+          pollCount,
+          finalStatus: "timeout",
+          error: options.timeoutError,
+        };
+  const remaining = Math.ceil(deadline - performance.now());
+  if (options.signal?.aborted || remaining <= 0) return interrupted();
+  const { signal, cleanup } = createLinkedAbortController(
+    options.signal,
+    remaining,
+  );
+  try {
+    while (!options.isDone(state)) {
+      await abortableSleep(options.pollIntervalMs, signal);
+      if (signal.aborted || performance.now() >= deadline) return interrupted();
+      pollCount += 1;
+      const pollResp = await fetch(options.pollUrl, {
+        headers: options.headers,
+        signal,
+        redirect: "manual",
+      });
+      const pollText = await pollResp.text();
+      if (signal.aborted || performance.now() >= deadline) return interrupted();
+      if (!pollResp.ok) {
+        return {
+          ok: false,
+          statusCode: pollResp.status,
+          pollCount,
+          error: options.httpError(pollResp.status),
+        };
+      }
+      const parsed = parseJsonObject(pollText);
+      if (!parsed) {
+        return {
+          ok: false,
+          statusCode: pollResp.status,
+          pollCount,
+          error: options.invalidJsonError,
+        };
+      }
+      const next = options.parseState(parsed);
+      if (!next.ok) {
+        return {
+          ok: false,
+          statusCode: next.statusCode,
+          pollCount,
+          finalStatus: next.finalStatus,
+          error: next.error,
+        };
+      }
+      state = next.state;
     }
-    if (performance.now() > deadline) {
-      return {
-        ok: false,
-        statusCode: 504,
-        pollCount,
-        finalStatus: "timeout",
-        error: options.timeoutError,
-      };
-    }
-    await abortableSleep(options.pollIntervalMs, options.signal);
-    if (options.signal?.aborted) {
-      return {
-        ok: false,
-        statusCode: 499,
-        pollCount,
-        finalStatus: "cancelled",
-        error: "Cancelled",
-      };
-    }
-    pollCount += 1;
-    const pollResp = await fetch(options.pollUrl, {
-      headers: options.headers,
-      signal: options.signal,
-      redirect: "manual",
-    });
-    const pollText = await pollResp.text();
-    if (!pollResp.ok) {
-      return {
-        ok: false,
-        statusCode: pollResp.status,
-        pollCount,
-        error: options.httpError(pollResp.status),
-      };
-    }
-    const parsed = parseJsonObject(pollText);
-    if (!parsed) {
-      return {
-        ok: false,
-        statusCode: pollResp.status,
-        pollCount,
-        error: options.invalidJsonError,
-      };
-    }
-    const next = options.parseState(parsed);
-    if (!next.ok) {
-      return {
-        ok: false,
-        statusCode: next.statusCode,
-        pollCount,
-        finalStatus: next.finalStatus,
-        error: next.error,
-      };
-    }
-    state = next.state;
-  }
 
-  return { ok: true, state, pollCount };
+    return { ok: true, state, pollCount };
+  } catch (error) {
+    if (signal.aborted) return interrupted();
+    throw error;
+  } finally {
+    cleanup();
+  }
 }
 
 export async function callGeminiVideoLro(
@@ -390,7 +391,7 @@ export async function callOpenAiVideoJob(
     params.authScheme,
     "bearer",
   );
-  const submitUrl = joinRelayUrl(params.baseUrl, "/v1/videos");
+  const submitUrl = probeUrl(params, "/v1/videos");
   const submitResp = await fetch(submitUrl, {
     method: "POST",
     headers: { ...authHeaders, "content-type": "application/json" },
@@ -439,10 +440,7 @@ export async function callOpenAiVideoJob(
 
   const pollTimeoutMs = params.pollTimeoutMs ?? 30_000;
   const pollOutcome = await pollAsyncJob<string>({
-    pollUrl: joinRelayUrl(
-      params.baseUrl,
-      `/v1/videos/${encodeURIComponent(jobId)}`,
-    ),
+    pollUrl: probeUrl(params, `/v1/videos/${encodeURIComponent(jobId)}`),
     headers: authHeaders,
     initialState: initialStatus,
     isDone: (status) => status === "completed" || status === "succeeded",
@@ -484,10 +482,7 @@ export async function callOpenAiVideoJob(
 
   const { state: finalStatus, pollCount } = pollOutcome;
   const dlResp = await fetch(
-    joinRelayUrl(
-      params.baseUrl,
-      `/v1/videos/${encodeURIComponent(jobId)}/content`,
-    ),
+    probeUrl(params, `/v1/videos/${encodeURIComponent(jobId)}/content`),
     {
       headers: authHeaders,
       signal: params.signal,

@@ -11,6 +11,7 @@
     "directory": "packages/fingerprint"
   },
   "exports": {
+    "./sequence-input": "./src/sequence/input.ts",
     ".": "./src/index.ts"
   },
   "dependencies": {

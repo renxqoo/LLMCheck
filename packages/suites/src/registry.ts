@@ -3,6 +3,7 @@ import {
   driverSupportsProtocol,
   isCursorDriver,
   isCursorTemplate,
+  isScenarioDriver,
   type DriverId,
   type ModalityId,
   type ProtocolId,
@@ -25,6 +26,7 @@ import {
   buildProtocolSuiteCases,
   buildSdkDeepCompatCase,
 } from "./protocol/index.ts";
+import { buildBasicConnectivityCase } from "./protocol/connectivity.ts";
 import { buildSafetySuiteCases } from "./safety/index.ts";
 import { buildScenarioCases } from "./scenario-suite.ts";
 import { buildStabilitySuiteCases } from "./stability-suite.ts";
@@ -52,10 +54,6 @@ export interface SuitePerProtocolContext extends SuitePlanBaseContext {
   readonly model: string;
 }
 
-export interface SuitePerModelContext extends SuitePlanBaseContext {
-  readonly model: string;
-}
-
 export interface SuiteModule {
   readonly id: SuiteId;
   readonly scorecardDimension: ScorecardDimension;
@@ -67,7 +65,6 @@ export interface SuiteModule {
    * for the same model (preserving cursor-chain priority ordering).
    */
   readonly prependPerProtocol?: (ctx: SuitePerProtocolContext) => boolean;
-  readonly buildPerModel?: (ctx: SuitePerModelContext) => SuiteCaseDefinition[];
   readonly buildShared?: (ctx: SuitePlanBaseContext) => SuiteCaseDefinition[];
 }
 
@@ -84,25 +81,20 @@ const DEFAULT_MODALITIES: readonly ModalityId[] = [
   "audio-realtime",
 ];
 
-const SHARED_MODALITIES: ReadonlySet<ModalityId> = new Set([
-  "image-edit",
-  "audio-tts",
-  "audio-stt",
-  "video-gen",
-  "audio-realtime",
-]);
+function multimodalOptions(plan: RunPlanInput) {
+  const options = plan.multimodal;
+  return {
+    ...options,
+    modalities: [...new Set(options?.modalities ?? DEFAULT_MODALITIES)],
+  };
+}
 
-function resolveMultimodalPlanConfig(ctx: SuitePlanBaseContext) {
-  const requestedModalities = Array.from(
-    new Set(ctx.plan.multimodal?.modalities ?? DEFAULT_MODALITIES),
-  );
-  const mmProtocol = ctx.protocols[0] ?? "openai-chat";
-  const images = ctx.plan.multimodal?.imageGeneration;
-  const imageGenIsShared =
-    !images &&
-    (Boolean(ctx.plan.multimodal?.imageModel) ||
-      mmProtocol !== "gemini-generate");
-  return { requestedModalities, mmProtocol, images, imageGenIsShared };
+// OpenAI-compatible shared endpoints should not switch auth overrides when
+// a user reorders the matrix. Keep a Messages-only relay's existing route.
+function sharedProtocol(protocols: readonly ProtocolId[]) {
+  if (protocols.includes("openai-chat")) return "openai-chat";
+  if (protocols.includes("openai-responses")) return "openai-responses";
+  if (protocols.includes("anthropic-messages")) return "anthropic-messages";
 }
 
 const registry = new Map<SuiteId, SuiteModule>();
@@ -141,58 +133,32 @@ const BUILTIN_SUITE_MODULES: readonly SuiteModule[] = [
     id: "protocol",
     scorecardDimension: "protocolCompliance",
     buildPerProtocol: ({ plan, drivers, smokeOnly, protocol, model }) => {
-      const out: SuiteCaseDefinition[] = [];
-      const compatibleDrivers = drivers.filter(
+      const sdks = drivers.filter(
         (d) =>
-          (d === "raw" ||
-            d === "openai-sdk" ||
-            d === "anthropic-sdk" ||
-            d === "gemini-sdk") &&
+          d !== "raw" &&
+          isScenarioDriver(d) &&
           driverSupportsProtocol(d, protocol),
       );
-      const primaryDriver = compatibleDrivers[0] ?? "raw";
-      out.push(
-        ...buildProtocolSuiteCases({
-          protocol,
-          driver: primaryDriver,
-          model,
-          smokeOnly,
-          testBuiltInTools: plan.protocolOptions?.testBuiltInTools,
-        }),
-      );
-      if (!smokeOnly && primaryDriver !== "raw") {
-        out.push(
-          buildSdkDeepCompatCase({
-            protocol,
-            driver: primaryDriver,
-            model,
-          }),
-        );
-      }
-      // Add explicit SDK compatibility cases for each additional selected Core SDK driver
-      for (const extraDriver of compatibleDrivers.slice(1)) {
-        const extraBasic = buildProtocolSuiteCases({
-          protocol,
-          driver: extraDriver,
-          model,
-          smokeOnly: true,
-        })[0];
-        if (extraBasic) {
+      const primaryDriver = drivers.includes("raw")
+        ? "raw"
+        : (sdks[0] ?? "raw");
+      const out = buildProtocolSuiteCases({
+        protocol,
+        driver: primaryDriver,
+        model,
+        smokeOnly,
+        testBuiltInTools: plan.protocolOptions?.testBuiltInTools,
+      });
+      for (const driver of sdks) {
+        if (driver !== primaryDriver) {
           out.push({
-            ...extraBasic,
-            caseId: `protocol.${protocol}.${extraDriver}.compat`,
-            title: `[${protocol}/${extraDriver}] Official SDK compatibility`,
+            ...buildBasicConnectivityCase({ protocol, driver, model }),
+            caseId: `protocol.${protocol}.${driver}.compat`,
+            title: `[${protocol}/${driver}] Official SDK compatibility`,
           });
         }
-        if (!smokeOnly) {
-          out.push(
-            buildSdkDeepCompatCase({
-              protocol,
-              driver: extraDriver,
-              model,
-            }),
-          );
-        }
+        if (!smokeOnly)
+          out.push(buildSdkDeepCompatCase({ protocol, driver, model }));
       }
       return out;
     },
@@ -209,9 +175,9 @@ const BUILTIN_SUITE_MODULES: readonly SuiteModule[] = [
       return [
         buildAuxiliaryEndpointsCase({
           protocol:
-            protocols.find(
-              (p) => p === "openai-chat" || p === "openai-responses",
-            ) ?? "openai-chat",
+            sharedProtocol(protocols) === "openai-responses"
+              ? "openai-responses"
+              : "openai-chat",
           model: plan.models[0] ?? "gpt-5",
         }),
       ];
@@ -339,18 +305,16 @@ const BUILTIN_SUITE_MODULES: readonly SuiteModule[] = [
     scorecardDimension: "protocolCompliance",
     buildShared: ({ plan, protocols }) => {
       const out: SuiteCaseDefinition[] = [];
-      const hasOpenAiStyle = protocols.some((p) => p !== "gemini-generate");
-      const hasGemini = protocols.includes("gemini-generate");
-      if (hasOpenAiStyle || !hasGemini) {
+      const protocol = sharedProtocol(protocols);
+      if (protocol) {
         out.push(
           ...buildEmbeddingsSuiteCases({
-            protocol:
-              protocols.find((p) => p !== "gemini-generate") ?? "openai-chat",
+            protocol,
             embeddingModel: plan.embeddingModel ?? "text-embedding-3-small",
           }),
         );
       }
-      if (hasGemini) {
+      if (protocols.includes("gemini-generate")) {
         out.push(
           ...buildEmbeddingsSuiteCases({
             protocol: "gemini-generate",
@@ -364,81 +328,57 @@ const BUILTIN_SUITE_MODULES: readonly SuiteModule[] = [
   {
     id: "multimodal",
     scorecardDimension: "protocolCompliance",
-    buildPerModel: (ctx) => {
-      const { requestedModalities, mmProtocol, images, imageGenIsShared } =
-        resolveMultimodalPlanConfig(ctx);
-      const out: SuiteCaseDefinition[] = [];
-      if (images) out.push(...buildImageGenerationCases(ctx.model, images));
-      const perModelModalities = requestedModalities.filter(
+    buildPerProtocol: ({ plan, protocol, model }) => {
+      const options = multimodalOptions(plan);
+      // The Images SDK is validated as a single-protocol plan.
+      if (options.imageGeneration)
+        return buildImageGenerationCases(model, options.imageGeneration);
+      const modalities = options.modalities.filter(
         (m) =>
           m === "image-vision" ||
           m === "multi-image-vision" ||
           m === "document-pdf" ||
           m === "audio-input" ||
-          (m === "image-gen" && !images && !imageGenIsShared),
+          (m === "image-gen" &&
+            protocol === "gemini-generate" &&
+            !options.imageModel),
       );
-      if (perModelModalities.length > 0) {
-        out.push(
-          ...buildMultimodalSuiteCases({
-            protocol: mmProtocol,
-            model: ctx.model,
-            modalities: perModelModalities,
-            imageModel: ctx.plan.multimodal?.imageModel,
-            videoModel: ctx.plan.multimodal?.videoModel,
-            audioModel: ctx.plan.multimodal?.audioModel,
-            realtimeModel: ctx.plan.multimodal?.realtimeModel,
-          }),
-        );
-      }
-      return out;
+      return buildMultimodalSuiteCases({ protocol, model, modalities });
     },
-    buildShared: (ctx) => {
-      const { requestedModalities, mmProtocol, imageGenIsShared } =
-        resolveMultimodalPlanConfig(ctx);
-      const out: SuiteCaseDefinition[] = [];
-      const sharedModalities = requestedModalities.filter(
-        (m) =>
-          SHARED_MODALITIES.has(m) || (m === "image-gen" && imageGenIsShared),
+    buildShared: ({ plan, protocols }) => {
+      const options = multimodalOptions(plan);
+      if (options.imageGeneration) return [];
+      const model = plan.models[0]!;
+      const shared = (protocol: ProtocolId, modalities: ModalityId[]) =>
+        buildMultimodalSuiteCases({ ...options, protocol, model, modalities });
+      // Editing and speech use one OpenAI-compatible endpoint. Video, live
+      // sessions and image generation have distinct Gemini transports.
+      const openAi = sharedProtocol(protocols);
+      const out = shared(
+        openAi ?? "openai-chat",
+        options.modalities.filter(
+          (m) =>
+            m === "image-edit" ||
+            m === "audio-tts" ||
+            m === "audio-stt" ||
+            (openAi &&
+              (m === "video-gen" ||
+                m === "audio-realtime" ||
+                m === "image-gen")),
+        ),
       );
-      const openAiShared = sharedModalities.filter(
-        (m) =>
-          !(
-            ctx.protocols.length === 1 &&
-            ctx.protocols[0] === "gemini-generate" &&
-            (m === "video-gen" || m === "audio-realtime")
-          ),
-      );
-      if (openAiShared.length > 0) {
+      if (protocols.includes("gemini-generate")) {
         out.push(
-          ...buildMultimodalSuiteCases({
-            protocol:
-              ctx.protocols.find((p) => p !== "gemini-generate") ?? mmProtocol,
-            model: ctx.plan.models[0] ?? "gpt-5",
-            modalities: openAiShared,
-            imageModel: ctx.plan.multimodal?.imageModel,
-            videoModel: ctx.plan.multimodal?.videoModel,
-            audioModel: ctx.plan.multimodal?.audioModel,
-            realtimeModel: ctx.plan.multimodal?.realtimeModel,
-          }),
+          ...shared(
+            "gemini-generate",
+            options.modalities.filter(
+              (m) =>
+                m === "video-gen" ||
+                m === "audio-realtime" ||
+                (m === "image-gen" && options.imageModel),
+            ),
+          ),
         );
-      }
-      if (ctx.protocols.includes("gemini-generate")) {
-        const geminiShared = sharedModalities.filter(
-          (m) => m === "video-gen" || m === "audio-realtime",
-        );
-        if (geminiShared.length > 0) {
-          out.push(
-            ...buildMultimodalSuiteCases({
-              protocol: "gemini-generate",
-              model: ctx.plan.models[0] ?? "gemini-2.5-flash",
-              modalities: geminiShared,
-              imageModel: ctx.plan.multimodal?.imageModel,
-              videoModel: ctx.plan.multimodal?.videoModel,
-              audioModel: ctx.plan.multimodal?.audioModel,
-              realtimeModel: ctx.plan.multimodal?.realtimeModel,
-            }),
-          );
-        }
       }
       return out;
     },

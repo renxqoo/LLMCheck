@@ -1,7 +1,11 @@
 import type { ProtocolId, UsageMetrics } from "@llmcheck/spec";
 import type { RequestBodyRewriter } from "@llmcheck/wire-proxy";
 import { parseJsonObject } from "../json.ts";
-import { mergeUsage } from "../usage/accounting.ts";
+import {
+  effectiveInputTokens,
+  effectiveOutputTokens,
+  mergeUsage,
+} from "../usage/accounting.ts";
 import type { ProtocolAdapter, ProtocolAdapterId } from "./adapter.ts";
 import { anthropicMessagesAdapter } from "./anthropic-messages.ts";
 import { geminiGenerateAdapter } from "./gemini-generate.ts";
@@ -171,7 +175,20 @@ export function extractUsageFromWires(
         }
       }
     }
+    // Messages has no wire total. A message_start subtotal is obsolete
+    // once message_delta updates the cumulative output count.
+    if (
+      wire.protocol === "anthropic-messages" ||
+      (wire.protocol === "gemini-generate" && meter.totalTokens === undefined)
+    ) {
+      meter.totalTokens =
+        effectiveInputTokens(meter, wire.protocol) +
+        effectiveOutputTokens(meter, wire.protocol);
+    }
     total = mergeUsage(total, meter);
   }
   return total;
 }
+
+// The browser-safe adapter entry point also supports importing recorded frames.
+export { asRecord, parseJsonObject };

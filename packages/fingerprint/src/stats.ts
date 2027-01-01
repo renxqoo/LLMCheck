@@ -78,7 +78,7 @@ export function normalizeDistribution(
     sum += positiveFinite(v);
   }
   if (sum <= 0) return {};
-  const out: CellDistribution = {};
+  const out: CellDistribution = Object.create(null);
   for (const [k, v] of Object.entries(dist)) {
     const pv = positiveFinite(v);
     if (pv > 0) out[k] = pv / sum;
@@ -160,8 +160,8 @@ export function smoothedJsd(
       ? Math.max(0, alpha)
       : 0.5;
   const kSize = activeKeys.size;
-  const pSmoothed: CellDistribution = {};
-  const qSmoothed: CellDistribution = {};
+  const pSmoothed: CellDistribution = Object.create(null);
+  const qSmoothed: CellDistribution = Object.create(null);
   const refEps = smoothAlpha / Math.max(totalCount, 1);
 
   for (const k of activeKeys) {
@@ -234,7 +234,7 @@ export function logprobsToDistribution(
     return { dist: {}, topMargin: 0, entropy: 0 };
   }
 
-  const dist: CellDistribution = {};
+  const dist: CellDistribution = Object.create(null);
   const sortedProbs: number[] = [];
   for (const [k, w] of Object.entries(weights)) {
     const p = w / total;
@@ -385,15 +385,10 @@ export function permutationTestJsd(
   if (samplesA.length === 0 || samplesB.length === 0) {
     return { observedJsd: 0, pValue: 1 };
   }
-  const distFromCounts = (counts: Record<string, number>): CellDistribution => {
-    const total = Object.values(counts).reduce((s, v) => s + v, 0);
-    const out: CellDistribution = {};
-    for (const [k, v] of Object.entries(counts)) out[k] = v / total;
-    return out;
-  };
+  // JSD normalizes the counts directly, preserving arbitrary token names.
   const observedJsd = jensenShannonDivergence(
-    distFromCounts(tokensToCounts(samplesA)),
-    distFromCounts(tokensToCounts(samplesB)),
+    tokensToCounts(samplesA),
+    tokensToCounts(samplesB),
   );
   const permutations = Math.max(20, opts?.permutations ?? 300);
   const rng = createSeededRng(opts?.seed ?? 0x9e3779b9);
@@ -404,8 +399,8 @@ export function permutationTestJsd(
   for (let i = 0; i < permutations; i++) {
     const perm = rng.shuffle(pooled);
     const dPerm = jensenShannonDivergence(
-      distFromCounts(tokensToCounts(perm.slice(0, nA))),
-      distFromCounts(tokensToCounts(perm.slice(nA))),
+      tokensToCounts(perm.slice(0, nA)),
+      tokensToCounts(perm.slice(nA)),
     );
     if (dPerm >= observedJsd - 1e-9) {
       geCount += 1;
@@ -557,7 +552,8 @@ export function computeEwmaCusum(
     cusumNeg,
     cusumPos,
     driftDetected: firstBreachIndex !== null,
-    currentlyDrifted: currentCusumNeg >= thresholdH,
+    // Use the same unrounded observation as firstBreachIndex.
+    currentlyDrifted: prevNeg >= thresholdH,
     thresholdH: round4(thresholdH),
     firstBreachIndex,
     currentEwma: ewma[ewma.length - 1] ?? round4(mu0),

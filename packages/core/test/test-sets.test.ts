@@ -1,11 +1,23 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { Database } from "bun:sqlite";
+import { forAll, forAllAsync } from "@llmcheck/spec/testing";
+import {
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  readdirSync,
+  rmSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
   AiJudgeRefSchema,
+  CaseResultSchema,
+  CaseStatusSchema,
+  type CaseStatus,
+  TestSetStandardSchema,
   LLMCheckError,
-  RunPlanInputSchema,
+  RunRequestSchema,
   TestSetDefinitionSchema,
 } from "@llmcheck/spec";
 import {
@@ -19,10 +31,11 @@ import {
   ChannelCheckService,
   RelayAuditEngine,
   createLLMCheckRuntime,
+  emptyScorecard,
   evaluateTestSetStandard,
   exportRunReport,
 } from "../src/index.ts";
-import { FaultyRelayMockServer } from "../src/testing/faulty-relay-mock.ts";
+import { FaultyRelayMockServer } from "@llmcheck/test-fixtures";
 
 function withTempEngine<T>(
   fn: (engine: RelayAuditEngine, dir: string) => Promise<T>,
@@ -40,6 +53,150 @@ function withTempEngine<T>(
 }
 
 describe("Custom TestSets, Unified Rule Engine, Matrix, AI Review & Sandbox", () => {
+  test("a test set identifier must resolve to one record before deletion", async () => {
+    await withTempEngine(async (engine) => {
+      const a = engine.cloneTestSet("tpl-cache-ttft-bar", { name: "first" });
+      const b = engine.cloneTestSet(a.id, { name: "second" });
+      // A pre-existing database may contain a name equal to another row's ID.
+      const db = new Database(engine.store.dbPath);
+      try {
+        db.query("UPDATE test_sets SET name = ? WHERE id = ?").run(a.id, b.id);
+      } finally {
+        db.close();
+      }
+      expect(() => engine.deleteTestSet(a.id)).toThrow(/ambiguous/i);
+      expect(
+        engine
+          .listTestSets()
+          .map((t) => t.id)
+          .sort(),
+      ).toEqual([a.id, b.id].sort());
+      expect(engine.deleteTestSet(b.id)).toBe(true);
+      expect(engine.getTestSet(a.name)?.id).toBe(a.id);
+      forAll({ seed: 0x341, trials: 12 }, (rng, n) => {
+        const row = engine.cloneTestSet(a.id, { name: "row-" + n });
+        expect(() => engine.updateTestSet(row.id, { name: a.id })).toThrow(
+          LLMCheckError,
+        );
+        expect(() => engine.createTestSet({ ...row, name: a.id })).toThrow(
+          LLMCheckError,
+        );
+        const key = rng.pick([row.name, row.id]);
+        expect(engine.deleteTestSet(key)).toBe(true);
+        expect(engine.deleteTestSet(key)).toBe(false);
+        expect(engine.listTestSets().map((t) => t.id)).toEqual([a.id]);
+      });
+    });
+  });
+
+  test("a custom matrix covers every model or rejects the entire plan above 1000 cases", async () => {
+    await withTempEngine(async (engine) => {
+      await forAllAsync({ seed: 0x342, trials: 10 }, async (rng, n) => {
+        const modelCount = n === 0 ? 6 : n === 1 ? 5 : rng.int(3, 9);
+        const models = rng.shuffle(
+          Array.from({ length: modelCount }, (_, i) => "m" + i),
+        );
+        const count = n < 2 ? 200 : rng.int(110, 200);
+        const cases = Array.from({ length: count }, (_, i) => ({
+          id: "c" + i,
+          prompt: "ping",
+        }));
+        const input = RunRequestSchema.parse({ models, testSet: { cases } });
+        if (modelCount * count > 1000) {
+          await expect(engine.plan(input)).rejects.toThrow(/1000/);
+        } else {
+          const plan = await engine.plan(input);
+          expect(plan.caseCount).toBe(modelCount * count);
+          for (const model of models) {
+            expect(plan.cases.filter((c) => c.model === model)).toHaveLength(
+              count,
+            );
+          }
+        }
+      });
+    });
+  });
+
+  test("merged default and case matrices never truncate individual variants", async () => {
+    await withTempEngine(async (engine) => {
+      for (const count of [3, 4, 5, 6]) {
+        const definition = {
+          defaults: { matrix: { temperatures: [0, 0.25, 0.5, 0.75, 1, 1.25] } },
+          cases: [
+            {
+              id: "a",
+              prompt: "ping",
+              matrix: { maxTokens: [10, 20, 30, 40, 50, 60].slice(0, count) },
+            },
+          ],
+        };
+        const validation = engine.validateTestSet(definition);
+        expect(validation.valid).toBe(count * 6 <= 24);
+        if (validation.valid) {
+          const plan = await engine.plan(
+            RunRequestSchema.parse({ models: ["m"], testSet: definition }),
+          );
+          expect(plan.caseCount).toBe(count * 6);
+        } else {
+          expect(validation.issues.some((i) => i.message.includes("24"))).toBe(
+            true,
+          );
+        }
+      }
+    });
+  });
+
+  test("drift monitors require a matching fingerprint probe even after a test set edit", async () => {
+    await withTempEngine(async (engine) => {
+      engine.upsertTarget({
+        name: "relay",
+        baseUrl: "http://127.0.0.1:1",
+        apiKeyRef: "fixture",
+        protocols: ["openai-chat"],
+      });
+      const definition = (probe: object) =>
+        TestSetDefinitionSchema.parse({
+          cases: [{ id: "c", prompt: "ping" }],
+          probes: [{ id: "fp", suite: "fingerprint", ...probe }],
+        });
+      const set = engine.createTestSet({
+        name: "drift-set",
+        title: "drift",
+        description: "",
+        tags: [],
+        definition: definition({}),
+      });
+      const input = {
+        name: "drift",
+        targetName: "relay",
+        model: "gpt-5",
+        mode: "full-blood-drift",
+        protocol: "openai-chat",
+        intervalSec: 60,
+        preset: "smoke",
+        enabled: true,
+        testSetName: set.name,
+        webhooks: [],
+        consecutiveFailureThreshold: 1,
+      } as const;
+      const monitor = engine.createMonitor({ ...input, webhooks: [] });
+      for (const override of [
+        { enabled: false },
+        { protocols: ["gemini-generate"] },
+        { includeCases: ["no-match"] },
+      ]) {
+        engine.updateTestSet(set.id, { definition: definition(override) });
+        expect(() =>
+          engine.createMonitor({ ...input, webhooks: [], name: "invalid" }),
+        ).toThrow(/fingerprint/i);
+        const tick = await engine.runMonitorTick(monitor.id);
+        expect(tick?.available).toBe(false);
+        expect(tick?.errorCode).toMatch(/fingerprint/i);
+        expect(engine.listRuns()).toHaveLength(0);
+      }
+    });
+  });
+
   test("1. CRUD, versioning, template cloning, validation & secret isolation", async () => {
     await withTempEngine(async (engine) => {
       // Built-in templates are exposed when includeTemplates=true and are read-only
@@ -330,20 +487,12 @@ definition:
         });
 
         const handle = await engine.startRun(
-          RunPlanInputSchema.parse({
+          RunRequestSchema.parse({
             baseUrl: mockBaseUrl,
             apiKey: "sk-local-test-key",
             models: ["gpt-5"],
             testSetName: ts.name,
           }),
-          {
-            explicitKeys: new Set([
-              "baseUrl",
-              "apiKey",
-              "models",
-              "testSetName",
-            ]),
-          },
         );
         const summary = await handle.done;
         expect(summary.status).toBe("completed");
@@ -566,20 +715,12 @@ definition:
           });
 
           const handle = await engine.startRun(
-            RunPlanInputSchema.parse({
+            RunRequestSchema.parse({
               baseUrl: candidateServer.url.origin,
               apiKey: "sk-cand-key",
               models: ["gpt-5"],
               testSetName: "ai-and-sandbox-bar",
             }),
-            {
-              explicitKeys: new Set([
-                "baseUrl",
-                "apiKey",
-                "models",
-                "testSetName",
-              ]),
-            },
           );
           const summary = await handle.done;
           expect(summary.status).toBe("completed");
@@ -641,20 +782,12 @@ definition:
           },
         });
         const handle = await engine.startRun(
-          RunPlanInputSchema.parse({
+          RunRequestSchema.parse({
             baseUrl: candidateServer.url.origin,
             apiKey: "sk-cand-key",
             models: ["gpt-5"],
             testSetName: "sandbox-blocked-bar",
           }),
-          {
-            explicitKeys: new Set([
-              "baseUrl",
-              "apiKey",
-              "models",
-              "testSetName",
-            ]),
-          },
         );
         const summary = await handle.done;
         expect(summary.caseFailed).toBe(1);
@@ -1019,7 +1152,7 @@ definition:
     });
   });
 
-  test("7. Review regressions: examples import, clone reserved names, ReDoS vs safe regexes, all_hard_pass, sandbox valid indexing, aiReview fail, toolChoice required, prompt-cache 3-turn rate, Anthropic thinking cap, pre-parsed plan inheritance & HTML eval", async () => {
+  test("7. Review regressions: examples import, clone reserved names, ReDoS vs safe regexes, sandbox valid indexing, aiReview fail, toolChoice required, prompt-cache 3-turn rate, Anthropic thinking cap, pre-parsed plan inheritance & HTML eval", async () => {
     // 7a. Sandbox allows legitimate TS indexing while still blocking concatenated keys
     expect(
       checkSandboxCodePolicy(
@@ -1112,93 +1245,7 @@ definition:
         .success,
     ).toBe(true);
 
-    // 7e. all_hard_pass with 0 summary rules fails when cases fail and passes when cases pass
-    const compareTpl = BUILTIN_TEST_SET_TEMPLATES.find(
-      (t) => t.name === "tpl-param-matrix-compare",
-    )!;
-    const makeEvalCase = (status: "passed" | "failed") => ({
-      id: `c_${status}`,
-      runId: "r1",
-      seq: 1,
-      suiteId: "scenario" as const,
-      caseId: "scenario.openai-chat.raw.reasoning-compare.json",
-      title: "Compare",
-      protocol: "openai-chat" as const,
-      driver: "raw" as const,
-      model: "gpt-5",
-      status,
-      severity: status === "failed" ? ("error" as const) : ("info" as const),
-      attempts: 1,
-      durationMs: 10,
-      assertions: [],
-      diagnostics: [],
-      metrics: {},
-      wireIds: [],
-      createdAt: new Date().toISOString(),
-    });
-    const dummyScorecard = {
-      overall: 0,
-      grade: "F" as const,
-      stability: {
-        score: 0,
-        testedCount: 1,
-        passedCount: 0,
-        highlights: [],
-      },
-      protocolCompliance: {
-        score: 0,
-        testedCount: 0,
-        passedCount: 0,
-        highlights: [],
-      },
-      billingIntegrity: {
-        score: 0,
-        testedCount: 0,
-        passedCount: 0,
-        highlights: [],
-      },
-      modelAuthenticity: {
-        score: 0,
-        testedCount: 0,
-        passedCount: 0,
-        highlights: [],
-      },
-    };
-    const emptySummaryMetrics = {
-      economics: { totalEstimatedCostUsd: 0, validOutputTokens: 0 },
-      errorBreakdown: {},
-    };
-    const failedEval = evaluateTestSetStandard({
-      snapshot: {
-        id: compareTpl.id,
-        name: compareTpl.name,
-        title: compareTpl.title,
-        version: compareTpl.version,
-        definition: compareTpl.definition,
-      },
-      cases: [makeEvalCase("failed")],
-      summaryMetrics: emptySummaryMetrics,
-      scorecard: dummyScorecard,
-      fingerprintReports: [],
-    });
-    expect(failedEval.verdict).toBe("fail");
-
-    const passedEval = evaluateTestSetStandard({
-      snapshot: {
-        id: compareTpl.id,
-        name: compareTpl.name,
-        title: compareTpl.title,
-        version: compareTpl.version,
-        definition: compareTpl.definition,
-      },
-      cases: [makeEvalCase("passed")],
-      summaryMetrics: emptySummaryMetrics,
-      scorecard: { ...dummyScorecard, overall: 100, grade: "A" },
-      fingerprintReports: [],
-    });
-    expect(passedEval.verdict).toBe("pass");
-
-    // 7f. Engine regressions: examples/custom-testset-bar.yaml import, clone reserved names,
+    // Engine regressions: examples/custom-testset-bar.yaml import, clone reserved names,
     //     pre-parsed RunPlanInput inheritance, aiReview without explicit rule, toolChoice=required,
     //     missingPolicy="warn" on hard_fail case rule, prompt-cache 3-turn hitRatePct >= 40,
     //     non-adaptive Anthropic thinking in tpl-param-matrix-compare, and standalone HTML evaluation rendering
@@ -1224,7 +1271,9 @@ definition:
           if (body.stream) {
             const sse = [
               `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { id: "msg_1", model: body.model, usage: { input_tokens: 10, cache_read_input_tokens: 0 } } })}`,
+              `event: content_block_start\ndata: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } })}`,
               `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "SQLite vs Postgres bullets" } })}`,
+              `event: content_block_stop\ndata: ${JSON.stringify({ type: "content_block_stop", index: 0 })}`,
               `event: message_delta\ndata: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 12 } })}`,
               `event: message_stop\ndata: ${JSON.stringify({ type: "message_stop" })}`,
             ].join("\n\n");
@@ -1429,8 +1478,8 @@ definition:
         });
         expect(blankClone.name).toBe("custom-testset");
 
-        // Pre-parsed RunPlanInputSchema.parse({ ..., testSetName }) preserves TestSet defaults
-        const preParsed = RunPlanInputSchema.parse({
+        // Pre-parsed RunRequestSchema.parse({ ..., testSetName }) preserves TestSet defaults
+        const preParsed = RunRequestSchema.parse({
           baseUrl: mockBase,
           apiKey: "sk-test-1234",
           models: ["claude-opus-4-6"],
@@ -1572,7 +1621,7 @@ definition:
               ],
             },
           },
-        } as unknown as ReturnType<typeof RunPlanInputSchema.parse>);
+        });
 
         const summary = await handle.done;
         const detail = engine.getRun(summary.id)!;
@@ -1612,7 +1661,7 @@ definition:
           models: ["claude-sonnet-4-5"],
           protocols: ["anthropic-messages"],
           testSetName: "tpl-param-matrix-compare",
-        } as unknown as ReturnType<typeof RunPlanInputSchema.parse>);
+        });
         const anthropicSummary = await anthropicHandle.done;
         expect(anthropicSummary.caseFailed).toBe(0);
         expect(anthropicSummary.evaluation?.verdict).toBe("pass");
@@ -1620,5 +1669,329 @@ definition:
     } finally {
       await mockSrv.stop(true);
     }
+  });
+});
+
+test("required probes and cases cannot disappear behind filters, and an empty plan never launches", async () => {
+  await withTempEngine(async (engine) => {
+    const ok = { id: "valid", prompt: "ping" };
+    const mismatch = {
+      id: "missing",
+      prompt: "no",
+      protocols: ["anthropic-messages"],
+    };
+    const filtered = {
+      id: "filtered",
+      suite: "protocol",
+      includeCases: ["no-such-probe"],
+    };
+    for (const required of [false, true]) {
+      for (const extra of [[], [ok]]) {
+        for (const testSet of [
+          { cases: [{ ...mismatch, required }, ...extra] },
+          { cases: extra, probes: [{ ...filtered, required }] },
+        ]) {
+          const plan = RunRequestSchema.parse({
+            baseUrl: "http://127.0.0.1:1",
+            models: ["m"],
+            testSet,
+          });
+          if (!required && extra.length) {
+            expect((await engine.plan(plan)).caseCount).toBe(1);
+          } else {
+            await expect(engine.plan(plan)).rejects.toThrow(LLMCheckError);
+            await expect(engine.startRun(plan)).rejects.toThrow(LLMCheckError);
+          }
+        }
+      }
+    }
+    expect(engine.listRuns()).toHaveLength(0);
+  });
+});
+
+test("named variants and dotted scenario names stay distinct across model and driver matrices", async () => {
+  await withTempEngine(async (engine) => {
+    await forAllAsync({ seed: 0x135, trials: 12 }, async (rng) => {
+      const name = rng.string("a-b_.", 1, 10);
+      const cases = [
+        {
+          id: "a",
+          prompt: "ok",
+          matrix: {
+            variants: [
+              { id: "enabled." + name },
+              { id: name, thinkingMode: "enabled" },
+            ],
+          },
+        },
+        { id: "b.json", prompt: "ok" },
+        { id: "b", prompt: "ok", matrix: { variants: [{ id: "json" }] } },
+      ];
+      for (const key of ["testSet", "scenarios"]) {
+        const input = RunRequestSchema.parse({
+          models: ["m/a", "m_a"],
+          drivers: ["raw", "openai-sdk"],
+          [key]: { cases },
+        });
+        const ids = (await engine.plan(input)).cases.map((c) => c.caseId);
+        expect(new Set(ids).size).toBe(16);
+      }
+    });
+  });
+});
+
+test("scenario estimates price the actual output limit of each variant for every turn", async () => {
+  await withTempEngine(async (engine) => {
+    await forAllAsync({ seed: 0x136, trials: 16 }, async (rng) => {
+      const small = rng.int(4, 512),
+        big = rng.int(4096, 64000);
+      const cases = [
+        { id: "a", prompt: "ok", matrix: { maxTokens: [small, big] } },
+      ];
+      for (const key of ["testSet", "scenarios"]) {
+        const plan = await engine.plan(
+          RunRequestSchema.parse({ models: ["gpt-4o"], [key]: { cases } }),
+        );
+        const [a, b] = plan.cases;
+        expect(b!.estimatedTokens - a!.estimatedTokens).toBe(big - small);
+        expect(b!.estimatedUsd).toBeGreaterThan(a!.estimatedUsd);
+      }
+    });
+  });
+});
+
+test("distinct case IDs round-trip as separate artifacts despite long common prefixes and filename punctuation", async () => {
+  await withTempEngine(async (engine) => {
+    const runId = "run_matrix";
+    for (const length of [1, 139, 140, 160]) {
+      const base = "x".repeat(length);
+      const ids = ["@m", "_m", "::q", "__q", "@n"].map((s) => base + s);
+      for (const caseId of ids)
+        engine.store.saveCaseArtifact({
+          caseId,
+          runId,
+          model: caseId,
+          protocol: "openai-chat",
+          template: "scenario",
+          driver: "raw",
+          turns: [],
+          fileDiffs: [],
+          objectivePassed: true,
+          createdAt: "2026-12-31",
+        });
+      for (const caseId of ids)
+        expect(engine.getCaseArtifact(runId, caseId)?.model).toBe(caseId);
+      expect(engine.getCaseArtifact(runId, base + "!m")).toBeNull();
+    }
+    expect(engine.listCaseArtifacts(runId)).toHaveLength(20);
+    // Records imported under other file names are still addressed by identity.
+    const dir = join(engine.store.artifactsDir, runId);
+    const record = join(dir, readdirSync(dir)[0]!);
+    const { caseId } = JSON.parse(readFileSync(record, "utf8"));
+    renameSync(record, join(dir, "imported.json"));
+    expect(engine.getCaseArtifact(runId, caseId)?.model).toBe(caseId);
+    expect(engine.getCaseArtifact(runId, "imported")).toBeNull();
+  });
+});
+
+test("partial probe options override only supplied fields, including an explicit zero", async () => {
+  await withTempEngine(async (engine) => {
+    for (const steps of [1, 5, 12]) {
+      for (const padding of [undefined, 0, 100]) {
+        const plan = await engine.plan(
+          RunRequestSchema.parse({
+            models: ["m"],
+            longTask: {
+              templates: ["long-output"],
+              contextPressureTokens: 800,
+              steps: 7,
+            },
+            testSet: {
+              probes: [
+                {
+                  id: "one",
+                  suite: "long-task",
+                  options: {
+                    longTask: {
+                      steps,
+                      ...(padding !== undefined
+                        ? { contextPressureTokens: padding }
+                        : {}),
+                    },
+                  },
+                },
+              ],
+            },
+          }),
+        );
+        expect(plan.caseCount).toBe(1);
+        expect(plan.cases[0]!.caseId).toContain("long-output");
+        expect(plan.estimatedTotalTokens).toBe(
+          steps * (1200 + (padding ?? 800)),
+        );
+      }
+    }
+  });
+});
+
+test("effective Messages thinking limits are validated before planning for every matrix source", async () => {
+  await withTempEngine(async (engine) => {
+    for (const key of ["testSet", "scenarios"]) {
+      for (const budgetTokens of [1024, 2048]) {
+        for (const cap of [512, budgetTokens, budgetTokens + 1]) {
+          for (const source of ["plan", "case", "variant", "matrix"]) {
+            const modelParams = { maxTokens: cap };
+            const input = {
+              models: ["claude-sonnet-4-5"],
+              protocols: ["anthropic-messages"],
+              thinking: { budgetTokens },
+              modelParams: source === "plan" ? modelParams : undefined,
+              [key]: {
+                cases: [
+                  {
+                    id: "think",
+                    prompt: "ok",
+                    modelParams: source === "case" ? modelParams : undefined,
+                    matrix: {
+                      variants: [
+                        {
+                          id: "v",
+                          thinkingMode: "enabled",
+                          modelParams:
+                            source === "variant" ? modelParams : undefined,
+                        },
+                      ],
+                      maxTokens: source === "matrix" ? [cap] : undefined,
+                    },
+                  },
+                ],
+              },
+            };
+            const plan = async () => engine.plan(RunRequestSchema.parse(input));
+            if (cap <= budgetTokens)
+              await expect(plan()).rejects.toThrow(/thinking budget/);
+            else expect((await plan()).caseCount).toBe(1);
+          }
+        }
+      }
+    }
+    expect(engine.listRuns()).toHaveLength(0);
+  });
+});
+
+describe("TestSet evaluation regressions", () => {
+  const template = BUILTIN_TEST_SET_TEMPLATES.find(
+    (t) => t.name === "tpl-param-matrix-compare",
+  )!;
+  const defaults = {
+    summaryMetrics: {
+      economics: { totalEstimatedCostUsd: 0, validOutputTokens: 0 },
+      errorBreakdown: {},
+    },
+    scorecard: emptyScorecard(),
+    fingerprintReports: [],
+  };
+  const makeCase = (status: CaseStatus, seq: number) =>
+    CaseResultSchema.parse({
+      id: "c" + seq,
+      runId: "r1",
+      seq,
+      suiteId: "scenario",
+      caseId: "scenario.openai-chat.raw.reasoning-compare.json." + seq,
+      title: "Compare",
+      protocol: "openai-chat",
+      driver: "raw",
+      model: "gpt-5",
+      status,
+      durationMs: 10,
+      createdAt: "2026-12-01T00:00:00.000Z",
+    });
+
+  // 832a399, regression 7e. The template has no summary rules.
+  test("all_hard_pass takes the worst actionable outcome and needs at least one executed case", () => {
+    const outcomes = CaseStatusSchema.options;
+    const verdicts = ["fail", "pass", "warn", "fail"] as const;
+    const ranks = {
+      skipped: 0,
+      passed: 1,
+      flaky: 2,
+      warning: 2,
+      failed: 3,
+      error: 3,
+    };
+    for (const states of [
+      [],
+      ...outcomes.map((a) => [a]),
+      ...outcomes.flatMap((a) => outcomes.map((b) => [a, b])),
+    ]) {
+      const worst = Math.max(0, ...states.map((s) => ranks[s]));
+      for (const overall of [0, 100]) {
+        const result = evaluateTestSetStandard({
+          ...defaults,
+          snapshot: template,
+          cases: states.map(makeCase),
+          scorecard: {
+            ...defaults.scorecard,
+            overall,
+            grade: overall ? "A" : "F",
+          },
+        });
+        expect(result.verdict, states.join(",")).toBe(verdicts[worst]!);
+      }
+    }
+  });
+
+  // 511cc53. Zero is a measured hit rate, an absent speedup is unobserved.
+  test("weighted cache warnings earn partial credit only for observed metrics", () => {
+    forAll({ seed: 0x511cc53, trials: 32 }, (rng, i) => {
+      const passWeight = i === 0 ? 0 : rng.int(1, 100);
+      const warnWeight = rng.int(1, 100);
+      const passed = {
+        id: "ok",
+        field: "cases.passedCount",
+        op: ">=",
+        target: 1,
+        weight: passWeight,
+      };
+      for (const [field, observed, credit] of [
+        ["cache.speedupRatio", undefined, 0],
+        ["cache.hitRatePct", 0, 60],
+      ] as const) {
+        const warn = {
+          id: "cache",
+          field,
+          op: ">=",
+          target: 1,
+          severity: "warn",
+          missingPolicy: "warn",
+          weight: warnWeight,
+        };
+        const standard = TestSetStandardSchema.parse({
+          verdictPolicy: { mode: "weighted_score" },
+          rules: rng.shuffle([passed, warn]),
+        });
+        const report = evaluateTestSetStandard({
+          ...defaults,
+          snapshot: {
+            ...template,
+            definition: { ...template.definition, standard },
+          },
+          cases: [
+            {
+              ...makeCase("passed", 1),
+              usage: { inputTokens: 100, cacheReadInputTokens: 0 },
+            },
+          ],
+        });
+        expect(report.warnings).toBe(1);
+        expect(report.metrics[field]).toBe(observed);
+        expect(report.customScore).toBe(
+          Math.round(
+            (100 * passWeight + credit * warnWeight) /
+              (passWeight + warnWeight),
+          ),
+        );
+      }
+    });
   });
 });

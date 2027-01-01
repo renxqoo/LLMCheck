@@ -3,14 +3,11 @@ import { extname } from "node:path";
 import { parse as parseYaml } from "yaml";
 import {
   LLMCheckError,
-  RunPlanInputSchema,
-  type RunPlanInput,
+  RunRequestSchema,
+  type RunRequest,
 } from "@llmcheck/spec";
 
-export function loadRunPlanWithMeta(filePath: string): {
-  plan: RunPlanInput;
-  explicitKeys: ReadonlySet<string>;
-} {
+export function loadRunPlanFromFile(filePath: string): RunRequest {
   let rawText: string;
   try {
     rawText = readFileSync(filePath, "utf8");
@@ -32,12 +29,7 @@ export function loadRunPlanWithMeta(filePath: string): {
     );
   }
 
-  const explicitKeys =
-    parsedObj && typeof parsedObj === "object" && !Array.isArray(parsedObj)
-      ? new Set(Object.keys(parsedObj as Record<string, unknown>))
-      : new Set<string>();
-
-  const res = RunPlanInputSchema.safeParse(parsedObj);
+  const res = RunRequestSchema.safeParse(parsedObj);
   if (!res.success) {
     throw new LLMCheckError(
       "VALIDATION_ERROR",
@@ -47,9 +39,5 @@ export function loadRunPlanWithMeta(filePath: string): {
       },
     );
   }
-  return { plan: res.data, explicitKeys };
-}
-
-export function loadRunPlanFromFile(filePath: string): RunPlanInput {
-  return loadRunPlanWithMeta(filePath).plan;
+  return res.data;
 }

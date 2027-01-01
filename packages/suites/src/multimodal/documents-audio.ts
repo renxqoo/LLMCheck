@@ -8,7 +8,7 @@ import {
   validateAudioBytes,
   validateAudioBytesAsync,
 } from "@llmcheck/protocols";
-import { sendRaw } from "../helpers/raw-client.ts";
+import { probeSignal, sendRaw } from "../helpers/raw-client.ts";
 import {
   deriveStatusFromAssertions,
   type SuiteCaseDefinition,
@@ -206,7 +206,7 @@ export function buildAudioTtsCase(audioModel?: string): SuiteCaseDefinition {
         authScheme: ctx.authScheme,
         model: ttsModel,
         input: "LLMCheck audio synthesis verification.",
-        signal: ctx.signal,
+        signal: probeSignal(ctx),
       });
       const check = res.bytes
         ? await validateAudioBytesAsync(res.bytes)
@@ -264,7 +264,7 @@ export function buildAudioSttCase(audioModel?: string): SuiteCaseDefinition {
           authScheme: ctx.authScheme,
           model: ttsModel,
           input: referencePhrase,
-          signal: ctx.signal,
+          signal: probeSignal(ctx),
         });
         if (tts.bytes && validateAudioBytes(tts.bytes).valid) {
           wav = tts.bytes;
@@ -283,7 +283,7 @@ export function buildAudioSttCase(audioModel?: string): SuiteCaseDefinition {
         authScheme: ctx.authScheme,
         model: sttModel,
         wavBytes: wav,
-        signal: ctx.signal,
+        signal: probeSignal(ctx),
       });
       const rates =
         usedRealSpeech && res.text !== undefined

@@ -1478,29 +1478,34 @@ describe("@llmcheck/protocols", () => {
   });
 
   test("matches Gemini 4 element codenames and general Gemini models in pricing catalog", () => {
-    for (const flashModel of [
-      "gemini-3.6-flash",
-      "gemini-4-argon",
-      "gemini-4-helium",
-      "gemini-helium",
-      "google/gemini-4-argon",
-    ]) {
-      const p = getModelPricing(flashModel);
-      expect(p.inputPerMillionUsd).toBe(0.15);
-      expect(p.outputPerMillionUsd).toBe(0.6);
-    }
-    for (const proModel of [
-      "gemini-3-pro",
-      "gemini-4-carbon",
-      "gemini-4-hydrogen",
-      "gemini-4-neon",
-      "gemini-5-next",
-      "google/gemini-5-next",
-      "models/gemini-exp-1206",
-    ]) {
-      const p = getModelPricing(proModel);
-      expect(p.inputPerMillionUsd).toBe(1.25);
-      expect(p.outputPerMillionUsd).toBe(10);
+    // 5cb1e22: canonical, provider-prefixed and case-folded aliases must
+    // keep the same input, output and cache rates.
+    const flash = {
+      inputPerMillionUsd: 0.15,
+      outputPerMillionUsd: 0.6,
+      cacheReadPerMillionUsd: 0.0375,
+      cacheWritePerMillionUsd: 0.15,
+    };
+    const pro = {
+      inputPerMillionUsd: 1.25,
+      outputPerMillionUsd: 10,
+      cacheReadPerMillionUsd: 0.3125,
+      cacheWritePerMillionUsd: 1.25,
+    };
+    for (const [names, price] of [
+      [["3.6-flash", "4-argon", "4-helium", "helium"], flash],
+      [
+        ["3-pro", "4-carbon", "4-hydrogen", "4-neon", "5-next", "exp-1206"],
+        pro,
+      ],
+    ] as const) {
+      for (const name of names) {
+        for (const prefix of ["", "google/", "models/"]) {
+          const model = prefix + "gemini-" + name;
+          expect(getModelPricing(model), model).toEqual(price);
+          expect(getModelPricing(model.toUpperCase()), model).toEqual(price);
+        }
+      }
     }
   });
 });

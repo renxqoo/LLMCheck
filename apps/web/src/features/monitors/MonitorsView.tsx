@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import { DEFAULT_CONCURRENCY } from "@llmcheck/spec";
 import type {
   MonitorHeatmap,
   MonitorHeatmapRange,
@@ -124,17 +125,15 @@ export function MonitorsView({
     }
   };
 
-  const handleCreated = async (message?: string) => {
-    setError(null);
-    setShowCreate(false);
-    if (message) {
-      setStatusMsg(message);
-    }
+  const handleCreated = async (message: string, partial = false) => {
+    setError(partial ? message : null);
+    setStatusMsg(partial ? null : message);
+    if (!partial) setShowCreate(false);
     await Promise.all([reload(), onMonitorsChanged?.()]);
   };
 
   return (
-    <div className="bento-stack">
+    <div className="bento-stack" style={{ overflowWrap: "anywhere" }}>
       <div className="page-header">
         <div>
           <h1 className="page-title">
@@ -271,7 +270,13 @@ export function MonitorsView({
                         />
                       </div>
                       <p className="card-desc mono">
-                        {m.targetName} · {m.model} · {m.protocol}
+                        {m.targetName} · {m.model} · {m.protocol} ·{" "}
+                        {m.concurrency == null && (m.testSetId || m.testSetName)
+                          ? t("并发数跟随测试集", "TestSet concurrency")
+                          : t(
+                              `并发 ${m.concurrency ?? DEFAULT_CONCURRENCY}`,
+                              `Concurrency ${m.concurrency ?? DEFAULT_CONCURRENCY}`,
+                            )}
                       </p>
                     </div>
                     <div className="row gap-xs">

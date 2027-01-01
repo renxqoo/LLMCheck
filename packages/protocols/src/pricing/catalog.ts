@@ -4,8 +4,8 @@ import { join } from "node:path";
 import type { ProtocolId, UsageMetrics } from "@llmcheck/spec";
 import pricingCatalogJson from "../pricing-catalog.json" with { type: "json" };
 import {
+  effectiveInputTokens,
   effectiveOutputTokens,
-  isCacheExclusiveUsage,
 } from "../usage/accounting.ts";
 
 export interface ModelPricing {
@@ -123,22 +123,19 @@ export function estimateCostUsd(
   protocol?: ProtocolId,
 ): number {
   const pricing = getModelPricing(model);
-  const rawInput = nonNeg(usage.inputTokens);
+  const input = effectiveInputTokens(usage, protocol);
   const cacheCreate = nonNeg(usage.cacheCreationInputTokens);
   const cacheRead = nonNeg(usage.cacheReadInputTokens);
-  const output = effectiveOutputTokens(usage);
+  const output = effectiveOutputTokens(usage, protocol);
 
-  const exclusive = isCacheExclusiveUsage(usage, protocol);
-  const nonCachedInput = exclusive
-    ? rawInput
-    : Math.max(0, rawInput - cacheRead - cacheCreate);
+  const nonCachedInput = Math.max(0, input - cacheRead - cacheCreate);
 
+  // Keep sub-microdollar reads until they are added to the run total.
   const cost =
-    (nonCachedInput / 1_000_000) * nonNeg(pricing.inputPerMillionUsd) +
-    (cacheCreate / 1_000_000) * nonNeg(pricing.cacheWritePerMillionUsd) +
-    (cacheRead / 1_000_000) * nonNeg(pricing.cacheReadPerMillionUsd) +
-    (output / 1_000_000) * nonNeg(pricing.outputPerMillionUsd);
-  return Number.isFinite(cost)
-    ? Math.max(0, Math.round(cost * 1_000_000) / 1_000_000)
-    : 0;
+    (nonCachedInput * nonNeg(pricing.inputPerMillionUsd) +
+      cacheCreate * nonNeg(pricing.cacheWritePerMillionUsd) +
+      cacheRead * nonNeg(pricing.cacheReadPerMillionUsd) +
+      output * nonNeg(pricing.outputPerMillionUsd)) /
+    1_000_000;
+  return Number.isFinite(cost) ? cost : 0;
 }

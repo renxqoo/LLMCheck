@@ -10,6 +10,7 @@ import type {
   RunDetail,
   RunEvent,
   RunStatus,
+  StabilityOptions,
 } from "@llmcheck/spec";
 import {
   ALPHA_LOWER,
@@ -24,6 +25,8 @@ import {
   RunEventChannel,
   SqliteStore,
   computeScorecard,
+  computeRunSummaryMetrics,
+  extractEvaluationMetrics,
   diffRunDetails,
   dispatchMonitorAlerts,
   emptyScorecard,
@@ -32,7 +35,7 @@ import {
   protectApiKeyRef,
   resolveApiKeyRef,
 } from "../src/index.ts";
-import { FaultyRelayMockServer } from "../src/testing/faulty-relay-mock.ts";
+import { FaultyRelayMockServer } from "@llmcheck/test-fixtures";
 
 function makeCase(
   overrides: Partial<CaseResult> & { caseId: string; status: CaseStatus },
@@ -564,8 +567,8 @@ describe("@llmcheck/core property & invariant tests", () => {
     );
   });
 
-  test("INV-13c: RunEventChannel backfills evicted events (>1000) from disk with zero gaps; concurrent Idempotency-Key deduplicates; alert redirects blocked & URLs redacted", async () => {
-    // 1. RunEventChannel >1000-event disk backfill
+  test("INV-13c: RunEventChannel backfills evicted events without gaps, concurrent requests deduplicate and alerts block redirects and redact URLs", async () => {
+    // 1. Resume from a cursor older than the channel's retained history.
     const persisted: RunEvent[] = [];
     const channel = new RunEventChannel(
       (afterSeq) => persisted.filter((e) => e.seq > afterSeq),
@@ -924,122 +927,19 @@ describe("@llmcheck/core property & invariant tests", () => {
     }
   });
 
-  test("BUG-2c, BUG-4 & BUG-5: reasoning-model usage reconciliation passes honestly (while still catching real inflation), HTTP 502 streaming fails cleanly with zero TTFT pollution, and stability p95_ttft_sla rejects 0-sample runs", async () => {
+  async function runChatRelay(
+    fetch: (req: Request) => Response | Promise<Response>,
+    suites: Array<"usage" | "protocol" | "stability">,
+    stability?: StabilityOptions,
+  ): Promise<RunDetail> {
     const dir = mkdtempSync(join(tmpdir(), "rp-live-regressions-"));
-    let serverMode: "honest_reasoning" | "inflated_reasoning" | "http_502" =
-      "honest_reasoning";
-
-    const reasoningChain =
-      "Let me carefully analyze each of the four architectural requirements step by step so the summary is concise, accurate, and covers redaction, streaming SSE validation, reasoning signature preservation, and budget circuit breakers. ".repeat(
-        3,
-      );
-    const visibleAnswer =
-      "- Telemetry enforces secret redaction and deterministic SSE/tool-call validation.\n- Reasoning signatures and budget circuit breakers guard integrity and cost.";
-
-    const srv = Bun.serve({
-      port: 0,
-      hostname: "127.0.0.1",
-      async fetch(req) {
-        if (serverMode === "http_502") {
-          return new Response(
-            JSON.stringify({ error: { message: "Bad Gateway" } }),
-            {
-              status: 502,
-              headers: { "content-type": "application/json" },
-            },
-          );
-        }
-        const body = (await req.json()) as {
-          stream?: boolean;
-          messages?: Array<{ content?: string }>;
-        };
-        const promptText = String(body.messages?.[0]?.content ?? "");
-        const inTokens = Math.max(20, Math.round(promptText.length / 4));
-        const realReasonTok = Math.round(reasoningChain.length / 4);
-        const realVisTok = Math.round(visibleAnswer.length / 4);
-        const mult = serverMode === "inflated_reasoning" ? 3 : 1;
-        const reportedOut = (realReasonTok + realVisTok) * mult;
-        const reportedReason = realReasonTok * mult;
-
-        if (body.stream) {
-          const chunks = [
-            `data: ${JSON.stringify({
-              id: "chatcmpl-reason-s",
-              model: "deepseek-flash",
-              choices: [
-                { index: 0, delta: { reasoning_content: reasoningChain } },
-              ],
-            })}\n\n`,
-            `data: ${JSON.stringify({
-              id: "chatcmpl-reason-s",
-              model: "deepseek-flash",
-              choices: [
-                {
-                  index: 0,
-                  delta: { content: visibleAnswer },
-                  finish_reason: "stop",
-                },
-              ],
-              usage: {
-                prompt_tokens: inTokens,
-                completion_tokens: reportedOut,
-                total_tokens: inTokens + reportedOut,
-                completion_tokens_details: { reasoning_tokens: reportedReason },
-              },
-            })}\n\n`,
-            "data: [DONE]\n\n",
-          ];
-          return new Response(chunks.join(""), {
-            status: 200,
-            headers: { "content-type": "text/event-stream" },
-          });
-        }
-
-        return new Response(
-          JSON.stringify({
-            id: "chatcmpl-reason-ns",
-            model: "deepseek-flash",
-            choices: [
-              {
-                index: 0,
-                message: {
-                  role: "assistant",
-                  reasoning_content: reasoningChain,
-                  content: visibleAnswer,
-                },
-                finish_reason: "stop",
-              },
-            ],
-            usage: {
-              prompt_tokens: inTokens,
-              completion_tokens: reportedOut,
-              total_tokens: inTokens + reportedOut,
-              completion_tokens_details: { reasoning_tokens: reportedReason },
-            },
-          }),
-          {
-            status: 200,
-            headers: { "content-type": "application/json" },
-          },
-        );
-      },
-    });
-
+    const srv = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch });
     const engine = new RelayAuditEngine({
       storeOptions: { dataDir: dir, dbPath: join(dir, "test.db") },
     });
-    const baseUrl = `http://127.0.0.1:${srv.port}/v1`;
-    const runPlan = async (
-      suites: Array<"usage" | "protocol" | "stability">,
-      stability?: {
-        concurrency: number;
-        requestsPerWave: number;
-        waves: number;
-        maxP95TtftMs: number;
-      },
-    ): Promise<RunDetail> => {
+    try {
       const handle = await engine.startRun({
-        baseUrl,
+        baseUrl: `${srv.url.origin}/v1`,
         apiKey: "sk-test-key",
         models: ["deepseek-flash"],
         protocols: ["openai-chat"],
@@ -1055,70 +955,277 @@ describe("@llmcheck/core property & invariant tests", () => {
       const detail = engine.getRun(summary.id);
       expect(detail).toBeDefined();
       return detail!;
-    };
-
-    try {
-      // 1. Honest reasoning model passes usage reconciliation without false inflation
-      serverMode = "honest_reasoning";
-      const honestRun = await runPlan(["usage"]);
-      const honestRecon = honestRun.cases.find((c) =>
-        c.caseId.endsWith(".reconciliation"),
-      );
-      expect(honestRecon?.status).toBe("passed");
-      expect(
-        honestRecon?.assertions.find((a) => a.id === "no_token_inflation")
-          ?.passed,
-      ).toBe(true);
-
-      // 2. Inflated reasoning model (3x real thinking + visible tokens) STILL fails no_token_inflation
-      serverMode = "inflated_reasoning";
-      const inflatedRun = await runPlan(["usage"]);
-      const inflatedRecon = inflatedRun.cases.find((c) =>
-        c.caseId.endsWith(".reconciliation"),
-      );
-      expect(inflatedRecon?.status).toBe("failed");
-      expect(
-        inflatedRecon?.assertions.find((a) => a.id === "no_token_inflation")
-          ?.passed,
-      ).toBe(false);
-
-      // 3. BUG-4 & BUG-5: HTTP 502 fails all streaming checks cleanly, leaves ttftDistribution empty, and fails stability p95_ttft_sla without "n/ams"
-      serverMode = "http_502";
-      const errRun = await runPlan(["protocol", "stability"], {
-        concurrency: 2,
-        requestsPerWave: 2,
-        waves: 1,
-        maxP95TtftMs: 5000,
-      });
-      expect(errRun.ttftDistribution).toBeUndefined();
-
-      const streamCase = errRun.cases.find((c) =>
-        c.caseId.endsWith(".streaming"),
-      );
-      expect(streamCase?.status).toBe("failed");
-      for (const id of [
-        "sse_content_type",
-        "sse_lifecycle",
-        "stream_non_empty_text",
-        "utf8_integrity",
-        "anti_fake_streaming",
-        "stream_smoothness",
-      ]) {
-        expect(streamCase?.assertions.find((a) => a.id === id)?.passed).toBe(
-          false,
-        );
-      }
-
-      const stabCase = errRun.cases.find((c) => c.suiteId === "stability");
-      const p95Assertion = stabCase?.assertions.find(
-        (a) => a.id === "p95_ttft_sla",
-      );
-      expect(p95Assertion?.passed).toBe(false);
-      expect(p95Assertion?.message).not.toContain("n/ams");
     } finally {
       await engine.dispose();
-      srv.stop(true);
+      await srv.stop(true);
       rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  function sse(body: string, status = 200) {
+    return new Response(body, {
+      status,
+      headers: { "content-type": "text/event-stream" },
+    });
+  }
+
+  // Exercise both reasoning-heavy and answer-heavy completions. The reported
+  // total includes reasoning even when the relay withholds the reasoning text.
+  for (const exposure of ["visible", "hidden"]) {
+    test.each([
+      [3, 1],
+      [1, 2],
+    ] as const)(
+      `BUG-2c: ${exposure} reasoning (×%i) reconciles with the answer (×%i) and exposes inflated usage`,
+      async (reasoningRepeats, answerRepeats) => {
+        const reasoningChain =
+          "Let me carefully analyze each of the four architectural requirements step by step so the summary is concise, accurate, and covers redaction, streaming SSE validation, reasoning signature preservation, and budget circuit breakers. ".repeat(
+            reasoningRepeats,
+          );
+        const visibleAnswer =
+          "- Telemetry enforces secret redaction and deterministic SSE/tool-call validation.\n- Reasoning signatures and budget circuit breakers guard integrity and cost.".repeat(
+            answerRepeats,
+          );
+        const thinking = exposure === "visible" ? reasoningChain : undefined;
+
+        for (const multiplier of [1, 3]) {
+          const reasoningTokens =
+            Math.round(reasoningChain.length / 4) * multiplier;
+          const outputTokens =
+            reasoningTokens + Math.round(visibleAnswer.length / 4) * multiplier;
+          const run = await runChatRelay(
+            async (req) => {
+              const body = (await req.json()) as {
+                stream?: boolean;
+                messages: Array<{ content: string }>;
+              };
+              const inputTokens = Math.max(
+                20,
+                Math.round(body.messages[0]!.content.length / 4),
+              );
+              const usage = {
+                prompt_tokens: inputTokens,
+                completion_tokens: outputTokens,
+                total_tokens: inputTokens + outputTokens,
+                completion_tokens_details: {
+                  reasoning_tokens: reasoningTokens,
+                },
+              };
+              const model = "deepseek-flash";
+              if (!body.stream) {
+                return Response.json({
+                  id: "chatcmpl-reason-ns",
+                  model,
+                  choices: [
+                    {
+                      index: 0,
+                      message: {
+                        role: "assistant",
+                        reasoning_content: thinking,
+                        content: visibleAnswer,
+                      },
+                      finish_reason: "stop",
+                    },
+                  ],
+                  usage,
+                });
+              }
+              const base = { id: "chatcmpl-reason-s", model };
+              const frames = [
+                {
+                  ...base,
+                  choices: [
+                    { index: 0, delta: { reasoning_content: thinking } },
+                  ],
+                },
+                {
+                  ...base,
+                  choices: [
+                    {
+                      index: 0,
+                      delta: { content: visibleAnswer },
+                      finish_reason: "stop",
+                    },
+                  ],
+                  usage,
+                },
+              ];
+              return sse(
+                frames
+                  .map((frame) => `data: ${JSON.stringify(frame)}\n\n`)
+                  .join("") + "data: [DONE]\n\n",
+              );
+            },
+            ["usage"],
+          );
+          const recon = run.cases.find((c) =>
+            c.caseId.endsWith(".reconciliation"),
+          );
+          expect(recon?.usageAudit?.reported).toMatchObject({
+            outputTokens,
+            reasoningTokens,
+          });
+          expect(recon?.status).toBe(multiplier === 1 ? "passed" : "failed");
+          expect(
+            recon?.assertions.find((a) => a.id === "no_token_inflation")
+              ?.passed,
+          ).toBe(multiplier === 1);
+        }
+      },
+    );
+  }
+
+  const completeStream =
+    'data: {"choices":[{"index":0,"delta":{"content":"OK"},"finish_reason":"stop"}],"usage":{"completion_tokens":1}}\n\ndata: [DONE]\n\n';
+  const error = { error: { message: "Bad Gateway" } };
+  const stability = {
+    concurrency: 2,
+    requestsPerWave: 2,
+    waves: 1,
+    maxP95TtftMs: 5000,
+  };
+  for (const format of ["JSON", "SSE"]) {
+    test.each([502, 401, 200])(
+      `BUG-4 & BUG-5: ${format} failure at HTTP %i fails streaming checks and leaves the P95 SLA without samples`,
+      async (status) => {
+        const run = await runChatRelay(
+          () => {
+            if (format === "JSON") return Response.json(error, { status });
+            // A valid-looking stream cannot override HTTP failure. Conversely,
+            // a later error invalidates earlier output even on a 200 response.
+            if (status !== 200) return sse(completeStream, status);
+            return sse(
+              'data: {"choices":[{"index":0,"delta":{"content":"Partial"}}]}\n\n' +
+                `data: ${JSON.stringify(error)}\n\n`,
+            );
+          },
+          ["protocol", "stability"],
+          stability,
+        );
+        expect(run.ttftDistribution).toBeUndefined();
+        expect(run.ttfcDistribution).toBeUndefined();
+
+        const streamCase = run.cases.find((c) =>
+          c.caseId.endsWith(".streaming"),
+        );
+        expect(streamCase?.status).toBe("failed");
+        for (const id of [
+          "sse_content_type",
+          "sse_lifecycle",
+          "stream_non_empty_text",
+          "utf8_integrity",
+          "anti_fake_streaming",
+          "stream_smoothness",
+          "stream_usage",
+        ]) {
+          expect(streamCase?.assertions.find((a) => a.id === id)?.passed).toBe(
+            false,
+          );
+        }
+
+        const stabCase = run.cases.find((c) => c.suiteId === "stability");
+        expect(stabCase?.metrics).toMatchObject({
+          statusCounts: { [status]: stability.requestsPerWave },
+          okCount: 0,
+          ttftDistribution: { count: 0 },
+        });
+        const p95 = stabCase?.assertions.find((a) => a.id === "p95_ttft_sla");
+        expect(p95?.passed).toBe(false);
+        expect(p95?.message).not.toContain("n/ams");
+        expect(p95?.actual).not.toContain("n/ams");
+      },
+    );
+  }
+
+  test.each([1, 3])(
+    "BUG-5: the P95 SLA excludes errors in a mixed batch with %i successes",
+    async (successes) => {
+      let remaining = successes;
+      const run = await runChatRelay(
+        () =>
+          remaining-- > 0
+            ? sse(completeStream)
+            : Response.json(error, { status: 502 }),
+        ["stability"],
+        { ...stability, requestsPerWave: successes + 1 },
+      );
+      const stabCase = run.cases.find((c) => c.suiteId === "stability");
+      expect(stabCase?.metrics).toMatchObject({
+        totalCount: successes + 1,
+        okCount: successes,
+        ttftDistribution: { count: successes },
+      });
+      expect(
+        stabCase?.assertions.find((a) => a.id === "p95_ttft_sla")?.passed,
+      ).toBe(true);
+    },
+  );
+});
+
+test("Verified cache rates agree across scoring and summary, excluding fake hits and judge tokens", () => {
+  forAll({ seed: 0x511cc53, trials: 100 }, (rng) => {
+    const good = rng.int(1, 999);
+    const fake = rng.int(1, 999);
+    const retries = rng.int(1000, 2000);
+    const judge = rng.int(1, 500);
+    const cases = rng.shuffle(
+      [false, true].map((suspect) =>
+        makeCase({
+          caseId: suspect ? "suspect" : "good",
+          status: suspect ? "failed" : "passed",
+          usage: {
+            inputTokens: 1000,
+            cacheReadInputTokens: suspect ? fake : good,
+          },
+          usageAudit: {
+            reported: {},
+            estimatedLocalInputTokens: 1000,
+            estimatedLocalOutputTokens: 1,
+            anomalies: suspect
+              ? ["Suspected fabricated cache_read tokens"]
+              : ["fake streaming"],
+            cacheSpeedupRatio: suspect ? 11 : 2,
+            cacheReadObserved: true,
+          },
+        }),
+      ),
+    );
+    const summaryMetrics = computeRunSummaryMetrics(
+      cases,
+      {
+        totalInputTokens: 2000 + retries + judge,
+        totalOutputTokens: 10,
+        totalTokens: 2010 + retries + judge,
+        estimatedCostUsd: 0,
+        budgetLimitUsd: 1,
+        exceeded: false,
+      },
+      { costUsd: 0, inputTokens: judge, outputTokens: 0 },
+    );
+    const global = extractEvaluationMetrics({ cases, summaryMetrics });
+    const hit = Math.round((1000 * good) / (2000 + retries)) / 10;
+    expect(summaryMetrics.economics).toMatchObject({
+      totalCacheReadTokens: good + fake,
+      cacheHitRatePct: hit,
+      cacheSpeedupRatio: 2,
+    });
+    expect(global["cache.hitRatePct"]).toBe(hit);
+    expect(global["cache.savingsPct"]).toBe(
+      summaryMetrics.economics.cacheSavingsPct,
+    );
+    expect(global["cache.speedupRatio"]).toBe(2);
+    for (const caseId of ["good", "suspect"]) {
+      const scoped = extractEvaluationMetrics({
+        cases,
+        summaryMetrics,
+        scope: { caseId },
+      });
+      expect(scoped["cache.hitRatePct"]).toBe(
+        caseId === "good" ? good / 10 : 0,
+      );
+      expect(scoped["cache.speedupRatio"]).toBe(
+        caseId === "good" ? 2 : undefined,
+      );
     }
   });
 });

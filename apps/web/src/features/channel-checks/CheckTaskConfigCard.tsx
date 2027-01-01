@@ -30,7 +30,8 @@ import {
 interface CheckTaskConfigCardProps {
   drivers: DriverStatusItem[];
   testSets?: TestSetSummary[];
-  testSetName?: string;
+  selectedTestSet: TestSetSummary | null;
+  staleTestSet: boolean;
   level: ChannelCheckInput["level"];
   levelLabels: Readonly<Record<ChannelCheckInput["level"], string>>;
   protocols: ProtocolId[];
@@ -38,6 +39,7 @@ interface CheckTaskConfigCardProps {
   tasks: ChannelCheckInput["tasks"];
   steps: number;
   rounds: number;
+  concurrencyField: React.ReactNode;
   maxUsd: number;
   includePromptCache: boolean;
   totalRuns: number;
@@ -45,7 +47,7 @@ interface CheckTaskConfigCardProps {
   issues?: readonly ChannelCheckValidationIssue[];
   estimate: string;
   onSelectLevel: (level: ChannelCheckInput["level"]) => void;
-  onSelectTestSet?: (name: string) => void;
+  onSelectTestSet: (set: TestSetSummary | null) => void;
   onToggleProtocol: (protocol: ProtocolId) => void;
   onToggleTask: (task: CursorTemplate) => void;
   onToggleAgent: (agent: CursorDriver) => void;
@@ -57,10 +59,15 @@ interface CheckTaskConfigCardProps {
   onStartCheck: () => void;
 }
 
+function revisionKey(set: TestSetSummary) {
+  return `${set.id}:${set.version}`;
+}
+
 export function CheckTaskConfigCard({
   drivers,
   testSets = [],
-  testSetName = "",
+  selectedTestSet,
+  staleTestSet,
   level,
   levelLabels,
   protocols,
@@ -68,6 +75,7 @@ export function CheckTaskConfigCard({
   tasks,
   steps,
   rounds,
+  concurrencyField,
   maxUsd,
   includePromptCache,
   totalRuns,
@@ -88,8 +96,8 @@ export function CheckTaskConfigCard({
 }: CheckTaskConfigCardProps) {
   const { locale, t } = useI18n();
   const agentOnly = level === "agent";
-  const usingCustomTestSet = Boolean(testSetName.trim());
-  const selectedTestSet = testSets.find((ts) => ts.name === testSetName);
+  const usingCustomTestSet = Boolean(selectedTestSet);
+  const selection = selectedTestSet ? revisionKey(selectedTestSet) : "";
 
   const levelDesc: Record<ChannelCheckInput["level"], string> = {
     quick: t(
@@ -124,7 +132,7 @@ export function CheckTaskConfigCard({
         </div>
       </div>
 
-      {testSets.length > 0 && onSelectTestSet && (
+      {(testSets.length > 0 || staleTestSet) && (
         <label className="field mb-md">
           <span>
             {t(
@@ -133,9 +141,22 @@ export function CheckTaskConfigCard({
             )}
           </span>
           <select
-            value={testSetName}
-            onChange={(e) => onSelectTestSet(e.target.value)}
+            value={selection}
+            onChange={(e) => {
+              const key = e.target.value;
+              if (!key) return onSelectTestSet(null);
+              const next = testSets.find((ts) => revisionKey(ts) === key);
+              if (next) onSelectTestSet(next);
+            }}
           >
+            {staleTestSet && selectedTestSet && (
+              <option value={selection} disabled>
+                {t(
+                  `${selectedTestSet.name} 已变更或删除，请重新选择`,
+                  `${selectedTestSet.name} changed or was removed. Reselect a test set.`,
+                )}
+              </option>
+            )}
             <option value="">
               {t(
                 "按内置验收档位运行（默认）",
@@ -152,7 +173,7 @@ export function CheckTaskConfigCard({
                   ).title
                 : ts.title;
               return (
-                <option key={ts.id} value={ts.name}>
+                <option key={ts.id} value={revisionKey(ts)}>
                   {ts.isTemplate
                     ? t("[模板] ", "[Template] ")
                     : `[v${ts.version}] `}
@@ -165,7 +186,7 @@ export function CheckTaskConfigCard({
         </label>
       )}
 
-      {usingCustomTestSet && selectedTestSet && (
+      {selectedTestSet && !staleTestSet && (
         <div className="inset-tile stack-xs mb-md">
           <div className="row-between row-wrap gap-xs">
             <strong>{selectedTestSet.title}</strong>
@@ -337,6 +358,7 @@ export function CheckTaskConfigCard({
         </label>
       </div>
 
+      {concurrencyField}
       <div className="inset-tile mt-sm">
         <div className="inset-tile-label">
           {t("批次预估", "Batch Estimate")}
@@ -350,8 +372,8 @@ export function CheckTaskConfigCard({
         </div>
         <div className="inset-tile-sub">
           {t(
-            "至少 3 轮全通过才推荐主备。",
-            "At least 3 passing rounds are required for Primary/Backup recommendation.",
+            "每轮可并行检测多个渠道与模型组合。全部完成后再进行下一轮，至少 3 轮全通过才推荐主备。",
+            "Channel and model pairs run in parallel within each round. Each round finishes before the next begins. Primary and backup recommendations require at least 3 passing rounds.",
           )}
           {totalRuns > MAX_CHECK_RUNS
             ? t(

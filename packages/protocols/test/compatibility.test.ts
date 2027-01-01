@@ -5,7 +5,9 @@ import {
   callImageGeneration,
   assistantMessage,
   executeRawProtocolRequest,
+  parseAnthropicMessagesJson,
   parseAnthropicMessagesSse,
+  parseGeminiGenerateJson,
   parseGeminiGenerateSse,
   parseOpenAiChatJson,
   buildOpenAiChatRequest,
@@ -23,6 +25,97 @@ const tools = [
   },
 ];
 const user = { role: "user" as const, content: "Find the number" };
+test("Messages replays each thinking block unchanged across JSON and every signature split", () => {
+  const first = { type: "thinking", thinking: "first", signature: "sig-A" };
+  const hidden = { type: "redacted_thinking", data: "opaque" };
+  const last = { type: "thinking", thinking: "last", signature: "sig-B" };
+  const content = [first, hidden, last];
+  const json = parseAnthropicMessagesJson(
+    200,
+    JSON.stringify({ content }),
+    {},
+    { totalMs: 1 },
+  );
+  function replay(message: NormalizedMessage) {
+    return buildAnthropicMessagesRequest("http://localhost", "fixture", {
+      protocol: "anthropic-messages",
+      model: "fixture",
+      messages: [message],
+    }).body.messages;
+  }
+  expect(replay(assistantMessage(json))).toEqual([
+    { role: "assistant", content },
+  ]);
+
+  for (let cut = 0; cut <= last.signature.length; cut++) {
+    const events = [
+      { type: "message_start" },
+      ...content.flatMap((block, index) => [
+        {
+          type: "content_block_start",
+          index,
+          content_block:
+            "signature" in block
+              ? {
+                  type: "thinking",
+                  thinking: block.thinking.slice(0, 1),
+                  signature: block.signature.slice(0, cut),
+                }
+              : block,
+        },
+        ...("signature" in block
+          ? [
+              {
+                type: "content_block_delta",
+                index,
+                delta: {
+                  type: "thinking_delta",
+                  thinking: block.thinking.slice(1),
+                },
+              },
+              {
+                type: "content_block_delta",
+                index,
+                delta: {
+                  type: "signature_delta",
+                  signature: block.signature.slice(cut),
+                },
+              },
+            ]
+          : []),
+        { type: "content_block_stop", index },
+      ]),
+      { type: "message_stop" },
+    ];
+    const sse = parseAnthropicMessagesSse({
+      statusCode: 200,
+      frames: events.map((event) => ({
+        data: JSON.stringify(event),
+        isComment: false,
+      })),
+      utf8Corrupted: false,
+      invalidJsonFrames: 0,
+      abortedEarly: false,
+      rawBodyText: "",
+      headers: {},
+      totalMs: 1,
+    });
+    expect(sse.streamValidation?.stateTransitionsValid).toBe(true);
+    expect(assistantMessage(sse)).toEqual(assistantMessage(json));
+    expect(replay(assistantMessage(sse))).toEqual([
+      { role: "assistant", content },
+    ]);
+  }
+  expect(
+    replay({ ...assistantMessage(json), thinkingSignature: "override" }),
+  ).toEqual([
+    {
+      role: "assistant",
+      content: [first, hidden, { ...last, signature: "override" }],
+    },
+  ]);
+});
+
 for (const stream of [false, true]) {
   test(
     "Gemini signed parallel calls and native IDs survive three Agent turns stream=" +
@@ -569,3 +662,44 @@ for (const stream of [false, true]) {
     },
   );
 }
+
+test("all adapters reject the same HTTP 200 error envelopes as the wire observer", () => {
+  for (const envelope of [
+    { type: "error", message: "bad request" },
+    { error: { message: "overloaded" } },
+    { type: "response.failed" },
+    { status: "failed" },
+    { status: "cancelled" },
+    {
+      type: "response.completed",
+      response: { status: "failed", usage: { output_tokens: 3 } },
+    },
+  ]) {
+    const data = JSON.stringify(envelope);
+    for (const [json, stream] of [
+      [parseOpenAiChatJson, parseOpenAiChatSse],
+      [parseOpenAiResponsesJson, parseOpenAiResponsesSse],
+      [parseAnthropicMessagesJson, parseAnthropicMessagesSse],
+      [parseGeminiGenerateJson, parseGeminiGenerateSse],
+    ] as const) {
+      const result = json(200, data, {}, { totalMs: 1 });
+      expect(result.ok).toBe(false);
+      expect(result.errorBody).toBeDefined();
+      const streamed = stream({
+        statusCode: 200,
+        frames: [{ data, isComment: false }],
+        hasDoneSentinel: false,
+        utf8Corrupted: false,
+        invalidJsonFrames: 0,
+        abortedEarly: false,
+        rawBodyText: data,
+        headers: {},
+        totalMs: 1,
+      });
+      expect(streamed.ok).toBe(false);
+      expect(streamed.errorBody).toBeDefined();
+      if (stream === parseOpenAiResponsesSse && envelope.response)
+        expect(streamed.usage.outputTokens).toBe(3);
+    }
+  }
+});

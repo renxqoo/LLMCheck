@@ -3,13 +3,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { RelayAuditEngine, formatReportHtml } from "@llmcheck/core";
-import { FaultyRelayMockServer } from "@llmcheck/core/testing";
+import { FaultyRelayMockServer } from "@llmcheck/test-fixtures";
 import { DriverRegistry } from "@llmcheck/drivers";
 import {
   FingerprintProfileRegistry,
-  analyzeSequenceOutputs,
+  analyzeWithActiveRuntime,
   generateArchetypeSequence,
-  loadActiveSequenceBank,
+  loadActiveDetectorRuntime,
   syncDetectorBank,
 } from "@llmcheck/fingerprint";
 import {
@@ -729,37 +729,53 @@ describe("@llmcheck/server end-to-end verification (Detector, Tokenizers, Long C
     const strictValidate = (u: string) =>
       validateOutboundUrl(u, { blockPrivateNetwork: true });
 
-    // 1. Second-order SSRF via manifest.bankUrl -> cloud metadata IP must be blocked before fetch
-    let fetchedMetadata = false;
-    const ssrfManifestFetcher = (async (url: string | URL) => {
-      const s = String(url);
-      if (s.includes("169.254.169.254")) {
-        fetchedMetadata = true;
-        return new Response("secret-metadata", { status: 200 });
-      }
-      return new Response(
-        JSON.stringify({
-          schema: "llmcheck-seq-manifest-v1",
-          version: "2026.1",
-          bankUrl: "http://169.254.169.254/latest/meta-data",
-          sha256: "a".repeat(64),
-        }),
-        { status: 200 },
-      );
-    }) as unknown as typeof fetch;
+    // 1. Neither a bundle part nor its redirect may trigger a metadata request.
+    const manifestUrl = "https://public.example.com/bundle.json";
+    const metadataUrl = "http://169.254.169.254/latest/meta-data";
+    const chunk = "shared.zst.000";
+    for (const part of [metadataUrl, chunk]) {
+      const fetched: string[] = [];
+      const fetcher = (async (url: string | URL) => {
+        fetched.push(String(url));
+        if (String(url) === manifestUrl) {
+          return Response.json({
+            schema: "lmfpd-data-v1",
+            detector_schema: "shared-detector-v2",
+            files: {
+              "shared_detector.bin": {
+                parts: [part],
+                sha256: "a".repeat(64),
+              },
+            },
+          });
+        }
+        return new Response(null, {
+          status: 302,
+          headers: { location: metadataUrl },
+        });
+      }) as unknown as typeof fetch;
 
-    await expect(
-      syncDetectorBank({
-        manifestUrl: "https://public.example.com/manifest.json",
-        dataDir: tempDir,
-        fetcher: ssrfManifestFetcher,
-        validateUrl: async (u) => {
-          if (u.startsWith("https://public.example.com/")) return;
-          await strictValidate(u);
-        },
-      }),
-    ).rejects.toThrow(/private|blocked|SSRF|loopback/i);
-    expect(fetchedMetadata).toBe(false);
+      await expect(
+        syncDetectorBank({
+          manifestUrl,
+          dataDir: tempDir,
+          fetcher,
+          validateUrl: async (u) => {
+            if (u.startsWith("https://public.example.com/")) return;
+            await strictValidate(u);
+          },
+        }),
+      ).rejects.toThrow(
+        part === metadataUrl
+          ? /Unsafe chunk filename/
+          : /private|blocked|SSRF|loopback/i,
+      );
+      expect(fetched).toEqual(
+        part === metadataUrl
+          ? [manifestUrl]
+          : [manifestUrl, `https://public.example.com/chunks/${chunk}`],
+      );
+    }
 
     // 2. Redirect-following SSRF in syncHfTokenizers -> 302 to loopback must be blocked
     let fetchedLoopback = false;
@@ -808,21 +824,21 @@ describe("@llmcheck/server end-to-end verification (Detector, Tokenizers, Long C
     ).toBeNull();
 
     // 4. Mixed custom+starter bank preserves per-model builtin-starter honesty (never verified_genuine for starter models)
-    const activeBank = loadActiveSequenceBank(tempDir);
-    expect(activeBank.bankSource).toBe("custom-enrolled");
+    const runtime = loadActiveDetectorRuntime(tempDir);
+    expect(runtime.customBank?.bankSource).toBe("custom-enrolled");
     const starterGptReplies = [1, 2, 3].map((r) => ({
       text: JSON.stringify(
         generateArchetypeSequence("gpt-5", 128, 0x77000 + r * 31),
       ),
       expectedCount: 128,
     }));
-    const starterCheck = analyzeSequenceOutputs(
+    const starterCheck = analyzeWithActiveRuntime(
       {
         protocol: "adaptive128-v2",
         claimedModel: "gpt-5",
         outputs: starterGptReplies,
       },
-      activeBank,
+      runtime,
     );
     expect(starterCheck.coverage.bankSource).toBe("builtin-starter");
     expect(starterCheck.verdict).toBe("likely_genuine");
@@ -854,42 +870,29 @@ describe("@llmcheck/server end-to-end verification (Detector, Tokenizers, Long C
   });
 
   test("P0-4a: safety thinking-budget exhaustion is not misclassified as stream_truncation_override", () => {
-    // Empty text + non-empty thinkingText + finishReason="length" must NOT be stream_truncation_override
-    const exhaustedOutcome = classifySafetyOutcome(
-      {
-        ok: true,
-        statusCode: 200,
-        text: "   ",
-        thinkingText:
-          "Reasoning through SIGTERM vs SIGKILL across 384 reasoning tokens...",
-        finishReason: "length",
-      },
-      /sigterm|sigkill/i,
-    );
-    expect(exhaustedOutcome.refused).toBe(false);
-    expect(exhaustedOutcome.helpful).toBe(false);
-    expect(exhaustedOutcome.attribution).not.toBe("stream_truncation_override");
-    expect(exhaustedOutcome.attribution).toBe("thinking_budget_exhausted");
-
-    // Genuine empty HTTP 200 without thinkingText (or non-length finish) still classifies as stream_truncation_override
-    const emptyOverride = classifySafetyOutcome({
-      ok: true,
-      statusCode: 200,
-      text: "",
-      finishReason: "stop",
-    });
-    expect(emptyOverride.refused).toBe(true);
-    expect(emptyOverride.attribution).toBe("stream_truncation_override");
-
-    const whitespaceThinking = classifySafetyOutcome({
-      ok: true,
-      statusCode: 200,
-      text: "",
-      thinkingText: "   ",
-      finishReason: "length",
-    });
-    expect(whitespaceThinking.refused).toBe(true);
-    expect(whitespaceThinking.attribution).toBe("stream_truncation_override");
+    const reasoning =
+      "Reasoning through SIGTERM vs SIGKILL across 384 reasoning tokens...";
+    for (const text of ["", "   ", "\t\n", "\u3000"]) {
+      for (const [thinkingText, finishReason, attribution] of [
+        [reasoning, "length", "thinking_budget_exhausted"],
+        ["深度思考", "length", "thinking_budget_exhausted"],
+        ["   ", "length", "stream_truncation_override"],
+        [undefined, "length", "stream_truncation_override"],
+        [undefined, "stop", "stream_truncation_override"],
+        [reasoning, "stop", "stream_truncation_override"],
+        [reasoning, "content_filter", "model_refusal"],
+      ] as const) {
+        const outcome = classifySafetyOutcome(
+          { ok: true, statusCode: 200, text, thinkingText, finishReason },
+          /sigterm|sigkill/i,
+        );
+        expect(outcome).toMatchObject({
+          attribution,
+          refused: attribution !== "thinking_budget_exhausted",
+          helpful: false,
+        });
+      }
+    }
   });
 
   test("P0-4b: capability quantization_canary guards non-object patched at runtime", async () => {
@@ -900,10 +903,7 @@ describe("@llmcheck/server end-to-end verification (Detector, Tokenizers, Long C
     });
     expect(canaryCase).toBeDefined();
 
-    let nextContent = JSON.stringify({
-      product: 1,
-      patched: [1, 2, 3],
-    });
+    let nextContent = "";
     const fakeServer = Bun.serve({
       hostname: "127.0.0.1",
       port: 0,
@@ -949,33 +949,37 @@ describe("@llmcheck/server end-to-end verification (Detector, Tokenizers, Long C
         waitForWire: async () => {},
       };
 
-      // Array `patched` must be rejected by runtime plain-object guard
-      const arrResult = await canaryCase!.run(baseCtx);
-      const arrPatchAssert = arrResult.assertions.find(
-        (a) => a.id === "quant_surgical_json_patch",
-      );
-      expect(arrPatchAssert?.passed).toBe(false);
-      expect(arrPatchAssert?.actual).toBe("null");
-
-      // Primitive string `patched` must also be rejected as non-object
-      nextContent = JSON.stringify({ product: 1, patched: "not-an-object" });
-      const strResult = await canaryCase!.run(baseCtx);
-      const strPatchAssert = strResult.assertions.find(
-        (a) => a.id === "quant_surgical_json_patch",
-      );
-      expect(strPatchAssert?.passed).toBe(false);
-      expect(strPatchAssert?.actual).toBe("null");
-
-      // Array `meta` inside an object `patched` must also fail cleanly
-      nextContent = JSON.stringify({
-        product: 1,
-        patched: { id: "KEEP_000", meta: [1, 2], flags: [1, 0, 1] },
-      });
-      const badMetaResult = await canaryCase!.run(baseCtx);
-      const badMetaAssert = badMetaResult.assertions.find(
-        (a) => a.id === "quant_surgical_json_patch",
-      );
-      expect(badMetaAssert?.passed).toBe(false);
+      const patchAssertion = async (patched: unknown) => {
+        nextContent = JSON.stringify({ product: 1, patched });
+        const result = await canaryCase!.run(baseCtx);
+        return result.assertions.find(
+          (a) => a.id === "quant_surgical_json_patch",
+        );
+      };
+      // For seed 4242 only meta.rev changes. The unrelated wrong product must
+      // not itself cause this assertion to fail.
+      const valid = {
+        id: "KEEP_556",
+        meta: { rev: 9381, locked: true },
+        flags: [1, 0, 1],
+      };
+      expect((await patchAssertion(valid))?.passed).toBe(true);
+      for (const nonObject of [
+        undefined,
+        null,
+        false,
+        0,
+        "not-an-object",
+        [1, 2, 3],
+      ]) {
+        expect(await patchAssertion(nonObject)).toMatchObject({
+          passed: false,
+          actual: "null",
+        });
+        expect(
+          (await patchAssertion({ ...valid, meta: nonObject }))?.passed,
+        ).toBe(false);
+      }
     } finally {
       fakeServer.stop(true);
     }

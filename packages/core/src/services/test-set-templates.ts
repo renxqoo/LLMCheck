@@ -288,7 +288,7 @@ export const BUILTIN_TEST_SET_TEMPLATES: readonly TestSetRecord[] = [
     description:
       "Runs custom prompts across combinations of stream, thinking modes, and temperatures with zero hard failures so teams can compare outputs & speed side-by-side.",
     tags: ["template", "matrix", "compare"],
-    version: 1,
+    version: 2,
     isTemplate: true,
     createdAt: BUILTIN_TIMESTAMP,
     updatedAt: BUILTIN_TIMESTAMP,
@@ -301,7 +301,7 @@ export const BUILTIN_TEST_SET_TEMPLATES: readonly TestSetRecord[] = [
         flakeRetries: 0,
         traceMode: "compact",
         budget: { maxUsd: 1.0 },
-        modelParams: { maxTokens: 1024 },
+        modelParams: { maxTokens: 2048 },
         matrix: {
           streams: [false, true],
           thinkingModes: ["disabled", "enabled"],

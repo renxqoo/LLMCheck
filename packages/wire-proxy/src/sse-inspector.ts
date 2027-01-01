@@ -1,4 +1,9 @@
-import type { WireSseFrame, WireSseStats } from "@llmcheck/spec";
+import {
+  isProtocolError,
+  SseDecoder,
+  type WireSseFrame,
+  type WireSseStats,
+} from "@llmcheck/spec";
 import { extractCompactUsageJson } from "./exchange-builder.ts";
 import { redactSecretsInText } from "./redaction.ts";
 
@@ -13,6 +18,7 @@ export interface SseInspectorOptions {
 }
 
 export interface SseInspectionResult {
+  readonly hasProtocolError: boolean;
   readonly stats: WireSseStats;
   readonly frames: WireSseFrame[];
   readonly lastFrameAtMs?: number;
@@ -40,16 +46,13 @@ export class SseStreamInspector {
   private readonly stallThresholdMs: number;
   private readonly knownSecrets: readonly string[];
 
-  private lineBuffer = "";
-  private currentEvent: string | undefined;
-  private currentId: string | undefined;
-  private currentDataLines: string[] = [];
-  private currentByteLen = 0;
+  private readonly events = new SseDecoder();
 
   private frames: WireSseFrame[] = [];
   private readonly usageFrameSeqs = new Set<number>();
   private frameSeq = 0;
   private commentCount = 0;
+  private hasProtocolError = false;
   private hasDoneSentinel = false;
   private utf8ReplacementCount = 0;
   private previousBytes = 0;
@@ -88,8 +91,33 @@ export class SseStreamInspector {
     if (decoded.length === 0) return;
     this.countUtf8Replacements(decoded);
     this.appendAssembled(decoded);
-    this.lineBuffer += decoded;
-    this.drainBuffer(nowMs, false);
+    for (const frame of this.events.push(decoded)) {
+      const { data, event, id, isComment, byteLength } = frame;
+      if (isComment) {
+        this.commentCount++;
+      } else {
+        const trimmed = data.trim();
+        let payload: unknown;
+        if (trimmed === "[DONE]") this.hasDoneSentinel = true;
+        else if (trimmed) {
+          try {
+            payload = JSON.parse(trimmed);
+          } catch {
+            this.invalidJsonFrames++;
+          }
+        }
+        this.hasProtocolError ||= isProtocolError(payload, event);
+      }
+      this.recordFrame({
+        receivedAtMs: nowMs,
+        event: event && this.sanitizeData(event),
+        id: id && this.sanitizeData(id),
+        data: this.sanitizeData(data),
+        rawData: data,
+        isComment,
+        byteLength,
+      });
+    }
   }
 
   finish(
@@ -99,9 +127,7 @@ export class SseStreamInspector {
     if (tail.length > 0) {
       this.countUtf8Replacements(tail);
       this.appendAssembled(tail);
-      this.lineBuffer += tail;
     }
-    this.drainBuffer(performance.now(), true);
 
     const sortedItl = [...this.itlSamples].sort((a, b) => a - b);
     const pct = (p: number): number | undefined => {
@@ -134,6 +160,7 @@ export class SseStreamInspector {
     }
 
     return {
+      hasProtocolError: this.hasProtocolError,
       stats: {
         isEventStream: true,
         frameCount: this.frameSeq,
@@ -179,92 +206,6 @@ export class SseStreamInspector {
 
   private sanitizeData(raw: string): string {
     return this.redact ? redactSecretsInText(raw, this.knownSecrets) : raw;
-  }
-
-  private drainBuffer(nowMs: number, flushFinal: boolean): void {
-    // Hold back a trailing `\r` across chunk boundaries so split `\r\n` never becomes two newlines
-    const holdCR = !flushFinal && this.lineBuffer.endsWith("\r");
-    const readyText = holdCR ? this.lineBuffer.slice(0, -1) : this.lineBuffer;
-
-    const normalized = readyText.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-    const lines = normalized.split("\n");
-    if (!flushFinal) {
-      const trailing = lines.pop() ?? "";
-      this.lineBuffer = holdCR ? `${trailing}\r` : trailing;
-    } else {
-      this.lineBuffer = "";
-    }
-
-    for (const line of lines) {
-      if (line === "") {
-        this.flushEvent(nowMs);
-        continue;
-      }
-      if (line.startsWith(":")) {
-        this.commentCount += 1;
-        this.recordFrame({
-          receivedAtMs: nowMs,
-          event: undefined,
-          id: undefined,
-          data: this.sanitizeData(line.slice(1).trim()),
-          isComment: true,
-          byteLength: Buffer.byteLength(line, "utf8"),
-        });
-        continue;
-      }
-      const colonIdx = line.indexOf(":");
-      const field = colonIdx === -1 ? line : line.slice(0, colonIdx);
-      let value = colonIdx === -1 ? "" : line.slice(colonIdx + 1);
-      if (value.startsWith(" ")) value = value.slice(1);
-
-      this.currentByteLen += Buffer.byteLength(line, "utf8");
-      if (field === "event") {
-        this.currentEvent = value;
-      } else if (field === "id") {
-        this.currentId = value;
-      } else if (field === "data") {
-        this.currentDataLines.push(value);
-      }
-    }
-
-    if (
-      flushFinal &&
-      (this.currentDataLines.length > 0 || this.currentEvent !== undefined)
-    ) {
-      this.flushEvent(nowMs);
-    }
-  }
-
-  private flushEvent(nowMs: number): void {
-    if (this.currentDataLines.length === 0 && this.currentEvent === undefined) {
-      return;
-    }
-    const rawData = this.currentDataLines.join("\n");
-    const trimmed = rawData.trim();
-    if (trimmed === "[DONE]") {
-      this.hasDoneSentinel = true;
-    } else if (trimmed.length > 0) {
-      try {
-        JSON.parse(trimmed);
-      } catch {
-        this.invalidJsonFrames += 1;
-      }
-    }
-
-    this.recordFrame({
-      receivedAtMs: nowMs,
-      event: this.currentEvent,
-      id: this.currentId,
-      data: this.sanitizeData(rawData),
-      rawData,
-      isComment: false,
-      byteLength: this.currentByteLen || Buffer.byteLength(rawData, "utf8"),
-    });
-
-    this.currentEvent = undefined;
-    this.currentId = undefined;
-    this.currentDataLines = [];
-    this.currentByteLen = 0;
   }
 
   private recordFrame(input: {

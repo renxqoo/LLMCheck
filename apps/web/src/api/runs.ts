@@ -7,7 +7,7 @@ import type {
   RunDetail,
   RunDiffReport,
   RunEvent,
-  RunPlanInput,
+  RunRequest,
   RunStatus,
   RunSummary,
   WireExchange,
@@ -18,23 +18,26 @@ import {
   triggerBlobDownload,
 } from "../shared/utils/download.ts";
 
-export type RunRequestPayload =
-  RunPlanInput | (Partial<RunPlanInput> & { readonly models: string[] });
-
 export const runsApi = {
-  planRun: (input: RunRequestPayload, signal?: AbortSignal) =>
+  planRun: ({ apiKey: _key, ...input }: RunRequest, signal?: AbortSignal) =>
     reqJson<{ plan: PlannedRun }>("/api/runs/plan", {
       method: "POST",
       body: JSON.stringify(input),
       ...(signal ? { signal } : {}),
     }),
 
-  startRun: (input: RunRequestPayload, signal?: AbortSignal) =>
+  startRun: (input: RunRequest, signal?: AbortSignal) =>
     reqJson<{ runId: string; status: RunStatus }>("/api/runs", {
       method: "POST",
       body: JSON.stringify(input),
       ...(signal ? { signal } : {}),
     }),
+
+  rerun: (runId: string, failedOnly: boolean) =>
+    reqJson<{ runId: string; status: RunStatus }>(
+      `/api/runs/${encodeURIComponent(runId)}/rerun`,
+      { method: "POST", body: JSON.stringify({ failedOnly }) },
+    ),
 
   cancelRun: (runId: string, signal?: AbortSignal) =>
     reqJson<{ run: RunSummary }>(

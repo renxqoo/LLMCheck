@@ -17,6 +17,7 @@ import {
   formatVerdict,
   useI18n,
 } from "../../shared/i18n/index.tsx";
+import { useConcurrency } from "../../shared/ui/ConcurrencyField.tsx";
 import {
   AlertBanner,
   Icons,
@@ -35,7 +36,16 @@ function localizeCheckChannelName(name: string, locale: "zh" | "en"): string {
   return name;
 }
 
-function localizeCheckReason(reason: string, locale: "zh" | "en"): string {
+function localizeCheckReason(
+  reason: string,
+  locale: "zh" | "en",
+  code?: string,
+): string {
+  if (code === "RUN_CONFLICT") {
+    return locale === "zh"
+      ? "渠道或测试集已变更，未执行本轮。请重新选择后再验收。"
+      : "A channel or test set changed. This round did not start. Review and reselect before retrying.";
+  }
   if (locale !== "en") return reason;
   const sampleMatch = reason.match(
     /^当前样本全部通过，主备建议至少需要\s*(\d+)\s*轮$/,
@@ -94,6 +104,10 @@ export function ChannelResults({
   const [protocol, setProtocol] = useState<ProtocolId>("openai-chat");
   const [interval, setIntervalSec] = useState(300);
   const [saving, setSaving] = useState(false);
+  const { field, override } = useConcurrency({
+    scope: "cases",
+    disabled: saving,
+  });
   const [error, setError] = useState("");
   const [expandedRows, setExpandedRows] = useState<Record<string, boolean>>({});
   const [runMetricsById, setRunMetricsById] = useState<
@@ -247,6 +261,7 @@ export function ChannelResults({
           model: watch.model,
           protocol,
           intervalSec: interval,
+          concurrency: override,
           preset: "smoke",
           enabled: true,
           webhooks: [],
@@ -447,7 +462,7 @@ export function ChannelResults({
                         )}
                       </div>
                       <div className="muted mt-xxs">
-                        {localizeCheckReason(r.reason, locale)}
+                        {localizeCheckReason(r.reason, locale, r.reasonCode)}
                       </div>
                     </td>
                     <td>
@@ -596,6 +611,7 @@ export function ChannelResults({
                                               {localizeCheckReason(
                                                 s.reason,
                                                 locale,
+                                                s.reasonCode,
                                               )}
                                             </div>
                                           )}
@@ -702,6 +718,7 @@ export function ChannelResults({
               />
             </label>
           </div>
+          {field}
           <p className="muted mt-0 mb-sm">
             {t(
               "服务运行期间自动执行 smoke 检查，会持续使用该渠道的额度。可在「定时巡检」中管理或删除。",

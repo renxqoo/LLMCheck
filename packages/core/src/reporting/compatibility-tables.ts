@@ -23,7 +23,13 @@ function rowName(c: CaseResult): string | undefined {
     return `${AGENT_LABELS[c.driver] ?? c.driver} · ${parts?.[3]}`;
   }
   if (c.suiteId !== "scenario" || !parts?.[3]) return undefined;
-  const [, , , scenario, mode, thinking = "default"] = parts;
+  const { caseBaseId, stream, thinkingMode } = c.metrics;
+  const scenario = caseBaseId ?? parts[3].replaceAll("~", ".");
+  const mode =
+    typeof stream === "boolean" ? (stream ? "stream" : "json") : parts[4];
+  const thinking =
+    thinkingMode ??
+    (parts[5] === "enabled" || parts[5] === "disabled" ? parts[5] : "default");
   return [scenario, c.driver, mode, thinking].join(" · ");
 }
 

@@ -6,6 +6,7 @@ import { join } from "node:path";
 import {
   LLMCheckError,
   RunPlanInputSchema,
+  TestSetCreateInputSchema,
   type CaseResult,
   type CheckSample,
   type FingerprintReport,
@@ -477,6 +478,100 @@ describe("@llmcheck/core modular services & orchestration", () => {
     }
   });
 
+  for (const operation of ["plan", "start"] as const) {
+    test(`channel ${operation} rechecks all revisions after the last model is planned`, async () => {
+      const dir = makeTempDir("channel-preflight-");
+      const server = createOkRelayServer();
+      const engine = new RelayAuditEngine({
+        storeOptions: { dataDir: dir, dbPath: ":memory:" },
+      });
+      let starts = 0;
+      let change: (() => void) | undefined;
+      const checks = new ChannelCheckService(
+        {
+          listTargets: () => engine.listTargets(),
+          listDrivers: () => engine.listDrivers(),
+          getTestSet: (name) => engine.getTestSet(name),
+          plan: async (request) => {
+            const result = await engine.plan(request);
+            // The engine read the old revisions, but the batch is still awaiting it.
+            if (request.models[0] === "last") change?.();
+            return result;
+          },
+          startRun: (request, options) => {
+            starts++;
+            return engine.startRun(request, options);
+          },
+          getRun: (id) => engine.getRun(id),
+        },
+        { maxConcurrentBatches: 1 },
+      );
+      try {
+        const save = (name: string) =>
+          engine.upsertTarget({
+            name,
+            baseUrl: server.url.origin,
+            protocols: ["openai-chat"],
+            apiKeyRef: "fixture-key",
+          });
+        save("east");
+        save("west");
+        const set = TestSetCreateInputSchema.parse({
+          name: "arithmetic",
+          title: "Arithmetic",
+          definition: {
+            cases: [{ id: "math", prompt: "47+19?", expectedText: "66" }],
+          },
+        });
+        engine.createTestSet(set);
+        const body = {
+          connections: [{ targetName: "east" }, { targetName: "west" }],
+          models: ["first", "last"],
+          testSetName: set.name,
+          protocols: [],
+          level: "quick",
+          agents: [],
+          steps: 1,
+          rounds: 1,
+          maxUsd: 1,
+        };
+        for (const update of [
+          () => save("east"),
+          () => save("west"),
+          () => {
+            engine.deleteTestSet(set.name);
+            engine.createTestSet(set);
+          },
+          () => engine.updateTestSet(set.name, { title: "Edited" }),
+        ]) {
+          change = update;
+          await expect(checks[operation](body)).rejects.toMatchObject({
+            code: "RUN_CONFLICT",
+            statusCode: 409,
+          });
+          expect(starts).toBe(0);
+          expect(checks.list()).toEqual([]);
+          expect(engine.listRuns()).toEqual([]);
+        }
+        // The next valid batch must still be able to reserve the single slot.
+        change = undefined;
+        expect(await checks.plan(body)).toEqual({
+          runs: 4,
+          cases: 4,
+          budget: 4,
+        });
+        const accepted = await checks.start(body);
+        expect(accepted.status).toBe("running");
+        expect(starts).toBeGreaterThan(0);
+      } finally {
+        await checks.close();
+        await engine.dispose();
+        await server.stop(true);
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  }
+
   test("5. ChannelCheckService runs plan/start/rank/cancel, enforces concurrent batch cap without race, and parses @slug safely", async () => {
     const dir = makeTempDir("rp-t7-chcheck-");
     const slowSignal = Promise.withResolvers<void>();
@@ -644,6 +739,7 @@ describe("@llmcheck/core modular services & orchestration", () => {
       const slowPlanService = new ChannelCheckService(
         {
           listTargets: () => engine.listTargets(),
+          getTestSet: (name) => engine.getTestSet(name),
           listDrivers: () => engine.listDrivers(),
           plan: async (input) => {
             await Bun.sleep(40);

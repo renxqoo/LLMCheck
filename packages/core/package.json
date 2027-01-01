@@ -11,8 +11,7 @@
     "directory": "packages/core"
   },
   "exports": {
-    ".": "./src/index.ts",
-    "./testing": "./src/testing/faulty-relay-mock.ts"
+    ".": "./src/index.ts"
   },
   "dependencies": {
     "@llmcheck/spec": "workspace:*",
@@ -21,8 +20,10 @@
     "@llmcheck/drivers": "workspace:*",
     "@llmcheck/fingerprint": "workspace:*",
     "@llmcheck/suites": "workspace:*",
-    "@llmcheck/test-fixtures": "workspace:*",
     "@renxqoo/toolkit": "^0.1.0",
     "zod": "^4.0.0"
+  },
+  "devDependencies": {
+    "@llmcheck/test-fixtures": "workspace:*"
   }
 }

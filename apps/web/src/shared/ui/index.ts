@@ -29,13 +29,11 @@ export {
 } from "./MetricTerm.tsx";
 export {
   buildDiscoveryConnection,
-  buildDiscoveryEndpointKey,
   classifyModelFamily,
-  clearModelDiscoveryCache,
+  defaultModelFamily,
   isAutoDiscoverableUrl,
   ModelDiscoveryPicker,
-  parseCsvModels,
-  toggleCsvModel,
+  ModelCatalog,
   type DiscoveryEndpointInput,
   type ModelDiscoveryPickerProps,
   type ModelFamilyBucket,
@@ -60,7 +58,12 @@ export {
   type ShareCardModalProps,
   type ShareCardStyle,
 } from "./ShareCardModal.tsx";
-export { StatusPill, toneForStatus, type StatusTone } from "./StatusPill.tsx";
+export {
+  RunOutcomePill,
+  StatusPill,
+  toneForStatus,
+  type StatusTone,
+} from "./StatusPill.tsx";
 export {
   resolveSelectedTargetName,
   shouldAutoSelectFirstTarget,

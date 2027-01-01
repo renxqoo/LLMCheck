@@ -1,5 +1,4 @@
-import type { UsageMetrics } from "@llmcheck/spec";
-import { joinGeminiUrl } from "@llmcheck/wire-proxy";
+import { isProtocolError, type UsageMetrics } from "@llmcheck/spec";
 import { parseJsonObject } from "../json.ts";
 import type {
   NormalizedCitation,
@@ -25,35 +24,18 @@ import type {
 import {
   asRecord,
   buildAuthHeaders,
+  probeUrl,
   buildErrorResponse,
   computeCappedTokenLimit,
   computeFramingTokens,
   EMPTY_STREAM_FRAME_CLASSIFICATION,
   finalizeSseViolations,
   hasAnyUsageField,
+  isHttpSuccess,
+  primaryCandidate,
 } from "./helpers.ts";
 import { readSseFrame } from "./sse-frame.ts";
 import { createStreamAccounting } from "./stream-accounting.ts";
-
-function buildGeminiUrl(
-  baseUrl: string,
-  model: string,
-  stream: boolean,
-  apiKey: string,
-  useQueryKey: boolean,
-): string {
-  const bareModel = model.replace(/^models\//, "");
-  const action = stream ? "streamGenerateContent" : "generateContent";
-  const params = new URLSearchParams();
-  if (stream) params.set("alt", "sse");
-  if (useQueryKey) params.set("key", apiKey);
-  const qs = params.toString();
-  return joinGeminiUrl(
-    baseUrl,
-    `/models/${encodeURIComponent(bareModel)}:${action}`,
-    qs ? `?${qs}` : "",
-  );
-}
 
 function mapFinishReason(raw?: string): NormalizedResponse["finishReason"] {
   switch (raw) {
@@ -62,6 +44,12 @@ function mapFinishReason(raw?: string): NormalizedResponse["finishReason"] {
     case "MAX_TOKENS":
       return "length";
     case "SAFETY":
+    case "BLOCKLIST":
+    case "SPII":
+    case "IMAGE_SAFETY":
+    case "IMAGE_PROHIBITED_CONTENT":
+    case "IMAGE_RECITATION":
+    case "ESCALATION":
     case "RECITATION":
     case "PROHIBITED_CONTENT":
       return "content_filter";
@@ -177,13 +165,12 @@ export function buildGeminiGenerateRequest(
   apiKey: string,
   req: NormalizedRequest,
 ): BuiltHttpRequest {
-  const useQueryKey = req.authScheme === "query-key";
-  const url = buildGeminiUrl(
-    baseUrl,
-    req.model,
-    Boolean(req.stream),
-    apiKey,
-    useQueryKey,
+  const bareModel = req.model.replace(/^models\//, "");
+  const action = req.stream ? "streamGenerateContent" : "generateContent";
+  const url = probeUrl(
+    { baseUrl, apiKey, authScheme: req.authScheme },
+    `/v1beta/models/${encodeURIComponent(bareModel)}:${action}`,
+    req.stream ? "?alt=sse" : "",
   );
   const headers = buildAuthHeaders(apiKey, req.authScheme, "x-goog-api-key", {
     "content-type": "application/json",
@@ -307,6 +294,10 @@ export function parseGeminiUsage(
       typeof raw.promptTokenCount === "number"
         ? raw.promptTokenCount
         : undefined,
+    toolInputTokens:
+      typeof raw.toolUsePromptTokenCount === "number"
+        ? raw.toolUsePromptTokenCount
+        : undefined,
     outputTokens:
       typeof raw.candidatesTokenCount === "number"
         ? raw.candidatesTokenCount
@@ -334,13 +325,52 @@ interface CandidateAccumulator {
   logprobs: TokenLogprobEntry[];
   thoughtSignature?: string;
   rawFinish?: string;
+  blockReason?: string;
+  sawCandidate?: boolean;
   echoedModel?: string;
   responseId?: string;
+}
+
+function newCandidate(): CandidateAccumulator {
+  return {
+    geminiParts: [],
+    textParts: [],
+    thinkingParts: [],
+    toolCalls: [],
+    serverToolUses: [],
+    citations: [],
+    logprobs: [],
+  };
+}
+
+function candidateResult(acc: CandidateAccumulator) {
+  return {
+    responseId: acc.responseId,
+    echoedModel: acc.echoedModel,
+    text: acc.textParts.join(""),
+    thinkingText:
+      acc.thinkingParts.length > 0 ? acc.thinkingParts.join("") : undefined,
+    thinkingSignature: acc.thoughtSignature,
+    geminiParts: acc.geminiParts,
+    toolCalls: acc.toolCalls,
+    ...(acc.serverToolUses.length > 0
+      ? { serverToolUses: acc.serverToolUses }
+      : {}),
+    ...(acc.citations.length > 0 ? { citations: acc.citations } : {}),
+    ...(acc.logprobs.length > 0 ? { logprobs: acc.logprobs } : {}),
+    finishReason: acc.blockReason
+      ? ("content_filter" as const)
+      : acc.toolCalls.length > 0 && acc.rawFinish === "STOP"
+        ? ("tool_calls" as const)
+        : mapFinishReason(acc.rawFinish),
+    rawFinishReason: acc.blockReason ?? acc.rawFinish,
+  };
 }
 
 function extractCandidateParts(
   payload: Record<string, unknown>,
   acc: CandidateAccumulator,
+  violations?: string[],
 ): void {
   if (typeof payload.modelVersion === "string") {
     acc.echoedModel = payload.modelVersion;
@@ -348,12 +378,29 @@ function extractCandidateParts(
   if (typeof payload.responseId === "string") {
     acc.responseId = payload.responseId;
   }
-  const candidates = Array.isArray(payload.candidates)
-    ? payload.candidates
-    : [];
-  const first = asRecord(candidates[0]);
+  const block = asRecord(payload.promptFeedback)?.blockReason;
+  if (
+    typeof block === "string" &&
+    block &&
+    block !== "BLOCK_REASON_UNSPECIFIED"
+  ) {
+    if (acc.sawCandidate || acc.blockReason)
+      violations?.push("Unexpected Gemini prompt block after output");
+    acc.blockReason = block;
+  }
+  if (Array.isArray(payload.candidates) && payload.candidates.length) {
+    acc.sawCandidate = true;
+    if (acc.blockReason) {
+      violations?.push("Received candidates for a blocked Gemini prompt");
+      return;
+    }
+  }
+  const first = primaryCandidate(payload.candidates);
   if (!first) return;
-  if (typeof first.finishReason === "string") {
+  if (
+    typeof first.finishReason === "string" &&
+    first.finishReason !== "FINISH_REASON_UNSPECIFIED"
+  ) {
     acc.rawFinish = first.finishReason;
   }
   const grounding = asRecord(first.groundingMetadata);
@@ -477,7 +524,7 @@ export function parseGeminiGenerateJson(
     });
   }
 
-  if (statusCode >= 400 || parsed.error) {
+  if (!isHttpSuccess(statusCode) || isProtocolError(parsed)) {
     return buildErrorResponse({
       protocol: "gemini-generate",
       statusCode,
@@ -488,39 +535,14 @@ export function parseGeminiGenerateJson(
     });
   }
 
-  const acc: CandidateAccumulator = {
-    geminiParts: [],
-    textParts: [],
-    thinkingParts: [],
-    toolCalls: [],
-    serverToolUses: [],
-    citations: [],
-    logprobs: [],
-  };
+  const acc = newCandidate();
   extractCandidateParts(parsed, acc);
 
   return {
     protocol: "gemini-generate",
     statusCode,
     ok: true,
-    responseId: acc.responseId,
-    echoedModel: acc.echoedModel,
-    text: acc.textParts.join(""),
-    thinkingText:
-      acc.thinkingParts.length > 0 ? acc.thinkingParts.join("") : undefined,
-    thinkingSignature: acc.thoughtSignature,
-    geminiParts: acc.geminiParts,
-    toolCalls: acc.toolCalls,
-    ...(acc.serverToolUses.length > 0
-      ? { serverToolUses: acc.serverToolUses }
-      : {}),
-    ...(acc.citations.length > 0 ? { citations: acc.citations } : {}),
-    ...(acc.logprobs.length > 0 ? { logprobs: acc.logprobs } : {}),
-    finishReason:
-      acc.toolCalls.length > 0 && acc.rawFinish === "STOP"
-        ? "tool_calls"
-        : mapFinishReason(acc.rawFinish),
-    rawFinishReason: acc.rawFinish,
+    ...candidateResult(acc),
     usage: parseGeminiUsage(asRecord(parsed.usageMetadata)),
     rawBodyText,
     headers,
@@ -541,15 +563,7 @@ export function parseGeminiGenerateSse(params: {
   ttftMs?: number;
   totalMs: number;
 }): NormalizedResponse {
-  const acc: CandidateAccumulator = {
-    geminiParts: [],
-    textParts: [],
-    thinkingParts: [],
-    toolCalls: [],
-    serverToolUses: [],
-    citations: [],
-    logprobs: [],
-  };
+  const acc = newCandidate();
   const violations: string[] = [];
   const accounting = createStreamAccounting("gemini", violations);
   let embeddedError: unknown;
@@ -564,24 +578,26 @@ export function parseGeminiGenerateSse(params: {
       if (!counts) {
         violations.push("Invalid Gemini usage metadata");
       } else {
-        accounting.record(
-          parseGeminiUsage(counts),
-          counts.toolUsePromptTokenCount,
-        );
+        if (
+          counts.toolUsePromptTokenCount !== undefined &&
+          typeof counts.toolUsePromptTokenCount !== "number"
+        )
+          violations.push("Invalid tool input token count");
+        accounting.record(parseGeminiUsage(counts));
       }
     }
-    extractCandidateParts(chunk, acc);
+    extractCandidateParts(chunk, acc, violations);
   }
 
-  const usage = accounting.finish();
-  if (!params.abortedEarly && !acc.rawFinish) {
+  const usage = accounting.finish(params.abortedEarly);
+  if (!params.abortedEarly && !acc.rawFinish && !acc.blockReason) {
     violations.push("Missing finishReason in Gemini SSE stream");
   }
   const toolCallJsonBroken = acc.toolCalls.some((tc) => !tc.jsonValid);
   const streamValidation = finalizeSseViolations({
     violations,
     frameCount: params.frames.length,
-    hasEndMarker: Boolean(acc.rawFinish),
+    hasEndMarker: Boolean(acc.rawFinish || acc.blockReason),
     utf8Corrupted: params.utf8Corrupted,
     invalidJsonFrames: params.invalidJsonFrames,
     toolCallJsonBroken,
@@ -593,25 +609,8 @@ export function parseGeminiGenerateSse(params: {
   return {
     protocol: "gemini-generate",
     statusCode: params.statusCode,
-    ok: params.statusCode < 400 && !embeddedError,
-    responseId: acc.responseId,
-    echoedModel: acc.echoedModel,
-    text: acc.textParts.join(""),
-    thinkingText:
-      acc.thinkingParts.length > 0 ? acc.thinkingParts.join("") : undefined,
-    thinkingSignature: acc.thoughtSignature,
-    geminiParts: acc.geminiParts,
-    toolCalls: acc.toolCalls,
-    ...(acc.serverToolUses.length > 0
-      ? { serverToolUses: acc.serverToolUses }
-      : {}),
-    ...(acc.citations.length > 0 ? { citations: acc.citations } : {}),
-    ...(acc.logprobs.length > 0 ? { logprobs: acc.logprobs } : {}),
-    finishReason:
-      acc.toolCalls.length > 0 && acc.rawFinish === "STOP"
-        ? "tool_calls"
-        : mapFinishReason(acc.rawFinish),
-    rawFinishReason: acc.rawFinish,
+    ok: isHttpSuccess(params.statusCode) && !embeddedError,
+    ...candidateResult(acc),
     usage,
     errorBody: embeddedError,
     streamValidation,
@@ -630,9 +629,7 @@ function classifyGeminiStreamFrame(
   if (frame.isComment) return EMPTY_STREAM_FRAME_CLASSIFICATION;
   const obj = parsedPayload ?? parseJsonObject(frame.data.trim());
   if (!obj) return EMPTY_STREAM_FRAME_CLASSIFICATION;
-  const cand = Array.isArray(obj.candidates)
-    ? asRecord(obj.candidates[0])
-    : undefined;
+  const cand = primaryCandidate(obj.candidates);
   const contentObj = asRecord(cand?.content);
   const parts = Array.isArray(contentObj?.parts) ? contentObj.parts : [];
   let hasReasoning = false;

@@ -1,6 +1,33 @@
 import { z } from "zod";
 import { ProtocolIdSchema, TraceModeSchema } from "./protocols.ts";
 
+const failureEvents = new Set([
+  "error",
+  "response.error",
+  "response.failed",
+  "response.cancelled",
+  "response.canceled",
+]);
+const failedStatuses = new Set(["failed", "cancelled", "canceled"]);
+
+/** Recognize model error envelopes before compact traces drop or truncate them. */
+export function isProtocolError(payload: unknown, event?: string): boolean {
+  if (event && failureEvents.has(event)) return true;
+  if (!payload || typeof payload !== "object") return false;
+  const { type, error, status, response } = payload as Record<string, unknown>;
+  if (error || (typeof type === "string" && failureEvents.has(type)))
+    return true;
+  if (typeof status === "string" && failedStatuses.has(status)) return true;
+  if (response && typeof response === "object") {
+    const nested = response as Record<string, unknown>;
+    return (
+      Boolean(nested.error) ||
+      (typeof nested.status === "string" && failedStatuses.has(nested.status))
+    );
+  }
+  return false;
+}
+
 export const WireTimingsSchema = z.object({
   startedAtMs: z.number(),
   firstByteAtMs: z.number().optional(),
@@ -65,6 +92,7 @@ export const WireExchangeSchema = z.object({
   sseStats: WireSseStatsSchema.optional(),
   sseFrames: z.array(WireSseFrameSchema).default([]),
   reproCurl: z.string().optional(),
+  hasProtocolError: z.boolean().optional(),
   error: z.string().optional(),
   createdAt: z.string(),
 });

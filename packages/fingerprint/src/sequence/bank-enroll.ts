@@ -18,6 +18,7 @@ import {
   type CustomEnrollmentRecord,
 } from "./bank-store.ts";
 import { generateSequenceChallengeSet } from "./challenge-generator.ts";
+import { minimumSequenceLength } from "./input.ts";
 import { evaluateSequenceShape, parseSequenceNumbers } from "./features.ts";
 import { generateArchetypeSequence } from "./starter-archetypes.ts";
 
@@ -124,7 +125,7 @@ export async function enrollModelIntoDetectorBank(params: {
       continue;
     }
     const parsed = parseSequenceNumbers(resp.text);
-    const minNeeded = Math.max(80, Math.ceil(q.expectedCount * 0.55));
+    const minNeeded = minimumSequenceLength(q.expectedCount);
     if (parsed.numbers.length < minNeeded) {
       rejected += 1;
       continue;

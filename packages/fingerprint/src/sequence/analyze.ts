@@ -7,8 +7,12 @@ import type {
   SequenceShapeMetrics,
 } from "@llmcheck/spec";
 import { round4 } from "../stats.ts";
-import { unwrapRawApiResponse } from "./challenge-generator.ts";
-import { evaluateSequenceShape, parseSequenceNumbers } from "./features.ts";
+import {
+  defaultSequenceLength,
+  minimumSequenceLength,
+  parsePastedSequence,
+} from "./input.ts";
+import { evaluateSequenceShape } from "./features.ts";
 
 export interface SequenceModelCatalogEntry {
   readonly modelId: string;
@@ -105,7 +109,7 @@ export function analyzeSequenceWithAdapter(
   adapter: SequenceEngineAdapter,
   extras?: { abilityQuickCheck?: AbilityQuickCheckSummary },
 ): SequenceDetectorAnalysis {
-  const defaultExpected = input.protocol === "adaptive128-v2" ? 128 : 300;
+  const defaultExpected = defaultSequenceLength(input.protocol);
   const diagnostics: SequenceOutputDiagnostic[] = [];
   const acceptedPrimary: number[][] = [];
   const acceptedFull: number[][] = [];
@@ -116,9 +120,8 @@ export function analyzeSequenceWithAdapter(
       raw.expectedCount ??
       input.challenge?.questions[i]?.expectedCount ??
       defaultExpected;
-    const unwrapped = unwrapRawApiResponse(raw.text);
-    const parsed = parseSequenceNumbers(unwrapped.text);
-    const minimumNumbers = Math.max(80, Math.ceil(expectedCount * 0.55));
+    const { unwrapped, parsed } = parsePastedSequence(raw.text);
+    const minimumNumbers = minimumSequenceLength(expectedCount);
     const accepted = parsed.numbers.length >= minimumNumbers;
     const usedNumbers = accepted
       ? Math.min(parsed.numbers.length, expectedCount)

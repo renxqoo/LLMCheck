@@ -1,3 +1,9 @@
+import {
+  classifyRunOutcome,
+  isRunActive,
+  type RunOutcome,
+} from "@llmcheck/spec";
+import { rerunScope, staleRunSummaryId } from "../../shared/utils/runStatus.ts";
 import React, {
   useCallback,
   useEffect,
@@ -12,6 +18,7 @@ import type {
   RunDetail,
   RunEvent,
   RunSummary,
+  TargetSummary,
   WireExchange,
 } from "@llmcheck/spec";
 import { api } from "../../api/index.ts";
@@ -33,6 +40,7 @@ import {
   LoadingState,
   ReportPreviewModal,
   ShareCardModal,
+  RunOutcomePill,
   StatusPill,
   toneForStatus,
   type ShareCardData,
@@ -57,9 +65,11 @@ import {
 import {
   buildRunDiagnosticHighlights,
   buildRunRecommendation,
-  classifyRunFilterBucket,
 } from "./runDiagnosisHelper.ts";
-import { computeEnrichedRunMetrics } from "./runMetricsHelper.ts";
+import {
+  computeEnrichedRunMetrics,
+  formatRunMeasurements,
+} from "./runMetricsHelper.ts";
 import { buildScorecardAxes, RunVisualOverview } from "./RunVisualOverview.tsx";
 import { TrajectoriesTimelineTab } from "./TrajectoriesTimelineTab.tsx";
 import { WireInspectorTab } from "./WireInspectorTab.tsx";
@@ -72,35 +82,15 @@ type DetailSection =
   | "wires"
   | "trajectories"
   | "diff";
-type RunStatusFilter = "all" | "passed" | "issue" | "cancelled";
+type RunStatusFilter = "all" | RunOutcome;
 
 function isAbortError(err: unknown): boolean {
   return err instanceof Error && err.name === "AbortError";
 }
 
-function gradeTone(run: RunSummary): "ok" | "warn" | "err" | "neutral" {
-  if (run.status === "cancelled" || run.status === "aborted_on_restart") {
-    return "neutral";
-  }
-  if (run.evaluation) {
-    if (run.evaluation.verdict === "pass") return "ok";
-    if (run.evaluation.verdict === "warn") return "warn";
-    return "err";
-  }
-  if (run.status === "failed" || run.scorecard.grade === "F") {
-    return "err";
-  }
-  if (run.scorecard.grade === "A" || run.scorecard.grade === "B") {
-    return "ok";
-  }
-  if (run.scorecard.grade === "N/A") {
-    return "neutral";
-  }
-  return "warn";
-}
-
 export interface RunDetailViewProps {
   runs: RunSummary[];
+  targets: TargetSummary[];
   selectedRunId: string | null;
   onSelectRun: (id: string) => void;
   onRefreshRuns?: () => void;
@@ -110,6 +100,7 @@ export interface RunDetailViewProps {
 
 export function RunDetailView({
   runs,
+  targets,
   selectedRunId,
   onSelectRun,
   onRefreshRuns,
@@ -132,7 +123,7 @@ export function RunDetailView({
   const [previewOpen, setPreviewOpen] = useState(false);
   const [shareCard, setShareCard] = useState<ShareCardData | null>(null);
   const [railCollapsed, setRailCollapsed] = useState(false);
-  const [rerunningFailed, setRerunningFailed] = useState(false);
+  const [rerunning, setRerunning] = useState(false);
   const [previewLocale, setPreviewLocale] = useState<Locale>(locale);
   const [reportTemplate, setReportTemplate] =
     useState<ReportTemplateId>("executive");
@@ -146,7 +137,6 @@ export function RunDetailView({
     startStream,
     stopStream,
     clearLogs: clearLiveState,
-    clearError: clearLiveStreamError,
   } = useRunStream();
 
   useEffect(() => {
@@ -167,12 +157,13 @@ export function RunDetailView({
   const runStatusCounts = useMemo(() => {
     const counts: Record<RunStatusFilter, number> = {
       all: runs.length,
+      active: 0,
       passed: 0,
       issue: 0,
       cancelled: 0,
     };
     for (const run of runs) {
-      counts[classifyRunFilterBucket(run)] += 1;
+      counts[classifyRunOutcome(run)] += 1;
     }
     return counts;
   }, [runs]);
@@ -180,10 +171,7 @@ export function RunDetailView({
   const filteredRuns = useMemo(() => {
     const q = runQuery.trim().toLowerCase();
     return runs.filter((run) => {
-      if (
-        statusFilter !== "all" &&
-        classifyRunFilterBucket(run) !== statusFilter
-      ) {
+      if (statusFilter !== "all" && classifyRunOutcome(run) !== statusFilter) {
         return false;
       }
       if (!q) return true;
@@ -299,15 +287,25 @@ export function RunDetailView({
     return () => ac.abort();
   }, [effectiveRunId, reloadSeq]);
 
-  const runningDetailId = detail?.status === "running" ? detail.id : null;
+  const runningDetailId =
+    detail && isRunActive(detail.status) ? detail.id : null;
   const onRefreshRunsRef = useRef(onRefreshRuns);
   onRefreshRunsRef.current = onRefreshRuns;
+
+  const staleId = staleRunSummaryId(detail, runs);
+  useEffect(() => {
+    if (staleId) onRefreshRunsRef.current?.();
+  }, [staleId]);
 
   useEffect(() => {
     if (runningDetailId) {
       setCancellingRun(false);
       startStream(runningDetailId, {
         locale,
+        onError: () => {
+          setCancellingRun(false);
+          onRefreshRunsRef.current?.();
+        },
         onCompleted: () => {
           setCancellingRun(false);
           setReloadSeq((n) => n + 1);
@@ -324,15 +322,19 @@ export function RunDetailView({
   }, [runningDetailId, locale, startStream, stopStream, clearLiveState]);
 
   const handleCancelActiveRun = useCallback(async () => {
-    if (!detail || detail.status !== "running") return;
+    if (!detail || !isRunActive(detail.status)) return;
     setCancellingRun(true);
     try {
       await api.cancelRun(detail.id);
+      if (liveStreamError) {
+        setReloadSeq((n) => n + 1);
+        onRefreshRunsRef.current?.();
+      }
     } catch (err) {
       setCancellingRun(false);
       setError(toErrorMessage(err));
     }
-  }, [detail]);
+  }, [detail, liveStreamError]);
 
   const handleCopyError = useCallback(() => {
     setError(
@@ -473,7 +475,7 @@ export function RunDetailView({
         tone: h.tone,
       }),
     );
-    const tpsVal = m.avgDecodeTps ?? m.avgE2eTps;
+    const { primary, cacheRate } = formatRunMeasurements(m, locale);
     const ttftP50 = m.ttftDistribution?.p50Ms;
     const dims = buildScorecardAxes(detail, locale).map((a) => ({
       label: a.label,
@@ -528,16 +530,10 @@ export function RunDetailView({
                   ? "warn"
                   : "err",
         },
+        primary,
         {
-          label: t("输出速度", "Decode TPS"),
-          value: tpsVal !== undefined ? `${tpsVal} tok/s` : "—",
-        },
-        {
-          label: t("KV 缓存命中", "KV Cache"),
-          value:
-            m.cacheHitRatePct !== undefined
-              ? `${m.cacheHitRatePct.toFixed(1)}%`
-              : "0%",
+          label: t("KV 缓存命中率", "KV Cache Hit Rate"),
+          value: cacheRate,
         },
       ],
       highlights,
@@ -546,46 +542,13 @@ export function RunDetailView({
     });
   };
 
-  const handleRerunFailed = async () => {
-    if (!detail || detail.status === "running") return;
-    const failedCases = detail.cases.filter((c) => c.status === "failed");
-    const suites = [
-      ...new Set(
-        (failedCases.length > 0 ? failedCases : detail.cases).map(
-          (c) => c.suiteId,
-        ),
-      ),
-    ];
-    const protocols = [
-      ...new Set(
-        (failedCases.length > 0 ? failedCases : detail.cases).map(
-          (c) => c.protocol,
-        ),
-      ),
-    ];
-    const drivers = [
-      ...new Set(
-        (failedCases.length > 0 ? failedCases : detail.cases).map(
-          (c) => c.driver,
-        ),
-      ),
-    ];
+  const scope = detail && rerunScope(detail, targets);
+  const handleRerun = async () => {
+    if (!detail || !scope || rerunning) return;
     setError(null);
-    setRerunningFailed(true);
+    setRerunning(true);
     try {
-      const { runId } = await api.startRun({
-        targetName: detail.targetName,
-        models: detail.models,
-        protocols: protocols.length > 0 ? protocols : detail.protocols,
-        drivers: drivers.length > 0 ? drivers : ["raw"],
-        suites: detail.testSetName ? undefined : suites,
-        testSetName: detail.testSetName,
-        ...(!detail.testSetName && detail.budgetLimitUsd > 0
-          ? { budget: { maxUsd: detail.budgetLimitUsd } }
-          : {}),
-        rubric: detail.rubricId,
-        traceMode: detail.traceMode,
-      });
+      const { runId } = await api.rerun(detail.id, scope === "failed");
       onRefreshRuns?.();
       onSelectRun(runId);
     } catch (err) {
@@ -596,7 +559,7 @@ export function RunDetailView({
         ),
       );
     } finally {
-      setRerunningFailed(false);
+      setRerunning(false);
     }
   };
 
@@ -722,6 +685,7 @@ export function RunDetailView({
                 {(
                   [
                     ["all", t("全部", "All")],
+                    ["active", t("进行中", "Active")],
                     ["passed", t("通过", "Passed")],
                     ["issue", t("含异常", "Issues")],
                     ["cancelled", t("已取消", "Cancelled")],
@@ -767,17 +731,7 @@ export function RunDetailView({
                             >
                               {run.targetName}
                             </span>
-                            <StatusPill
-                              label={
-                                run.evaluation
-                                  ? `${run.evaluation.verdictLabel} · ${run.evaluation.customScore}`
-                                  : run.scorecard.grade !== "N/A"
-                                    ? `${run.scorecard.grade} · ${run.scorecard.overall}`
-                                    : formatStatus(run.status, locale)
-                              }
-                              tone={gradeTone(run)}
-                              mono
-                            />
+                            <RunOutcomePill run={run} />
                           </div>
                           <div className="run-list-meta">
                             <span
@@ -802,7 +756,7 @@ export function RunDetailView({
                           <button
                             type="button"
                             className="btn btn-secondary btn-sm"
-                            disabled={isExporting}
+                            disabled={isExporting || isRunActive(run.status)}
                             title={t(
                               "一键下载 HTML 报告",
                               "Download HTML report",
@@ -859,14 +813,24 @@ export function RunDetailView({
               </section>
             ) : (
               <>
-                {detail.status === "running" && (
+                {isRunActive(detail.status) && liveStreamError && (
+                  <AlertBanner variant="err">
+                    {liveStreamError}{" "}
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => setReloadSeq((n) => n + 1)}
+                    >
+                      {t("重新连接", "Reconnect")}
+                    </button>
+                  </AlertBanner>
+                )}
+                {isRunActive(detail.status) && (
                   <LiveExecutionPanel
                     state={liveState}
                     activeRunId={streamingRunId ?? detail.id}
-                    streamError={liveStreamError}
                     cancelling={cancellingRun}
                     onCancel={() => void handleCancelActiveRun()}
-                    onDismissError={clearLiveStreamError}
                   />
                 )}
 
@@ -898,98 +862,112 @@ export function RunDetailView({
                           .join(" / ")}
                       </div>
                     </div>
-                    <div className="export-bar">
-                      <button
-                        type="button"
-                        className="btn btn-primary btn-sm"
-                        onClick={() => {
-                          setPreviewLocale(locale);
-                          setPreviewOpen(true);
-                        }}
-                      >
-                        <Icons.FileText size={13} />
-                        <span>{t("预览正式报告", "Preview Report")}</span>
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-secondary btn-sm"
-                        onClick={handleOpenShareCard}
-                      >
-                        <Icons.Share size={13} />
-                        <span>{t("生成验货长图", "Share Card")}</span>
-                      </button>
-                      {detail.status !== "running" && (
+                    {!isRunActive(detail.status) && (
+                      <div className="export-bar">
                         <button
                           type="button"
-                          className="btn btn-sm"
-                          disabled={rerunningFailed}
-                          onClick={() => void handleRerunFailed()}
+                          className="btn btn-primary btn-sm"
+                          onClick={() => {
+                            setPreviewLocale(locale);
+                            setPreviewOpen(true);
+                          }}
                         >
-                          <Icons.Refresh size={12} />
-                          <span>
-                            {rerunningFailed
-                              ? t("启动中…", "Starting…")
-                              : detail.caseFailed > 0
-                                ? t("重跑失败项", "Rerun Failed")
-                                : t("快速复测", "Re-audit")}
-                          </span>
+                          <Icons.FileText size={13} />
+                          <span>{t("预览正式报告", "Preview Report")}</span>
                         </button>
-                      )}
-                      <ActionDropdown
-                        label={t("导出", "Export")}
-                        icon={<Icons.Download size={12} />}
-                        items={[
-                          {
-                            id: "pdf",
-                            label: t("打印 / 导出 PDF", "Print / Save PDF"),
-                            hint: ".pdf",
-                            icon: <Icons.Printer size={13} />,
-                            onClick: () => handleExportPdf(locale),
-                          },
-                          {
-                            id: "html",
-                            label: t("网页报告", "HTML Report"),
-                            hint: ".html",
-                            icon: <Icons.Download size={13} />,
-                            disabled: exportingKey === `${detail.id}:html`,
-                            onClick: () =>
-                              void handleExportRun(detail.id, "html"),
-                          },
-                          {
-                            id: "md",
-                            label: "Markdown",
-                            hint: ".md",
-                            icon: <Icons.Download size={13} />,
-                            disabled: exportingKey === `${detail.id}:md`,
-                            onClick: () =>
-                              void handleExportRun(detail.id, "md"),
-                          },
-                          {
-                            id: "json",
-                            label: t("原始证据 JSON", "Raw Evidence JSON"),
-                            hint: ".json",
-                            icon: <Icons.Download size={13} />,
-                            disabled: exportingKey === `${detail.id}:json`,
-                            onClick: () =>
-                              void handleExportRun(detail.id, "json"),
-                          },
-                          {
-                            id: "junit",
-                            label: t("CI / JUnit XML", "CI / JUnit XML"),
-                            hint: ".xml",
-                            icon: <Icons.Download size={13} />,
-                            disabled: exportingKey === `${detail.id}:junit`,
-                            dividerBefore: true,
-                            onClick: () =>
-                              void handleExportRun(detail.id, "junit"),
-                          },
-                        ]}
-                      />
-                    </div>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          onClick={handleOpenShareCard}
+                        >
+                          <Icons.Share size={13} />
+                          <span>{t("生成验货长图", "Share Card")}</span>
+                        </button>
+                        {scope ? (
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            disabled={rerunning}
+                            onClick={() => void handleRerun()}
+                          >
+                            <Icons.Refresh size={12} />
+                            <span>
+                              {rerunning
+                                ? t("启动中…", "Starting…")
+                                : scope === "failed"
+                                  ? t("重跑失败项", "Rerun Failed")
+                                  : t("快速复测", "Re-audit")}
+                            </span>
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={onNavigateWorkbench}
+                            title={t(
+                              "无法复用原配置，请在工作台重新配置连接。",
+                              "Original settings unavailable. Configure a new connection in the workbench.",
+                            )}
+                          >
+                            {t("去工作台复测", "Reconfigure in Workbench")}
+                          </button>
+                        )}
+                        <ActionDropdown
+                          label={t("导出", "Export")}
+                          icon={<Icons.Download size={12} />}
+                          items={[
+                            {
+                              id: "pdf",
+                              label: t("打印 / 导出 PDF", "Print / Save PDF"),
+                              hint: ".pdf",
+                              icon: <Icons.Printer size={13} />,
+                              onClick: () => handleExportPdf(locale),
+                            },
+                            {
+                              id: "html",
+                              label: t("网页报告", "HTML Report"),
+                              hint: ".html",
+                              icon: <Icons.Download size={13} />,
+                              disabled: exportingKey === `${detail.id}:html`,
+                              onClick: () =>
+                                void handleExportRun(detail.id, "html"),
+                            },
+                            {
+                              id: "md",
+                              label: "Markdown",
+                              hint: ".md",
+                              icon: <Icons.Download size={13} />,
+                              disabled: exportingKey === `${detail.id}:md`,
+                              onClick: () =>
+                                void handleExportRun(detail.id, "md"),
+                            },
+                            {
+                              id: "json",
+                              label: t("原始证据 JSON", "Raw Evidence JSON"),
+                              hint: ".json",
+                              icon: <Icons.Download size={13} />,
+                              disabled: exportingKey === `${detail.id}:json`,
+                              onClick: () =>
+                                void handleExportRun(detail.id, "json"),
+                            },
+                            {
+                              id: "junit",
+                              label: t("CI / JUnit XML", "CI / JUnit XML"),
+                              hint: ".xml",
+                              icon: <Icons.Download size={13} />,
+                              disabled: exportingKey === `${detail.id}:junit`,
+                              dividerBefore: true,
+                              onClick: () =>
+                                void handleExportRun(detail.id, "junit"),
+                            },
+                          ]}
+                        />
+                      </div>
+                    )}
                   </div>
                 </section>
 
-                {detail.status !== "running" && detail.errorMessage && (
+                {!isRunActive(detail.status) && detail.errorMessage && (
                   <AlertBanner
                     variant={
                       detail.status === "cancelled" ||
@@ -1021,7 +999,9 @@ export function RunDetailView({
                   </AlertBanner>
                 )}
 
-                <RunVisualOverview detail={detail} wires={wires} />
+                {!isRunActive(detail.status) && (
+                  <RunVisualOverview detail={detail} wires={wires} />
+                )}
                 <FingerprintForensicsSection
                   reports={detail.fingerprintReports}
                 />

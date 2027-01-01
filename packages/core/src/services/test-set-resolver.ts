@@ -1,31 +1,34 @@
 import {
   LLMCheckError,
   RunPlanInputSchema,
+  type ParsedRunRequest,
   type RunPlanInput,
-  type SuiteId,
+  testSetSuites,
   type TestSetRecord,
   type TestSetSnapshot,
 } from "@llmcheck/spec";
 import type { TestSetService } from "./test-set-service.ts";
 
-export interface ResolvedTestSetPlan {
-  readonly plan: RunPlanInput;
-  readonly snapshot?: TestSetSnapshot;
+function mergeOptions<T extends object>(defaults?: T, patch?: Partial<T>) {
+  if (!patch) return defaults;
+  const supplied = Object.entries(patch).filter(
+    ([, value]) => value !== undefined,
+  );
+  return { ...defaults, ...Object.fromEntries(supplied) };
 }
 
 /**
- * Resolves `testSetId`, `testSetName`, or inline `testSet` on an incoming `RunPlanInput`
+ * Resolves `testSetId`, `testSetName`, or inline `testSet` on an incoming request
  * by merging the TestSet's execution defaults with any explicit runtime overrides, and
  * attaching an immutable `TestSetSnapshot` for deterministic execution & historical audit.
  */
 export function resolveTestSetForRunPlan(
-  rawInput: RunPlanInput,
+  { expectedTestSet, testSet, ...rawInput }: ParsedRunRequest,
   testSetService: Pick<TestSetService, "get">,
-  rawKeysProvided?: ReadonlySet<string>,
-): ResolvedTestSetPlan {
+): RunPlanInput {
   // Already resolved (e.g. re-run from stored snapshot)
   if (rawInput.testSetSnapshot) {
-    return { plan: rawInput, snapshot: rawInput.testSetSnapshot };
+    return RunPlanInputSchema.parse(rawInput);
   }
 
   const ref = rawInput.testSetId ?? rawInput.testSetName;
@@ -33,8 +36,27 @@ export function resolveTestSetForRunPlan(
 
   if (ref) {
     const record: TestSetRecord | null = testSetService.get(ref);
+    if (
+      expectedTestSet &&
+      (record?.id !== expectedTestSet.id ||
+        record.version !== expectedTestSet.version)
+    ) {
+      throw new LLMCheckError(
+        "RUN_CONFLICT",
+        "The selected playbook changed. Refresh the configuration and review the new estimate.",
+      );
+    }
     if (!record) {
       throw new LLMCheckError("NOT_FOUND", `TestSet "${ref}" not found`);
+    }
+    if (
+      (rawInput.testSetId && rawInput.testSetId !== record.id) ||
+      (rawInput.testSetName && rawInput.testSetName !== record.name)
+    ) {
+      throw new LLMCheckError(
+        "VALIDATION_ERROR",
+        "TestSet id and name must match the saved TestSet",
+      );
     }
     snapshot = {
       id: record.id,
@@ -43,84 +65,40 @@ export function resolveTestSetForRunPlan(
       version: record.version,
       definition: structuredClone(record.definition),
     };
-  } else if (rawInput.testSet) {
+  } else if (testSet) {
     snapshot = {
       name: "inline-testset",
       title: "Inline Custom TestSet",
       version: 1,
-      definition: structuredClone(rawInput.testSet),
+      definition: structuredClone(testSet),
     };
   }
 
   if (!snapshot) {
-    return { plan: rawInput };
+    return RunPlanInputSchema.parse(rawInput);
   }
 
   const def = snapshot.definition;
   const d = def.defaults;
-  const hasKey = (k: string) => rawKeysProvided?.has(k) ?? false;
-
-  const derivedSuites = new Set<SuiteId>();
-  for (const probe of def.probes) {
-    if (probe.enabled !== false) derivedSuites.add(probe.suite);
-  }
-  if (def.cases.length > 0) derivedSuites.add("scenario");
-
-  const effectiveProtocols = hasKey("protocols")
-    ? rawInput.protocols
-    : d.protocols;
-  const effectiveDrivers = hasKey("drivers") ? rawInput.drivers : d.drivers;
-  const effectiveCrossProtocol = hasKey("crossProtocolMatrix")
-    ? rawInput.crossProtocolMatrix
-    : d.crossProtocolMatrix;
-  const effectiveConcurrency = hasKey("concurrency")
-    ? rawInput.concurrency
-    : d.concurrency;
-
-  const merged: RunPlanInput = RunPlanInputSchema.parse({
+  return RunPlanInputSchema.parse({
     ...rawInput,
     testSetId: snapshot.id,
     testSetName: snapshot.name,
     testSetSnapshot: snapshot,
-    protocols: effectiveProtocols,
-    crossProtocolMatrix: effectiveCrossProtocol,
-    drivers: effectiveDrivers,
-    suites: Array.from(derivedSuites),
-    rubric: hasKey("rubric")
-      ? rawInput.rubric
-      : (def.standard?.baseRubric ?? "relay-production"),
-    rubricOverrides: hasKey("rubricOverrides")
-      ? rawInput.rubricOverrides
-      : def.standard?.rubricOverrides,
-    traceMode: hasKey("traceMode") ? rawInput.traceMode : d.traceMode,
-    flakeRetries: hasKey("flakeRetries")
-      ? rawInput.flakeRetries
-      : d.flakeRetries,
-    concurrency: effectiveConcurrency,
-    budget: hasKey("budget") ? rawInput.budget : (d.budget ?? rawInput.budget),
-    modelParams:
-      d.modelParams || rawInput.modelParams
-        ? { ...d.modelParams, ...rawInput.modelParams }
-        : undefined,
-    thinking:
-      d.thinking || rawInput.thinking
-        ? {
-            enabled: rawInput.thinking?.enabled ?? d.thinking?.enabled ?? true,
-            lowEffort:
-              rawInput.thinking?.lowEffort ?? d.thinking?.lowEffort ?? "low",
-            highEffort:
-              rawInput.thinking?.highEffort ?? d.thinking?.highEffort ?? "high",
-            budgetTokens:
-              rawInput.thinking?.budgetTokens ??
-              d.thinking?.budgetTokens ??
-              2048,
-            verifyTamperedSignature:
-              rawInput.thinking?.verifyTamperedSignature ??
-              d.thinking?.verifyTamperedSignature ??
-              true,
-          }
-        : undefined,
+    protocols: rawInput.protocols ?? d.protocols,
+    crossProtocolMatrix: rawInput.crossProtocolMatrix ?? d.crossProtocolMatrix,
+    drivers: rawInput.drivers ?? d.drivers,
+    suites: testSetSuites(def),
+    rubric: rawInput.rubric ?? def.standard?.baseRubric ?? "relay-production",
+    rubricOverrides: mergeOptions(
+      def.standard?.rubricOverrides,
+      rawInput.rubricOverrides,
+    ),
+    traceMode: rawInput.traceMode ?? d.traceMode,
+    flakeRetries: rawInput.flakeRetries ?? d.flakeRetries,
+    concurrency: rawInput.concurrency ?? d.concurrency,
+    budget: mergeOptions(d.budget, rawInput.budget),
+    modelParams: mergeOptions(d.modelParams, rawInput.modelParams),
+    thinking: mergeOptions(d.thinking, rawInput.thinking),
   });
-
-  return { plan: merged, snapshot };
 }

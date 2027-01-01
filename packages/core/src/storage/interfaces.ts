@@ -14,12 +14,12 @@ import type {
   MonitorTick,
   RunDetail,
   RunEvent,
-  RunPlanInput,
   RunStatus,
   RunSummary,
   Scorecard,
   StandardRubric,
   TargetCreateInput,
+  TargetUpdateInput,
   TargetRecord,
   TestSetCreateInput,
   TestSetRecord,
@@ -37,7 +37,7 @@ export interface CreateRunParams {
   readonly id: string;
   readonly targetId: string | null;
   readonly targetName: string;
-  readonly config: Omit<RunPlanInput, "apiKey">;
+  readonly config: RunDetail["config"];
   readonly testSetId?: string;
   readonly testSetName?: string;
   readonly testSetVersion?: number;
@@ -106,6 +106,7 @@ export interface WireLineLocation {
 
 export interface TargetRepository {
   upsertTarget(input: TargetCreateInput): TargetRecord;
+  updateTarget(id: string, patch: TargetUpdateInput): TargetRecord;
   getTargetByName(name: string): TargetRecord | null;
   getTargetById(id: string): TargetRecord | null;
   listTargets(): TargetRecord[];

@@ -267,6 +267,7 @@ export function ProbeTuningCard({ state, dispatch }: ProbeTuningCardProps) {
                 type="number"
                 min="0"
                 step="2000"
+                disabled={cursorChain}
                 value={state.contextPressure}
                 onChange={(e) =>
                   dispatch({

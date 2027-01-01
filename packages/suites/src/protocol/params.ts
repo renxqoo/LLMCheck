@@ -4,7 +4,7 @@ import type {
   ProtocolId,
 } from "@llmcheck/spec";
 import { callCountTokens } from "@llmcheck/protocols";
-import { createUsageTracker } from "../helpers/raw-client.ts";
+import { createUsageTracker, probeSignal } from "../helpers/raw-client.ts";
 import {
   deriveStatusFromAssertions,
   type SuiteCaseDefinition,
@@ -284,7 +284,7 @@ export function buildParamsAndToolControlsCase(params: {
           model: ctx.model,
           text: "LLMCheck native token counting compatibility check.",
           authScheme: ctx.authScheme,
-          signal: ctx.signal,
+          signal: probeSignal(ctx),
         });
         metrics.countTokensStatus = ct.statusCode;
         metrics.countedInputTokens = ct.inputTokens;

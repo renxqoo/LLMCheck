@@ -6,7 +6,6 @@ export function createStreamAccounting(
 ) {
   const usage: UsageMetrics = {};
   const finished = new Map<number, boolean>();
-  let toolInput = 0;
   let chatUsageSeen = false;
   function issue(reason: string) {
     if (!violations.includes(reason)) violations.push(reason);
@@ -36,7 +35,7 @@ export function createStreamAccounting(
       );
     }
   }
-  function record(next: UsageMetrics, toolTokens?: unknown) {
+  function record(next: UsageMetrics) {
     if (format === "chat") {
       chatUsageSeen = true;
       if (!finished.size || [...finished.values()].includes(false))
@@ -53,18 +52,6 @@ export function createStreamAccounting(
         issue("Cumulative stream usage decreased");
       usage[field] = count;
     }
-    if (toolTokens !== undefined) {
-      if (
-        typeof toolTokens !== "number" ||
-        !Number.isSafeInteger(toolTokens) ||
-        toolTokens < 0
-      ) {
-        issue("Invalid tool input token count");
-      } else {
-        if (toolTokens < toolInput) issue("Cumulative stream usage decreased");
-        toolInput = toolTokens;
-      }
-    }
     if (next.totalTokens !== undefined) checkTotal();
   }
   function checkTotal() {
@@ -75,7 +62,8 @@ export function createStreamAccounting(
       reasoningTokens = 0,
     } = usage;
     if (totalTokens === undefined) return;
-    const extra = format === "gemini" ? reasoningTokens + toolInput : 0;
+    const extra =
+      format === "gemini" ? reasoningTokens + (usage.toolInputTokens ?? 0) : 0;
     const sum = (inputTokens ?? 0) + (outputTokens ?? 0) + extra;
     if (
       sum > totalTokens ||
@@ -85,7 +73,10 @@ export function createStreamAccounting(
     )
       issue("Stream usage total disagrees with token counts");
   }
-  function finish() {
+  function finish(aborted: boolean) {
+    if (!aborted && [...finished.values()].includes(false)) {
+      issue("Missing finish reason for a stream candidate");
+    }
     checkTotal();
     if (
       usage.inputTokens !== undefined &&

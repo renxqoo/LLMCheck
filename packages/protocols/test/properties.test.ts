@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { ALL_PROTOCOLS } from "@llmcheck/spec";
 import { ALPHA_LOWER, ALPHA_NUM, forAll } from "@llmcheck/spec/testing";
 import {
   buildAnthropicMessagesRequest,
@@ -25,6 +26,7 @@ import {
   parseOpenAiResponsesSse,
   parseRateLimitHeaders,
   parseToolArguments,
+  streamFailure,
   validateImageBytes,
 } from "../src/index.ts";
 import type { NormalizedResponse } from "../src/types.ts";
@@ -130,75 +132,78 @@ describe("@llmcheck/protocols property & invariant tests", () => {
     );
   });
 
-  test("INV-06b: protocol adapter regressions (Responses item_id/call_id + output_item.done, Anthropic output_config, Gemini /v1 strip, pre-aborted WS, corrupt images)", async () => {
-    // 1. OpenAI Responses SSE: correlate item.id and prefer authoritative done arguments
-    const respSse = parseOpenAiResponsesSse({
-      statusCode: 200,
-      frames: [
-        {
-          event: "response.output_item.added",
-          data: JSON.stringify({
+  test("INV-06b: Responses resolves either function-call identifier and takes authoritative done arguments", () => {
+    const item = {
+      id: "fc_item_1",
+      call_id: "call_abc",
+      type: "function_call",
+      name: "lookup_rate",
+    };
+    const expected = { currency: "USD" };
+    const complete = JSON.stringify(expected);
+    const prefixes = Array.from({ length: complete.length }, (_, i) =>
+      complete.slice(0, i + 1),
+    );
+    // A complete but stale delta is longer than the authoritative final value.
+    for (const delta of [...prefixes, '{"currency":"STALE"}']) {
+      for (const reference of [
+        { item_id: item.id },
+        { call_id: item.call_id },
+      ]) {
+        const events = [
+          { type: "response.created", response: { id: "r" } },
+          {
             type: "response.output_item.added",
             output_index: 0,
-            item: {
-              id: "fc_item_1",
-              call_id: "call_abc",
-              type: "function_call",
-              name: "lookup_rate",
-              arguments: "",
-            },
-          }),
-          isComment: false,
-        },
-        {
-          event: "response.function_call_arguments.delta",
-          data: JSON.stringify({
+            item: { ...item, arguments: "" },
+          },
+          {
             type: "response.function_call_arguments.delta",
-            item_id: "fc_item_1",
             output_index: 0,
-            delta: '{"currency":"USD"',
-          }),
-          isComment: false,
-        },
-        {
-          event: "response.output_item.done",
-          data: JSON.stringify({
+            ...reference,
+            delta,
+          },
+          {
             type: "response.output_item.done",
             output_index: 0,
-            item: {
-              id: "fc_item_1",
-              call_id: "call_abc",
-              type: "function_call",
-              name: "lookup_rate",
-              arguments: '{"currency":"USD"}',
-            },
-          }),
-          isComment: false,
-        },
-        {
-          event: "response.completed",
-          data: JSON.stringify({
+            item: { ...item, arguments: complete },
+          },
+          {
             type: "response.completed",
             response: {
+              id: "r",
               status: "completed",
               usage: { input_tokens: 10, output_tokens: 5 },
             },
-          }),
-          isComment: false,
-        },
-      ],
-      utf8Corrupted: false,
-      invalidJsonFrames: 0,
-      abortedEarly: false,
-      rawBodyText: "",
-      headers: {},
-      totalMs: 30,
-    });
-    expect(respSse.toolCalls.length).toBe(1);
-    expect(respSse.toolCalls[0]?.id).toBe("call_abc");
-    expect(respSse.toolCalls[0]?.argumentsParsed).toEqual({ currency: "USD" });
+          },
+        ];
+        const response = parseOpenAiResponsesSse({
+          statusCode: 200,
+          frames: events.map((e) => ({
+            event: e.type,
+            data: JSON.stringify(e),
+            isComment: false,
+          })),
+          utf8Corrupted: false,
+          invalidJsonFrames: 0,
+          abortedEarly: false,
+          rawBodyText: "",
+          headers: {},
+          totalMs: 30,
+        });
+        expect(streamFailure(response)).toBeUndefined();
+        expect(response.toolCalls).toHaveLength(1);
+        expect(response.toolCalls[0]).toMatchObject({
+          id: item.call_id,
+          name: item.name,
+          argumentsParsed: expected,
+        });
+      }
+    }
+  });
 
-    // 2. Anthropic JSON schema uses output_config.format
+  test("INV-06b: Anthropic output_config, Gemini /v1 strip, pre-aborted WS and corrupt images", async () => {
+    // Anthropic JSON schema uses output_config.format
     const antReq = buildAnthropicMessagesRequest(
       "https://relay.example.com/v1",
       "sk-ant-test",
@@ -212,10 +217,14 @@ describe("@llmcheck/protocols property & invariant tests", () => {
         },
       },
     );
-    const antBody = antReq.body as Record<string, unknown>;
-    expect(antBody.output_config).toBeDefined();
+    expect(antReq.body.output_config).toEqual({
+      format: {
+        type: "json_schema",
+        schema: { type: "object", properties: { ok: { type: "boolean" } } },
+      },
+    });
 
-    // 3. Gemini URL strips trailing /v1 before /v1beta
+    // Gemini URL strips trailing /v1 before /v1beta
     const gemReq = buildGeminiGenerateRequest(
       "https://relay.example.com/v1",
       "AIzaTestKey1234567890",
@@ -229,7 +238,7 @@ describe("@llmcheck/protocols property & invariant tests", () => {
       "https://relay.example.com/v1beta/models/gemini-3-pro:generateContent",
     );
 
-    // 4. Pre-aborted WebSocket probe returns cleanly without ReferenceError
+    // Pre-aborted WebSocket probe returns cleanly without ReferenceError
     const ac = new AbortController();
     ac.abort();
     const wsRes = await callRealtimeWebSocketProbe({
@@ -241,8 +250,7 @@ describe("@llmcheck/protocols property & invariant tests", () => {
     expect(wsRes.connected).toBe(false);
     expect(wsRes.error).toContain("Aborted");
 
-    // 5. Image validator accepts real PNG and rejects truncated/corrupt PNG/JPEG/GIF/WEBP
-    expect(validateImageBytes(createTestPngBytes()).valid).toBe(true);
+    // Malformed image headers.
     // PNG magic with bogus chunk type instead of IHDR
     const fakePng = new Uint8Array(32);
     fakePng.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
@@ -267,6 +275,32 @@ describe("@llmcheck/protocols property & invariant tests", () => {
     );
     expect(validateImageBytes(fakeWebp).valid).toBe(false);
   });
+
+  test.each([
+    [1, 1],
+    [16, 16],
+    [17, 7],
+  ] as const)(
+    "INV-06b: a %i×%i PNG is valid only when complete and intact",
+    (width, height) => {
+      const png = createTestPngBytes(width, height);
+      expect(validateImageBytes(png)).toMatchObject({
+        valid: true,
+        format: "png",
+        width,
+        height,
+      });
+      for (let end = 0; end < png.length; end++) {
+        expect(
+          validateImageBytes(png.subarray(0, end)).valid,
+          `prefix of ${end} bytes`,
+        ).toBe(false);
+      }
+      // The modified IHDR still has plausible dimensions but a bad checksum.
+      png[19] = width + 1;
+      expect(validateImageBytes(png).valid).toBe(false);
+    },
+  );
 
   test("INV-07: Anthropic thinking budget invariant max_tokens > thinking.budget_tokens >= 1024 holds even with adversarial extraBody", () => {
     forAll(
@@ -829,7 +863,7 @@ describe("@llmcheck/protocols property & invariant tests", () => {
     );
   });
 
-  test("BUG-2b & BUG-3c: Anthropic extracts output_tokens_details.thinking_tokens (JSON & SSE) and non-2xx responses never pollute ttftMs/waterfall", async () => {
+  test("BUG-2b: Anthropic extracts output_tokens_details.thinking_tokens (JSON & SSE)", () => {
     forAll(
       {
         name: "BUG-2b Anthropic reasoning token extraction",
@@ -932,62 +966,55 @@ describe("@llmcheck/protocols property & invariant tests", () => {
         expect(sseRes.usage.outputTokens).toBe(outTok);
       },
     );
-
-    // BUG-3c: Non-2xx JSON, wrapped HTTP 200 error, and non-2xx SSE must NOT set ttftMs or waterfall
-    let mode: "http401" | "wrapped200" | "sse502" = "http401";
-    const srv = Bun.serve({
-      port: 0,
-      hostname: "127.0.0.1",
-      fetch() {
-        if (mode === "http401") {
-          return new Response(
-            JSON.stringify({ error: { message: "Invalid API key" } }),
-            {
-              status: 401,
-              headers: { "content-type": "application/json" },
-            },
-          );
-        }
-        if (mode === "wrapped200") {
-          return new Response(
-            JSON.stringify({
-              error: { message: "Upstream error wrapped in 200" },
-            }),
-            {
-              status: 200,
-              headers: { "content-type": "application/json" },
-            },
-          );
-        }
-        return new Response('data: {"error":{"message":"Bad gateway"}}\n\n', {
-          status: 502,
-          headers: { "content-type": "text/event-stream" },
-        });
-      },
-    });
-    try {
-      for (const m of ["http401", "wrapped200", "sse502"] as const) {
-        mode = m;
-        const resp = await executeRawProtocolRequest(
-          `http://127.0.0.1:${srv.port}/v1`,
-          "sk-invalid",
-          {
-            protocol: "openai-chat",
-            model: "deepseek-flash",
-            messages: [{ role: "user", content: "hi" }],
-            stream: m === "sse502",
-          },
-        );
-        expect(resp.ok).toBe(false);
-        expect(resp.ttftMs).toBeUndefined();
-        expect(resp.waterfall).toBeUndefined();
-        expect(resp.ttfbMs).toBeDefined();
-        expect(resp.totalMs).toBeGreaterThanOrEqual(0);
-      }
-    } finally {
-      srv.stop(true);
-    }
   });
+
+  for (const stream of [false, true]) {
+    test.each([
+      [200, "Upstream error wrapped in 200"],
+      [300, "Multiple choices"],
+      [401, "Invalid API key"],
+      [502, "Bad gateway"],
+    ] as const)(
+      `BUG-3c: ${stream ? "SSE" : "JSON"} errors at HTTP %i record transport time only`,
+      async (status, message) => {
+        const error = { error: { message } };
+        const srv = Bun.serve({
+          port: 0,
+          hostname: "127.0.0.1",
+          fetch() {
+            return stream
+              ? new Response(`data: ${JSON.stringify(error)}\n\n`, {
+                  status,
+                  headers: { "content-type": "text/event-stream" },
+                })
+              : Response.json(error, { status });
+          },
+        });
+        try {
+          for (const protocol of ALL_PROTOCOLS) {
+            const resp = await executeRawProtocolRequest(
+              `${srv.url.origin}/v1`,
+              "sk-invalid",
+              {
+                protocol,
+                model: "deepseek-flash",
+                messages: [{ role: "user", content: "hi" }],
+                stream,
+              },
+            );
+            expect(resp.statusCode).toBe(status);
+            expect(resp.ok).toBe(false);
+            expect(resp.ttftMs).toBeUndefined();
+            expect(resp.waterfall).toBeUndefined();
+            expect(resp.ttfbMs).toBeGreaterThanOrEqual(0);
+            expect(resp.totalMs).toBeGreaterThanOrEqual(0);
+          }
+        } finally {
+          await srv.stop(true);
+        }
+      },
+    );
+  }
 
   test("INV-18: cosineSimilarity is bounded in [-1, 1], symmetric, self-1, and NaN-safe; l2Norm >= 0", () => {
     forAll(

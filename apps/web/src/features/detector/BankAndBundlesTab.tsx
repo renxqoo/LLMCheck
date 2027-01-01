@@ -18,6 +18,7 @@ import {
 import {
   AlertBanner,
   CopyButton,
+  defaultModelFamily,
   Icons,
   ModelDiscoveryPicker,
   StatusPill,
@@ -28,12 +29,25 @@ import {
   downloadTextFile,
   formatByteSize,
 } from "../../shared/utils/download.ts";
+import { parseCsvModels } from "../../shared/utils/collections.ts";
+import { runDetectorBatch } from "../../api/detectorBatch.ts";
+import { useConcurrency } from "../../shared/ui/ConcurrencyField.tsx";
+import {
+  buildRunConnection,
+  isRunConflict,
+} from "../../shared/utils/runConnection.ts";
 import { toErrorMessage } from "../../shared/utils/errors.ts";
 import { CalibrateBaselineCard } from "../targets/CalibrateBaselineCard.tsx";
 import { ProfileRegistryCard } from "../targets/ProfileRegistryCard.tsx";
 
+type Enrollment =
+  | { status: "pending" | "running" }
+  | { status: "failed"; error: string }
+  | { status: "completed"; enrolledSamples: number; rejectedSamples: number };
+
 interface BankAndBundlesTabProps {
   targets: TargetSummary[];
+  onRefreshTargets?: () => void;
   profiles: ModelFingerprintProfile[];
   bankStatus: DetectorBankStatus | null;
   syncingBank: boolean;
@@ -48,6 +62,7 @@ interface BankAndBundlesTabProps {
 
 export function BankAndBundlesTab({
   targets,
+  onRefreshTargets,
   profiles,
   bankStatus,
   syncingBank,
@@ -72,10 +87,23 @@ export function BankAndBundlesTab({
     useState<ProtocolId>("openai-chat");
   const [enrollSeqProtocol, setEnrollSeqProtocol] =
     useState<SequenceChallengeProtocol>("adaptive128-v2");
-  const [enrollModelId, setEnrollModelId] = useState("");
-  const [enrollFamily, setEnrollFamily] = useState("custom");
+  const [enrollModelsText, setEnrollModelsText] = useState("");
+  const enrollModels = parseCsvModels(enrollModelsText);
+  const [enrollFamily, setEnrollFamily] = useState("");
   const [enrollSamples, setEnrollSamples] = useState(6);
-  const [enrolling, setEnrolling] = useState(false);
+  const [enrollments, setEnrollments] = useState(new Map<string, Enrollment>());
+  const enrolling = [...enrollments.values()].some(
+    ({ status }) => status === "pending" || status === "running",
+  );
+  const { concurrency, field } = useConcurrency({
+    scope: "operations",
+    disabled: enrolling || syncingBank,
+  });
+  const failedModels = enrollModels.filter(
+    (id) => enrollments.get(id)?.status === "failed",
+  );
+  const enrollAbort = useRef<AbortController | null>(null);
+  useEffect(() => () => enrollAbort.current?.abort(), []);
   const [enrollError, setEnrollError] = useState<string | null>(null);
 
   const [bundleText, setBundleText] = useState("");
@@ -88,7 +116,9 @@ export function BankAndBundlesTab({
 
   useEffect(() => {
     if (prefillEnrollModel) {
-      setEnrollModelId(prefillEnrollModel);
+      setEnrollModelsText((prev) =>
+        parseCsvModels([prev, prefillEnrollModel].join(", ")).join(", "),
+      );
       requestAnimationFrame(() => {
         enrollSectionRef.current?.scrollIntoView({
           behavior: "smooth",
@@ -110,17 +140,17 @@ export function BankAndBundlesTab({
     );
   }, [bankStatus, bankFilter]);
 
-  const handleEnrollModel = async () => {
+  const handleEnroll = async (retryFailed = false) => {
+    if (enrollAbort.current) return;
+    const models = retryFailed ? failedModels : enrollModels;
     onError(null);
     onStatus(null);
     setEnrollError(null);
-    if (!enrollModelId.trim()) {
-      const msg = t("请输入要录入的模型 ID。", "Enter a model ID to enroll.");
-      setEnrollError(msg);
-      onError(msg);
-      return;
-    }
-    if (!enrollTargetName && (!enrollBaseUrl.trim() || !enrollApiKey.trim())) {
+    const target =
+      targets.find((item) => item.name === enrollTargetName) ?? null;
+    if (
+      enrollTargetName ? !target : !enrollBaseUrl.trim() || !enrollApiKey.trim()
+    ) {
       const msg = t(
         "请选择已保存的官方目标，或填写 Base URL 与 API Key。",
         "Select a saved official target or enter Base URL and API Key.",
@@ -129,32 +159,78 @@ export function BankAndBundlesTab({
       onError(msg);
       return;
     }
-    setEnrolling(true);
+    const connection = buildRunConnection(
+      {
+        targetName: enrollTargetName,
+        baseUrl: enrollBaseUrl,
+        apiKey: enrollApiKey,
+      },
+      target,
+    );
+    const ac = new AbortController();
+    enrollAbort.current = ac;
+    const results = retryFailed
+      ? new Map(enrollments)
+      : new Map<string, Enrollment>();
+    for (const model of models) results.set(model, { status: "pending" });
+    setEnrollments(new Map(results));
+    let succeeded = 0;
+    let stale = false;
     try {
-      const res = await api.detectorEnroll({
-        targetName: enrollTargetName || undefined,
-        baseUrl: !enrollTargetName ? enrollBaseUrl.trim() : undefined,
-        apiKey: !enrollTargetName ? enrollApiKey.trim() : undefined,
-        protocol: enrollProtocol,
-        modelId: enrollModelId.trim(),
-        family: enrollFamily.trim() || "custom",
-        samples: enrollSamples,
-        sequenceProtocol: enrollSeqProtocol,
-      });
-      onBankStatusChange(res.bankStatus);
+      await runDetectorBatch(
+        {
+          kind: "enroll",
+          models: models.map((modelId) => ({
+            modelId,
+            family: enrollFamily.trim() || defaultModelFamily(modelId),
+          })),
+          settings: {
+            ...connection,
+            protocol: enrollProtocol,
+            samples: enrollSamples,
+            sequenceProtocol: enrollSeqProtocol,
+          },
+          concurrency,
+        },
+        {
+          signal: ac.signal,
+          onStart: (modelId) => {
+            results.set(modelId, { status: "running" });
+            setEnrollments(new Map(results));
+          },
+          onResult: (modelId, result) => {
+            if (result.status === "fulfilled") {
+              const { bankStatus, enrolledSamples, rejectedSamples } =
+                result.value;
+              succeeded++;
+              results.set(modelId, {
+                status: "completed",
+                enrolledSamples,
+                rejectedSamples,
+              });
+              onBankStatusChange(bankStatus);
+            } else {
+              stale ||= isRunConflict(result.reason);
+              results.set(modelId, {
+                status: "failed",
+                error: toErrorMessage(result.reason),
+              });
+            }
+            setEnrollments(new Map(results));
+          },
+        },
+      );
+      if (ac.signal.aborted) return;
+      if (stale) onRefreshTargets?.();
       onStatus(
         t(
-          `成功录入 "${enrollModelId.trim()}"：有效样本 ${res.enrolledSamples} 条（过滤 ${res.rejectedSamples} 条），本地序列库已自动重训！`,
-          `Enrolled "${enrollModelId.trim()}" with ${res.enrolledSamples} valid samples (${res.rejectedSamples} rejected); local bank retrained.`,
+          `已录入 ${succeeded}/${models.length} 个模型。`,
+          `Enrolled ${succeeded}/${models.length} models.`,
         ),
-        "ok",
+        succeeded === models.length ? "ok" : succeeded ? "warn" : "err",
       );
-    } catch (err) {
-      const msg = toErrorMessage(err);
-      setEnrollError(msg);
-      onError(msg);
     } finally {
-      setEnrolling(false);
+      enrollAbort.current = null;
     }
   };
 
@@ -265,7 +341,7 @@ export function BankAndBundlesTab({
             <button
               type="button"
               className="btn btn-primary"
-              disabled={syncingBank}
+              disabled={syncingBank || enrolling}
               onClick={() => void onSyncBank(syncManifestUrl)}
             >
               <span>
@@ -350,103 +426,120 @@ export function BankAndBundlesTab({
           </span>
         </div>
 
-        <TargetEndpointFields
-          targets={targets}
-          targetName={enrollTargetName}
-          onTargetNameChange={setEnrollTargetName}
-          baseUrl={enrollBaseUrl}
-          onBaseUrlChange={setEnrollBaseUrl}
-          apiKey={enrollApiKey}
-          onApiKeyChange={setEnrollApiKey}
-          targetLabel={t("官方/可信采样目标", "Official / Trusted Target")}
-          baseUrlLabel="Base URL"
-          apiKeyLabel="API Key"
-          rightSlot={
+        <fieldset
+          className="fieldset-clean"
+          disabled={enrolling || syncingBank}
+        >
+          <TargetEndpointFields
+            targets={targets}
+            targetName={enrollTargetName}
+            onTargetNameChange={setEnrollTargetName}
+            baseUrl={enrollBaseUrl}
+            onBaseUrlChange={setEnrollBaseUrl}
+            apiKey={enrollApiKey}
+            onApiKeyChange={setEnrollApiKey}
+            targetLabel={t("官方/可信采样目标", "Official / Trusted Target")}
+            baseUrlLabel="Base URL"
+            apiKeyLabel="API Key"
+            rightSlot={
+              <label className="field">
+                {t("接口协议", "Protocol")}
+                <select
+                  value={enrollProtocol}
+                  onChange={(e) =>
+                    setEnrollProtocol(e.target.value as ProtocolId)
+                  }
+                >
+                  {ALL_PROTOCOLS.map((p) => (
+                    <option key={p} value={p}>
+                      {formatProtocolLabel(p, locale)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            }
+          />
+
+          <ModelDiscoveryPicker
+            targetName={enrollTargetName}
+            baseUrl={enrollBaseUrl}
+            apiKey={enrollApiKey}
+            protocol={enrollProtocol}
+            disabled={enrolling || syncingBank}
+            selectedModels={enrollModels}
+            onChange={(models) => setEnrollModelsText(models.join(", "))}
+          />
+
+          <div className="field-row-3 mt-md">
             <label className="field">
-              {t("接口协议", "Protocol")}
+              {t("录入模型（可多选）", "Models to enroll")}
+              <input
+                type="text"
+                className="mono"
+                autoComplete="off"
+                spellCheck={false}
+                value={enrollModelsText}
+                onChange={(e) => setEnrollModelsText(e.target.value)}
+                placeholder={t(
+                  "多个模型 ID 用逗号分隔",
+                  "Comma-separated model IDs",
+                )}
+              />
+            </label>
+            <label className="field">
+              {t("模型家族", "Family")}
+              <input
+                type="text"
+                className="mono"
+                autoComplete="off"
+                value={enrollFamily}
+                onChange={(e) => setEnrollFamily(e.target.value)}
+                maxLength={64}
+                placeholder={t("按模型自动识别", "Auto-detect per model")}
+              />
+            </label>
+            <label className="field">
+              {t("每个模型采样数 (3–40)", "Samples per model (3–40)")}
+              <input
+                type="number"
+                min={3}
+                max={40}
+                value={enrollSamples}
+                onChange={(e) => setEnrollSamples(Number(e.target.value))}
+              />
+            </label>
+          </div>
+
+          <div className="field-row-single">
+            <label className="field">
+              {t("序列采样协议", "Sequence Protocol")}
               <select
-                value={enrollProtocol}
+                value={enrollSeqProtocol}
                 onChange={(e) =>
-                  setEnrollProtocol(e.target.value as ProtocolId)
+                  setEnrollSeqProtocol(
+                    e.target.value as SequenceChallengeProtocol,
+                  )
                 }
               >
-                {ALL_PROTOCOLS.map((p) => (
-                  <option key={p} value={p}>
-                    {formatProtocolLabel(p, locale)}
-                  </option>
-                ))}
+                <option value="adaptive128-v2">
+                  {formatSequenceProtocol("adaptive128-v2", locale)}
+                </option>
+                <option value="multilingual-random-v1">
+                  {formatSequenceProtocol("multilingual-random-v1", locale)}
+                </option>
               </select>
             </label>
-          }
-        />
-
-        <ModelDiscoveryPicker
-          targetName={enrollTargetName}
-          baseUrl={enrollBaseUrl}
-          apiKey={enrollApiKey}
-          protocol={enrollProtocol}
-          mode="single"
-          compact
-          selectedModels={enrollModelId.trim() ? [enrollModelId.trim()] : []}
-          onSelectSingle={setEnrollModelId}
-        />
-
-        <div className="field-row-3 mt-md">
-          <label className="field">
-            {t("新模型 ID", "Model ID to Enroll")}
-            <input
-              type="text"
-              className="mono"
-              autoComplete="off"
-              spellCheck={false}
-              value={enrollModelId}
-              onChange={(e) => setEnrollModelId(e.target.value)}
-              placeholder="my-official-model-v1"
-            />
-          </label>
-          <label className="field">
-            {t("模型家族", "Family")}
-            <input
-              type="text"
-              className="mono"
-              autoComplete="off"
-              value={enrollFamily}
-              onChange={(e) => setEnrollFamily(e.target.value)}
-              placeholder="anthropic-claude"
-            />
-          </label>
-          <label className="field">
-            {t("采样数 (3–40)", "Samples (3–40)")}
-            <input
-              type="number"
-              min={3}
-              max={40}
-              value={enrollSamples}
-              onChange={(e) => setEnrollSamples(Number(e.target.value))}
-            />
-          </label>
-        </div>
-
-        <div className="field-row-single">
-          <label className="field">
-            {t("序列采样协议", "Sequence Protocol")}
-            <select
-              value={enrollSeqProtocol}
-              onChange={(e) =>
-                setEnrollSeqProtocol(
-                  e.target.value as SequenceChallengeProtocol,
-                )
-              }
-            >
-              <option value="adaptive128-v2">
-                {formatSequenceProtocol("adaptive128-v2", locale)}
-              </option>
-              <option value="multilingual-random-v1">
-                {formatSequenceProtocol("multilingual-random-v1", locale)}
-              </option>
-            </select>
-          </label>
-        </div>
+          </div>
+          {field}
+        </fieldset>
+        {enrollModels.length > 1 && (
+          <p className="muted text-xs mt-sm">
+            {t(
+              `录入 ${enrollModels.length} 个模型，共采样 ${enrollModels.length * enrollSamples} 次。手动填写的家族将应用于全部所选模型。`,
+              `Enroll ${enrollModels.length} models, ${enrollModels.length * enrollSamples} samples total. A manual family applies to all selected models.`,
+            )}
+          </p>
+        )}
 
         {enrollError && (
           <div className="inline-feedback">
@@ -460,8 +553,8 @@ export function BankAndBundlesTab({
           <button
             type="button"
             className="btn btn-primary"
-            disabled={enrolling}
-            onClick={() => void handleEnrollModel()}
+            disabled={enrolling || syncingBank || !enrollModels.length}
+            onClick={() => void handleEnroll()}
           >
             <span>
               {enrolling
@@ -469,7 +562,56 @@ export function BankAndBundlesTab({
                 : t("采样录入并重训参考库", "Enroll & Retrain Local Bank")}
             </span>
           </button>
+          {!enrolling && failedModels.length > 0 && (
+            <button
+              className="btn btn-secondary"
+              type="button"
+              disabled={syncingBank}
+              onClick={() => void handleEnroll(true)}
+            >
+              {t(
+                `仅重试失败项 (${failedModels.length})`,
+                `Retry failed (${failedModels.length})`,
+              )}
+            </button>
+          )}
         </div>
+        {enrollments.size > 0 && (
+          <div className="stack-xs table-scroll-sm mt-md" aria-live="polite">
+            {[...enrollments].map(([id, result]) => (
+              <div className="inset-tile stack-xs" key={id}>
+                <div className="row-between row-wrap gap-xs">
+                  <strong className="mono text-xs break-anywhere">{id}</strong>
+                  {result.status === "completed" ? (
+                    <StatusPill
+                      tone="ok"
+                      label={t(
+                        `有效 ${result.enrolledSamples} · 过滤 ${result.rejectedSamples}`,
+                        `${result.enrolledSamples} valid · ${result.rejectedSamples} rejected`,
+                      )}
+                    />
+                  ) : result.status === "failed" ? (
+                    <StatusPill tone="err" label={t("录入失败", "Failed")} />
+                  ) : (
+                    <StatusPill
+                      tone={result.status === "running" ? "warn" : "neutral"}
+                      label={
+                        result.status === "running"
+                          ? t("采样中…", "Sampling…")
+                          : t("等待录入", "Queued")
+                      }
+                    />
+                  )}
+                </div>
+                {result.status === "failed" && (
+                  <div className="muted text-xs break-anywhere">
+                    {result.error}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
 
         {bankStatus && (
           <div className="console-box mt-md">
@@ -495,6 +637,7 @@ export function BankAndBundlesTab({
         <div className="fold-panel-body bento-stack">
           <CalibrateBaselineCard
             targets={targets}
+            onRefreshTargets={onRefreshTargets}
             onCalibrated={(msg) => {
               onError(null);
               onStatus(msg, "ok");

@@ -1,3 +1,4 @@
+import { runOutcomeTone } from "../utils/runStatus.ts";
 import type {
   CaseResult,
   CaseStatus,
@@ -77,8 +78,7 @@ export interface LiveFeedEntry {
 
 export interface LiveRunState {
   readonly runId: string | null;
-  readonly status:
-    "idle" | "connecting" | "running" | "completed" | "cancelled" | "failed";
+  readonly status: "idle" | "connecting" | RunSummary["status"];
   readonly targetName: string;
   readonly testSetName?: string;
   readonly startedAtMs: number | null;
@@ -638,15 +638,9 @@ export function applyRunEventToLiveState(
     }
 
     case "run.completed": {
-      const finalStatus =
-        ev.summary.status === "cancelled"
-          ? "cancelled"
-          : ev.summary.status === "failed"
-            ? "failed"
-            : "completed";
       return {
         ...state,
-        status: finalStatus,
+        status: ev.summary.status,
         finishedAtMs: tsMs,
         estimatedCostUsd: ev.summary.estimatedCostUsd,
         budgetLimitUsd: ev.summary.budgetLimitUsd,
@@ -656,12 +650,7 @@ export function applyRunEventToLiveState(
           seq: ev.seq,
           timestamp: ev.timestamp,
           kind: "milestone",
-          tone:
-            finalStatus === "completed"
-              ? ev.summary.caseFailed > 0
-                ? "warn"
-                : "ok"
-              : "err",
+          tone: runOutcomeTone(ev.summary),
           event: ev,
         }),
       };

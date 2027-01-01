@@ -103,6 +103,7 @@ export const AUDIT_REPORT_V2_SCHEMA: NonNullable<
       },
       checks: {
         type: "array",
+        minItems: 1,
         items: {
           type: "object",
           properties: {

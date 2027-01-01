@@ -1,6 +1,5 @@
 import type { AuthScheme, ProtocolId } from "@llmcheck/spec";
-import { joinGeminiUrl, joinRelayUrl } from "@llmcheck/wire-proxy";
-import { asRecord, buildAuthHeaders } from "../adapters/helpers.ts";
+import { asRecord, buildAuthHeaders, probeUrl } from "../adapters/helpers.ts";
 import { parseJsonObject } from "../json.ts";
 
 export async function callModelsList(params: {
@@ -21,24 +20,19 @@ export async function callModelsList(params: {
   let headers: Record<string, string>;
 
   if (params.protocol === "gemini-generate") {
-    const useQueryKey = params.authScheme === "query-key";
-    url = joinGeminiUrl(
-      params.baseUrl,
-      "/models",
-      useQueryKey ? `?key=${encodeURIComponent(params.apiKey)}` : "",
-    );
+    url = probeUrl(params, "/v1beta/models");
     headers = buildAuthHeaders(
       params.apiKey,
       params.authScheme,
       "x-goog-api-key",
     );
   } else if (params.protocol === "anthropic-messages") {
-    url = joinRelayUrl(params.baseUrl, "/v1/models");
+    url = probeUrl(params, "/v1/models");
     headers = buildAuthHeaders(params.apiKey, params.authScheme, "x-api-key", {
       "anthropic-version": "2023-06-01",
     });
   } else {
-    url = joinRelayUrl(params.baseUrl, "/v1/models");
+    url = probeUrl(params, "/v1/models");
     headers = buildAuthHeaders(params.apiKey, params.authScheme, "bearer");
   }
 
@@ -118,7 +112,7 @@ export async function callCountTokens(params: {
   let body: Record<string, unknown>;
 
   if (params.protocol === "anthropic-messages") {
-    url = joinRelayUrl(params.baseUrl, "/v1/messages/count_tokens");
+    url = probeUrl(params, "/v1/messages/count_tokens");
     headers = buildAuthHeaders(params.apiKey, params.authScheme, "x-api-key", {
       "content-type": "application/json",
       "anthropic-version": "2023-06-01",
@@ -129,11 +123,9 @@ export async function callCountTokens(params: {
     };
   } else if (params.protocol === "gemini-generate") {
     const bareModel = params.model.replace(/^models\//, "");
-    const useQueryKey = params.authScheme === "query-key";
-    url = joinGeminiUrl(
-      params.baseUrl,
-      `/models/${encodeURIComponent(bareModel)}:countTokens`,
-      useQueryKey ? `?key=${encodeURIComponent(params.apiKey)}` : "",
+    url = probeUrl(
+      params,
+      `/v1beta/models/${encodeURIComponent(bareModel)}:countTokens`,
     );
     headers = buildAuthHeaders(
       params.apiKey,
@@ -145,7 +137,7 @@ export async function callCountTokens(params: {
       contents: [{ role: "user", parts: [{ text: params.text }] }],
     };
   } else {
-    url = joinRelayUrl(params.baseUrl, "/v1/responses/input_tokens");
+    url = probeUrl(params, "/v1/responses/input_tokens");
     headers = buildAuthHeaders(params.apiKey, params.authScheme, "bearer", {
       "content-type": "application/json",
     });
@@ -209,7 +201,7 @@ export async function callModeration(params: {
   latencyMs: number;
 }> {
   const started = performance.now();
-  const url = joinRelayUrl(params.baseUrl, "/v1/moderations");
+  const url = probeUrl(params, "/v1/moderations");
   const resp = await fetch(url, {
     method: "POST",
     headers: buildAuthHeaders(params.apiKey, params.authScheme, "bearer", {
@@ -268,7 +260,7 @@ export async function callRerank(params: {
   latencyMs: number;
 }> {
   const started = performance.now();
-  const url = joinRelayUrl(params.baseUrl, "/v1/rerank");
+  const url = probeUrl(params, "/v1/rerank");
   const resp = await fetch(url, {
     method: "POST",
     headers: buildAuthHeaders(params.apiKey, params.authScheme, "bearer", {
@@ -356,7 +348,7 @@ export async function callFilesLifecycle(params: {
     "llmcheck-probe.jsonl",
   );
 
-  const uploadResp = await fetch(joinRelayUrl(params.baseUrl, "/v1/files"), {
+  const uploadResp = await fetch(probeUrl(params, "/v1/files"), {
     method: "POST",
     headers,
     body: form,
@@ -393,7 +385,7 @@ export async function callFilesLifecycle(params: {
   let lifecycleError: string | undefined;
   try {
     const getResp = await fetch(
-      joinRelayUrl(params.baseUrl, `/v1/files/${encodeURIComponent(fileId)}`),
+      probeUrl(params, `/v1/files/${encodeURIComponent(fileId)}`),
       {
         method: "GET",
         headers,
@@ -412,7 +404,7 @@ export async function callFilesLifecycle(params: {
     try {
       // Independent short cleanup timeout so even aborted runs delete the uploaded probe file
       const delResp = await fetch(
-        joinRelayUrl(params.baseUrl, `/v1/files/${encodeURIComponent(fileId)}`),
+        probeUrl(params, `/v1/files/${encodeURIComponent(fileId)}`),
         {
           method: "DELETE",
           headers,
@@ -461,7 +453,7 @@ export async function callBatchesListProbe(params: {
   latencyMs: number;
 }> {
   const started = performance.now();
-  const url = joinRelayUrl(params.baseUrl, "/v1/batches", "?limit=1");
+  const url = probeUrl(params, "/v1/batches", "?limit=1");
   const resp = await fetch(url, {
     method: "GET",
     headers: buildAuthHeaders(params.apiKey, params.authScheme, "bearer"),

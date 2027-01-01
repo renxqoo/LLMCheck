@@ -11,6 +11,7 @@
     "directory": "packages/wire-proxy"
   },
   "exports": {
+    "./url": "./src/url.ts",
     ".": "./src/index.ts"
   },
   "dependencies": {

@@ -26,8 +26,6 @@ import {
   SCHEMA_VERSION,
   SqliteStore,
 } from "../src/index.ts";
-import { FaultyRelayMockServer as CompatMockServer } from "../src/testing/faulty-relay-mock.ts";
-import { FaultyRelayMockServer as FixtureMockServer } from "@llmcheck/test-fixtures";
 
 function makeWireExchange(params: {
   id: string;
@@ -77,6 +75,76 @@ function withTempDir(fn: (dir: string) => void): void {
 }
 
 describe("modular storage layer & test-fixtures integration", () => {
+  test("target names cannot shadow IDs, while same-name upserts preserve identity", () => {
+    withTempDir((dataDir) => {
+      const store = new SqliteStore({ dataDir, dbPath: ":memory:" });
+      try {
+        const names = ["relay", "tgt_12345678-9", "prod.US-01"];
+        for (const name of names) {
+          const target = store.upsertTarget({
+            name,
+            baseUrl: "https://relay.example.test",
+            apiKeyRef: "env:RELAY_KEY",
+            protocols: ["openai-chat"],
+          });
+          expect(() =>
+            store.upsertTarget({ ...target, name: target.id }),
+          ).toThrow(expect.objectContaining({ code: "TARGET_CONFLICT" }));
+          expect(store.getTargetById(target.id)).toEqual(target);
+          const updated = store.upsertTarget({ ...target, notes: "updated" });
+          expect(updated.id).toBe(target.id);
+          expect(store.getTargetByName(name)?.notes).toBe("updated");
+        }
+        const targets = store.listTargets();
+        expect(targets).toHaveLength(names.length);
+        expect(new Set(targets.flatMap((t) => [t.id, t.name])).size).toBe(
+          2 * names.length,
+        );
+      } finally {
+        store.close();
+      }
+    });
+  });
+
+  test("legacy ID/name collisions reject ambiguous writes and deletes without changing either target", () => {
+    withTempDir((dataDir) => {
+      const store = new SqliteStore({
+        dataDir,
+        dbPath: join(dataDir, "state.db"),
+      });
+      const db = new Database(store.dbPath);
+      try {
+        for (const byId of [false, true]) {
+          const a = store.upsertTarget({
+            name: "first",
+            baseUrl: "https://relay.example.test",
+            apiKeyRef: "env:RELAY_KEY",
+            protocols: ["openai-chat"],
+          });
+          const b = store.upsertTarget({ ...a, name: "tgt_legacy" });
+          // Recreate an old database whose first ID doubles as a second name.
+          db.query("UPDATE targets SET id = ? WHERE id = ?").run(b.name, a.id);
+          const before = store.listTargets();
+          const conflict = expect.objectContaining({ code: "TARGET_CONFLICT" });
+          expect(() => store.deleteTarget(b.name)).toThrow(conflict);
+          expect(() =>
+            store.upsertTarget({ ...b, notes: "ambiguous" }),
+          ).toThrow(conflict);
+          expect(store.listTargets()).toEqual(before);
+          expect(store.deleteTarget(byId ? b.id : a.name)).toBe(true);
+          expect(store.listTargets().map((t) => t.name)).toEqual([
+            byId ? a.name : b.name,
+          ]);
+          expect(store.deleteTarget(b.name)).toBe(true);
+          expect(store.deleteTarget(b.name)).toBe(false);
+        }
+      } finally {
+        db.close();
+        store.close();
+      }
+    });
+  });
+
   test("AAD helpers match legacy byte format exactly and decrypt legacy secrets seamlessly", () => {
     expect(aadForTargetKey("alpha")).toBe("target:alpha:apiKey");
     expect(aadForTargetHeaders("alpha")).toBe("target:alpha:headers");
@@ -112,7 +180,7 @@ describe("modular storage layer & test-fixtures integration", () => {
     });
   });
 
-  test("upgrades legacy user_version = 0 database smoothly to user_version = 3 and skips re-migration on reopen", () => {
+  test("upgrades a legacy database, preserves existing monitor concurrency and skips re-migration on reopen", () => {
     withTempDir((dir) => {
       const dbPath = join(dir, "legacy-v0.db");
       const legacyDb = new Database(dbPath, { create: true });
@@ -183,7 +251,6 @@ describe("modular storage layer & test-fixtures integration", () => {
       expect(getSchemaVersion(legacyDb)).toBe(0);
       legacyDb.close();
 
-      // Open with SqliteStore -> auto-upgrades v0 -> v3
       const store = new SqliteStore({ dataDir: dir, dbPath });
       try {
         const target = store.getTargetByName("old-relay");
@@ -193,6 +260,7 @@ describe("modular storage layer & test-fixtures integration", () => {
         const monitor = store.getMonitorById("mon_old");
         expect(monitor?.mode).toBe("availability");
         expect(monitor?.driftAlertThreshold).toBe(75);
+        expect(monitor?.concurrency).toBe(2);
 
         const ticks = store.getRecentTicks("mon_old", 5);
         expect(ticks.length).toBe(1);
@@ -201,11 +269,10 @@ describe("modular storage layer & test-fixtures integration", () => {
         store.close();
       }
 
-      // Inspect raw DB to confirm user_version = 3, new columns, index, and idempotent skip
       const verifyDb = new Database(dbPath);
       try {
         expect(getSchemaVersion(verifyDb)).toBe(SCHEMA_VERSION);
-        expect(SCHEMA_VERSION).toBe(4);
+        expect(SCHEMA_VERSION).toBe(5);
 
         const tables = (
           verifyDb
@@ -231,8 +298,8 @@ describe("modular storage layer & test-fixtures integration", () => {
 
         const rerun = migrateSqliteDatabase(verifyDb);
         expect(rerun).toEqual({
-          previousVersion: 4,
-          currentVersion: 4,
+          previousVersion: SCHEMA_VERSION,
+          currentVersion: SCHEMA_VERSION,
           migrated: false,
         });
       } finally {
@@ -727,9 +794,5 @@ describe("modular storage layer & test-fixtures integration", () => {
         store.close();
       }
     });
-  });
-
-  test("@llmcheck/core/testing re-exports FaultyRelayMockServer from @llmcheck/test-fixtures", () => {
-    expect(CompatMockServer).toBe(FixtureMockServer);
   });
 });

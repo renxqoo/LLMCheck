@@ -38,36 +38,25 @@ export class RunEventChannel {
   ): AsyncGenerator<RunEvent> {
     let cursor = afterSeq;
     while (!signal?.aborted) {
-      const oldestInMem = this.history[0]?.seq;
-      if (
-        this.getPersistedEvents &&
-        (oldestInMem === undefined || oldestInMem > cursor + 1)
-      ) {
-        const persisted = this.getPersistedEvents(cursor);
-        for (const ev of persisted) {
-          if (signal?.aborted) return;
-          if (ev.seq <= cursor) continue;
-          cursor = ev.seq;
-          yield ev;
-        }
-      }
-
-      const pending = this.history.filter((e) => e.seq > cursor);
-      for (const ev of pending) {
-        if (signal?.aborted) return;
-        cursor = ev.seq;
-        yield ev;
-      }
-
-      if (this.closed) {
-        const remaining = this.history.filter((e) => e.seq > cursor);
-        for (const ev of remaining) {
+      const oldest = this.history[0]?.seq;
+      const backfill =
+        this.getPersistedEvents && (oldest === undefined || oldest > cursor + 1)
+          ? this.getPersistedEvents(cursor)
+          : [];
+      const pending = backfill.length
+        ? backfill
+        : this.history.filter((ev) => ev.seq > cursor);
+      if (pending.length) {
+        for (const ev of pending) {
           if (signal?.aborted) return;
           cursor = ev.seq;
           yield ev;
         }
-        return;
+        // The producer can overflow the buffer or close at any yield point.
+        // Re-read from the delivered cursor before deciding to wait or exit.
+        continue;
       }
+      if (this.closed) return;
 
       await new Promise<void>((resolve) => {
         const wake = () => {

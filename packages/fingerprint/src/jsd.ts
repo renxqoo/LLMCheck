@@ -11,7 +11,7 @@ export function countsToDistribution(
     0,
   );
   if (total <= 0) return {};
-  const dist: CellDistribution = {};
+  const dist: CellDistribution = Object.create(null);
   for (const [token, count] of Object.entries(counts)) {
     if (Number.isFinite(count) && count > 0) {
       dist[token] = round4(count / total);

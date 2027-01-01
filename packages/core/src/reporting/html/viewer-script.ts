@@ -178,14 +178,13 @@ function renderAll() {
   const evHasRules = evRules.length > 0;
   const evPassedRules = evRules.filter((r) => r.status === "pass").length;
   const testedOverall = ev ? true : s.grade !== "N/A";
-  const isEarlyStop = d.status === "failed" || d.status === "budget_exceeded" || d.status === "cancelled" || d.status === "aborted_on_restart";
-  const tone = d.status === "failed"
+  const isEarlyStop = d.status !== "completed";
+  const tone = BUNDLE.outcome === "issue" && d.status !== "budget_exceeded"
     ? "fail"
-    : (d.status === "budget_exceeded" || d.status === "cancelled" || d.status === "aborted_on_restart")
-      ? (ev && ev.verdict === "fail" ? "fail" : "warn")
-      : ev
-        ? (ev.verdict === "pass" ? "ok" : ev.verdict === "warn" ? "warn" : "fail")
-        : !testedOverall ? "warn" : s.overall >= 85 ? "ok" : s.overall >= 65 ? "warn" : "fail";
+    : BUNDLE.outcome !== "passed" || ev?.verdict === "warn"
+      ? "warn" : ev || s.overall >= 85 ? "ok" : "warn";
+  const gateLabel = BUNDLE.outcome === "active" ? (LOCALE === "zh" ? "门禁待评估" : "Gate pending")
+    : d.gatePassed ? t.gatePass : t.gateFail;
   const baselineNote = ev && s.grade !== "N/A"
     ? (LOCALE === "zh" ? "基础评分 " + s.overall + "/100" : "Scorecard " + s.overall + "/100")
     : "";
@@ -210,7 +209,7 @@ function renderAll() {
       '<div>' +
         '<div class="cover-eyebrow">' + esc(t.eyebrow) + '</div>' +
         '<h1>' + esc(d.targetName) + ' — ' + esc(t.titleSuffix) + '</h1>' +
-        '<div class="cover-sub">' + esc(fmtSt(d.status)) + ' · ' + esc(d.gatePassed ? t.gatePass : t.gateFail) + ' · ' + esc(d.rubricId) + '@' + esc(d.rubricVersion) + (d.testSetName ? ' · TestSet ' + esc(d.testSetName) + (d.testSetVersion ? ' v' + esc(d.testSetVersion) : '') : '') + '</div>' +
+        '<div class="cover-sub">' + esc(fmtSt(d.status)) + ' · ' + esc(gateLabel) + ' · ' + esc(d.rubricId) + '@' + esc(d.rubricVersion) + (d.testSetName ? ' · TestSet ' + esc(d.testSetName) + (d.testSetVersion ? ' v' + esc(d.testSetVersion) : '') : '') + '</div>' +
       '</div>' +
       '<div class="grade-seal">' +
         '<div class="grade-seal-label">' + esc(ev ? (evHasRules ? (LOCALE === "zh" ? "规则达标结论" : "Rule Verdict") : (LOCALE === "zh" ? "自定义结论" : "Verdict")) : t.gradeLabel) + '</div>' +
@@ -244,12 +243,16 @@ function renderAll() {
       ? (LOCALE === "zh" ? "任务已中途取消：仅完成部分检测" : "Run Cancelled: Only partial checks completed")
       : d.status === "failed"
         ? (LOCALE === "zh" ? "任务异常中止：部分或全部检测未完成" : "Run Terminated Early: Audit did not finish cleanly")
+        : d.status !== "completed"
+          ? (LOCALE === "zh" ? "检测尚未完成" : "Audit in progress")
+        : BUNDLE.outcome === "issue" && (testedOverall || !d.gatePassed || d.caseFailed > 0)
+          ? (LOCALE === "zh" ? "检查未通过，请核对用例、评分和门禁" : "Review failed checks, scores and quality gates")
         : ev
           ? (ev.verdictLabel || ev.verdict) + ' (' + (evHasRules ? (LOCALE === "zh" ? "规则达标分 " : "Rule Score ") : "") + ev.customScore + '/100' + (baselineNote ? ' · ' + baselineNote : '') + ')'
           : !testedOverall
             ? (LOCALE === "zh" ? "本次任务未产生完整评分（已取消或用例被跳过）" : "Run did not produce a complete score (cancelled or skipped)")
             : s.overall >= 85
-              ? (LOCALE === "zh" ? "验收通过：通道整体表现稳定合规" : "Audit Passed: Endpoint meets quality & compliance bar")
+              ? (LOCALE === "zh" ? "本次检查通过，结论仅涵盖已测维度" : "Checks passed for the tested dimensions")
               : s.overall >= 65
                 ? (LOCALE === "zh" ? "存在风险项：建议排查警告与失败用例后再上线" : "Caution: Resolve warnings and failures before production rollout")
                 : failingDimNames.length > 0
@@ -272,15 +275,20 @@ function renderAll() {
   const ttftVal = d.ttftDistribution && d.ttftDistribution.count > 0
     ? (d.ttftDistribution.p50Ms ?? "—") + " / " + (d.ttftDistribution.p95Ms ?? "—") + "ms"
     : "—";
-  const primaryTps = d.economics ? (d.economics.avgDecodeTps ?? d.economics.avgE2eTps) : undefined;
-  const tpsSub = primaryTps
-    ? primaryTps + (LOCALE === "zh" ? " token/秒 · 缓存省 " : " tok/s · cache ") + (d.economics.cacheSavingsPct ?? 0) + "%"
-    : (d.totalInputTokens + d.totalOutputTokens).toLocaleString() + (LOCALE === "zh" ? " token" : " tokens");
-  const hasFakeCache = (d.cases || []).some((c) => (c.usageAudit?.anomalies || []).some((a) => /fake|fabricated.*cache/i.test(a)));
-  const kvVal = d.economics && d.economics.cacheHitRatePct != null ? d.economics.cacheHitRatePct + "%" : "0%";
-  const kvSub = d.economics && d.economics.totalCacheReadTokens
-    ? (hasFakeCache ? (LOCALE === "zh" ? "疑似伪缓存 · 省 " : "Suspected fake · save ") + (d.economics.cacheSavingsPct ?? 0) + "%" + (LOCALE === "zh" ? " · 报读 " : " · read ") + d.economics.totalCacheReadTokens.toLocaleString() : (LOCALE === "zh" ? "命中读 " : "Read ") + d.economics.totalCacheReadTokens.toLocaleString() + (LOCALE === "zh" ? " · 省 " : " · save ") + (d.economics.cacheSavingsPct ?? 0) + "%")
-    : (LOCALE === "zh" ? "未检测到缓存命中" : "No cache hits");
+  const { avgDecodeTps, avgE2eTps, cacheHitRatePct, cacheSavingsPct, totalCacheReadTokens } = d.economics || {};
+  const tpsSub = avgDecodeTps != null
+    ? (LOCALE === "zh" ? "平均解码速度 " : "Avg Decode TPS ") + avgDecodeTps + " tok/s"
+    : avgE2eTps != null
+      ? (LOCALE === "zh" ? "平均端到端吞吐 " : "Avg E2E TPS ") + avgE2eTps + " tok/s"
+      : (LOCALE === "zh" ? "平均吞吐 —" : "Avg TPS —");
+  const hasFakeCache = BUNDLE.hasFakeCache;
+  const kvVal = cacheHitRatePct != null ? cacheHitRatePct.toFixed(1) + "%" : "—";
+  const kvSavings = cacheSavingsPct == null ? "" : (LOCALE === "zh" ? " · 省 " : " · save ") + cacheSavingsPct + "%";
+  const kvSub = cacheHitRatePct == null
+    ? (LOCALE === "zh" ? "暂无缓存数据" : "No cache data")
+    : totalCacheReadTokens || cacheHitRatePct > 0
+      ? (hasFakeCache ? (LOCALE === "zh" ? "疑似伪缓存 · 报读 " : "Suspected fake · read ") : (LOCALE === "zh" ? "命中读 " : "Read ")) + (totalCacheReadTokens?.toLocaleString() ?? "—") + kvSavings
+      : (LOCALE === "zh" ? "未检测到缓存命中" : "No cache hits");
 
   document.getElementById("sec-exec").innerHTML =
     '<div class="sec-head"><h2 class="sec-title"><span class="sec-num">01</span>' + esc(t.secExec) + '</h2></div>' +
@@ -376,7 +384,24 @@ function renderAll() {
   }
   if (d.economics) {
     const e = d.economics;
-    perfParts.push('<div class="sub-panel"><h3>' + (LOCALE === "zh" ? "KV 缓存效率与成本效益" : "KV Cache & Economics") + '</h3><div class="table-wrap"><table><thead><tr><th>' + (LOCALE === "zh" ? "有效输入" : "Input") + '</th><th>' + (LOCALE === "zh" ? "KV 缓存读" : "KV Read") + '</th><th>' + (LOCALE === "zh" ? "KV 缓存写" : "KV Write") + '</th><th>' + (LOCALE === "zh" ? "命中率 / 节省" : "Hit / Save") + '</th><th>' + (LOCALE === "zh" ? "输出 / 思考" : "Out / Think") + '</th><th>' + (LOCALE === "zh" ? "输出 TPS / TPOT" : "TPS / TPOT") + '</th></tr></thead><tbody><tr><td class="mono">' + esc((e.totalInputTokens ?? d.totalInputTokens).toLocaleString()) + '</td><td class="mono"><b>' + esc((e.totalCacheReadTokens ?? 0).toLocaleString()) + '</b></td><td class="mono">' + esc((e.totalCacheCreationTokens ?? 0).toLocaleString()) + '</td><td class="mono">' + (e.cacheHitRatePct != null ? esc(e.cacheHitRatePct) + '%' + (hasFakeCache ? (LOCALE === "zh" ? ' · 疑似伪缓存' : ' · suspected fake') : '') + ' · ' + (LOCALE === "zh" ? "省 " : "save ") + esc(e.cacheSavingsPct ?? 0) + '%' : '—') + '</td><td class="mono">' + esc(e.validOutputTokens.toLocaleString()) + (e.totalReasoningTokens ? ' / ' + esc(e.totalReasoningTokens.toLocaleString()) : '') + '</td><td class="mono">' + esc(e.avgDecodeTps ?? e.avgE2eTps ?? '—') + ' / ' + (e.avgTpotMs != null ? esc(e.avgTpotMs) + 'ms' : '—') + '</td></tr></tbody></table></div></div>');
+    const zh = LOCALE === "zh";
+    const fakeNote = hasFakeCache ? (zh ? " · 疑似伪缓存" : " · suspected fake") : "";
+    perfParts.push(
+      '<div class="sub-panel"><h3>' + (zh ? "KV 缓存效率与成本效益" : "KV Cache & Economics") + '</h3>' +
+      '<div class="table-wrap"><table><thead><tr>' +
+        '<th>' + (zh ? "有效输入" : "Input") + '</th><th>' + (zh ? "KV 缓存读" : "KV Read") + '</th>' +
+        '<th>' + (zh ? "KV 缓存写" : "KV Write") + '</th><th>' + (zh ? "命中率 / 节省" : "Hit / Save") + '</th>' +
+        '<th>' + (zh ? "输出 / 思考" : "Out / Think") + '</th>' +
+        '<th>' + (zh ? "平均解码 / 端到端 / 预填充" : "Avg Decode / E2E / Prefill") + ' (tok/s)<br>TPOT (ms/tok)</th>' +
+      '</tr></thead><tbody><tr>' +
+        '<td class="mono">' + esc((e.totalInputTokens ?? d.totalInputTokens).toLocaleString()) + '</td>' +
+        '<td class="mono"><b>' + esc(e.totalCacheReadTokens?.toLocaleString() ?? "—") + '</b></td>' +
+        '<td class="mono">' + esc(e.totalCacheCreationTokens?.toLocaleString() ?? "—") + '</td>' +
+        '<td class="mono">' + esc(cacheHitRatePct == null ? "—" : kvVal + fakeNote + kvSavings) + '</td>' +
+        '<td class="mono">' + esc(e.validOutputTokens.toLocaleString()) + (e.totalReasoningTokens ? ' / ' + esc(e.totalReasoningTokens.toLocaleString()) : '') + '</td>' +
+        '<td class="mono">' + esc(avgDecodeTps ?? "—") + ' / ' + esc(avgE2eTps ?? "—") + ' / ' + esc(e.avgPrefillTps ?? "—") + '<br>' + esc(e.avgTpotMs ?? "—") + '</td>' +
+      '</tr></tbody></table></div></div>'
+    );
   }
   if (d.ttftDistribution && d.ttftDistribution.count > 0) {
     const td = d.ttftDistribution;
@@ -398,10 +423,10 @@ function renderAll() {
         : isStreaming
           ? '<span class="pill pass">' + (LOCALE === "zh" ? "真流式" : "Real") + '</span>'
           : '<span class="pill">' + (LOCALE === "zh" ? "非流式" : "Non-stream") + '</span>';
-    return '<tr><td class="mono">' + esc(c.caseId) + '</td><td class="mono">' + esc(wf?.ttfbMs ?? "-") + '</td><td class="mono">' + esc(wf?.ttftMs ?? c.ttftMs ?? "-") + '</td><td class="mono">' + esc(wf?.decodeTps ?? c.tps ?? "-") + '</td><td class="mono">' + esc(wf?.maxItlMs ?? c.maxItlMs ?? "-") + '</td><td>' + streamBadge + '</td><td><div class="wf-bar"><div class="wf-ttfb" style="width:' + pTtfb + '%"></div><div class="wf-think" style="width:' + pThink + '%"></div><div class="wf-decode" style="width:' + pDec + '%"></div></div></td></tr>';
+    return '<tr><td class="mono">' + esc(c.caseId) + '</td><td class="mono">' + esc(wf?.ttfbMs ?? "-") + '</td><td class="mono">' + esc(wf?.ttftMs ?? c.ttftMs ?? "-") + '</td><td class="mono">' + esc(wf?.decodeTps ?? c.tps ?? "—") + ' / ' + esc(wf?.e2eTps ?? "—") + '</td><td class="mono">' + esc(wf?.maxItlMs ?? c.maxItlMs ?? "-") + '</td><td>' + streamBadge + '</td><td><div class="wf-bar"><div class="wf-ttfb" style="width:' + pTtfb + '%"></div><div class="wf-think" style="width:' + pThink + '%"></div><div class="wf-decode" style="width:' + pDec + '%"></div></div></td></tr>';
   }).join("");
   if (wfRows) {
-    perfParts.push('<div class="sub-panel"><h3>' + esc(t.wfHeading) + '</h3><div class="table-wrap"><table><thead><tr><th>' + (LOCALE === "zh" ? "用例" : "Case") + '</th><th>TTFB (ms)</th><th>TTFT (ms)</th><th>TPS</th><th>Max ITL</th><th>' + (LOCALE === "zh" ? "流式" : "Stream") + '</th><th>' + (LOCALE === "zh" ? "阶段分布" : "Breakdown") + '</th></tr></thead><tbody>' + wfRows + '</tbody></table></div></div>');
+    perfParts.push('<div class="sub-panel"><h3>' + esc(t.wfHeading) + '</h3><div class="table-wrap"><table><thead><tr><th>' + (LOCALE === "zh" ? "用例" : "Case") + '</th><th>TTFB (ms)</th><th>TTFT (ms)</th><th>' + (LOCALE === "zh" ? "解码 / 端到端" : "Decode / E2E") + ' (tok/s)</th><th>Max ITL</th><th>' + (LOCALE === "zh" ? "流式" : "Stream") + '</th><th>' + (LOCALE === "zh" ? "阶段分布" : "Breakdown") + '</th></tr></thead><tbody>' + wfRows + '</tbody></table></div></div>');
   }
   const lctxCases = (d.cases || []).filter((c) => Array.isArray(c.metrics?.heatmapCells) && c.metrics.heatmapCells.length > 0);
   if (lctxCases.length > 0) {

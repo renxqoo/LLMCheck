@@ -1,6 +1,5 @@
 import type { AuthScheme } from "@llmcheck/spec";
-import { joinRelayUrl } from "@llmcheck/wire-proxy";
-import { buildAuthHeaders } from "../adapters/helpers.ts";
+import { buildAuthHeaders, probeUrl } from "../adapters/helpers.ts";
 import { readResponseBytesWithLimit } from "../http/transport.ts";
 import { parseJsonObject } from "../json.ts";
 
@@ -20,7 +19,7 @@ export async function callAudioTts(params: {
   latencyMs: number;
 }> {
   const started = performance.now();
-  const url = joinRelayUrl(params.baseUrl, "/v1/audio/speech");
+  const url = probeUrl(params, "/v1/audio/speech");
   const resp = await fetch(url, {
     method: "POST",
     headers: buildAuthHeaders(params.apiKey, params.authScheme, "bearer", {
@@ -68,7 +67,7 @@ export async function callAudioStt(params: {
   latencyMs: number;
 }> {
   const started = performance.now();
-  const url = joinRelayUrl(params.baseUrl, "/v1/audio/transcriptions");
+  const url = probeUrl(params, "/v1/audio/transcriptions");
   const form = new FormData();
   form.append("model", params.model);
   form.append(

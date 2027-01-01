@@ -1,6 +1,6 @@
 import {
   computeLatencyDistribution,
-  effectiveInputTokens,
+  summarizeCache,
 } from "@llmcheck/protocols";
 import type {
   CaseResult,
@@ -45,19 +45,11 @@ export function computeRunSummaryMetrics(
   const e2eTpsList: number[] = [];
   const prefillTpsList: number[] = [];
   const tpotList: number[] = [];
-  const cacheSpeedupList: number[] = [];
   const errorBreakdown: Record<string, number> = {};
 
-  let totalEffectiveInput = 0;
-  let totalCacheReadTokens = 0;
-  let verifiedCacheReadTokens = 0;
-  let totalCacheCreationTokens = 0;
   let totalReasoningTokens = 0;
 
   for (const c of caseResults) {
-    const fakeCache = Boolean(
-      c.usageAudit?.anomalies?.some((a) => /fake|fabricated.*cache/i.test(a)),
-    );
     if (c.ttftMs !== undefined) ttfts.push(c.ttftMs);
     else if (c.waterfall?.ttftMs !== undefined) ttfts.push(c.waterfall.ttftMs);
     if (c.waterfall?.ttfcMs !== undefined) ttfcs.push(c.waterfall.ttfcMs);
@@ -72,28 +64,7 @@ export function computeRunSummaryMetrics(
     if (c.waterfall?.tpotMs !== undefined && c.waterfall.tpotMs > 0) {
       tpotList.push(c.waterfall.tpotMs);
     }
-    if (c.usage) {
-      const effIn = effectiveInputTokens(c.usage, c.protocol);
-      const cacheRead = Math.max(0, c.usage.cacheReadInputTokens ?? 0);
-      totalEffectiveInput += effIn;
-      totalCacheReadTokens += cacheRead;
-      if (!fakeCache) {
-        verifiedCacheReadTokens += cacheRead;
-      }
-      totalCacheCreationTokens += Math.max(
-        0,
-        c.usage.cacheCreationInputTokens ?? 0,
-      );
-      totalReasoningTokens += Math.max(0, c.usage.reasoningTokens ?? 0);
-    }
-    if (
-      !fakeCache &&
-      c.usageAudit?.cacheReadObserved !== false &&
-      c.usageAudit?.cacheSpeedupRatio &&
-      c.usageAudit.cacheSpeedupRatio > 0
-    ) {
-      cacheSpeedupList.push(c.usageAudit.cacheSpeedupRatio);
-    }
+    totalReasoningTokens += Math.max(0, c.usage?.reasoningTokens ?? 0);
     for (const d of c.diagnostics ?? []) {
       errorBreakdown[d.category] = (errorBreakdown[d.category] ?? 0) + 1;
     }
@@ -145,27 +116,7 @@ export function computeRunSummaryMetrics(
     0,
     budgetSnap.totalInputTokens - judgeInputTokens,
   );
-  const totalInput = Math.max(totalEffectiveInput, candidateBudgetInput);
-  const verifiedHitRatePct =
-    verifiedCacheReadTokens > 0 && totalInput > 0
-      ? Math.min(
-          100,
-          Math.round((verifiedCacheReadTokens / totalInput) * 1000) / 10,
-        )
-      : 0;
-  const cacheHitRatePct =
-    verifiedCacheReadTokens > 0 && totalInput > 0
-      ? verifiedHitRatePct
-      : totalCacheReadTokens > 0 && totalInput > 0
-        ? 0
-        : undefined;
-  const cacheSavingsPct =
-    verifiedHitRatePct > 0
-      ? Math.min(90, Math.round(verifiedHitRatePct * 0.9 * 10) / 10)
-      : totalCacheReadTokens > 0
-        ? 0
-        : undefined;
-  const cacheSpeedupRatio = meanRounded(cacheSpeedupList, 2);
+  const cache = summarizeCache(caseResults, candidateBudgetInput);
 
   const economics: EconomicsMetrics = {
     totalEstimatedCostUsd: budgetSnap.estimatedCostUsd,
@@ -173,11 +124,9 @@ export function computeRunSummaryMetrics(
       ? { judgeCostUsd: Math.round(judgeCostUsd * 1_000_000) / 1_000_000 }
       : {}),
     validOutputTokens,
-    totalInputTokens: totalInput > 0 ? totalInput : undefined,
-    totalCacheReadTokens:
-      totalCacheReadTokens > 0 ? totalCacheReadTokens : undefined,
-    totalCacheCreationTokens:
-      totalCacheCreationTokens > 0 ? totalCacheCreationTokens : undefined,
+    totalInputTokens: cache.input || undefined,
+    totalCacheReadTokens: cache.read || undefined,
+    totalCacheCreationTokens: cache.created || undefined,
     totalReasoningTokens:
       totalReasoningTokens > 0 ? totalReasoningTokens : undefined,
     effectiveUsdPer1MOutput,
@@ -186,9 +135,9 @@ export function computeRunSummaryMetrics(
     avgPrefillTps,
     avgTpotMs,
     tpsPerUsd,
-    cacheHitRatePct,
-    cacheSavingsPct,
-    cacheSpeedupRatio,
+    cacheHitRatePct: cache.hitRatePct,
+    cacheSavingsPct: cache.savingsPct,
+    cacheSpeedupRatio: cache.speedupRatio,
   };
 
   return { ttftDistribution, ttfcDistribution, economics, errorBreakdown };

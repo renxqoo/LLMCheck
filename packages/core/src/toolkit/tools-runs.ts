@@ -4,26 +4,8 @@ import { ReportExportFormatSchema } from "@llmcheck/spec";
 import type { RelayAuditEngine } from "../engine.ts";
 import { exportRunReport } from "../reporting/exporter.ts";
 import { streamRunToCompletion } from "../services/run-executor-helpers.ts";
-import { runInputSchema, toRunPlanInput } from "./run-input-schema.ts";
+import { runInputSchema, toRunRequest } from "./run-input-schema.ts";
 import type { CreateToolkitOptions } from "./shared.ts";
-
-function extractCliExplicitKeys(
-  input: Record<string, unknown>,
-): ReadonlySet<string> | undefined {
-  if (!input.testSet) return undefined;
-  const keys = new Set<string>(["models"]);
-  if (input.protocols !== undefined) keys.add("protocols");
-  if (input.crossProtocol !== undefined) keys.add("crossProtocolMatrix");
-  if (input.drivers !== undefined) keys.add("drivers");
-  if (input.concurrency !== undefined) keys.add("concurrency");
-  if (input.rubric !== undefined) keys.add("rubric");
-  if (input.traceMode !== undefined) keys.add("traceMode");
-  if (input.flakeRetries !== undefined) keys.add("flakeRetries");
-  if (input.maxBudgetUsd !== undefined || input.maxTokens !== undefined) {
-    keys.add("budget");
-  }
-  return keys;
-}
 
 export function createRunTools(
   engine: RelayAuditEngine,
@@ -37,9 +19,7 @@ export function createRunTools(
     policy: { mode: "read" },
     input: runInputSchema,
     run: async (_ctx, input) => {
-      const planned = await engine.plan(toRunPlanInput(input), {
-        explicitKeys: extractCliExplicitKeys(input),
-      });
+      const planned = await engine.plan(toRunRequest(input));
       return { data: planned };
     },
   });
@@ -57,9 +37,7 @@ export function createRunTools(
     },
     input: runInputSchema,
     dryRunPreview: async (_ctx, input) => ({
-      data: await engine.plan(toRunPlanInput(input), {
-        explicitKeys: extractCliExplicitKeys(input),
-      }),
+      data: await engine.plan(toRunRequest(input)),
       meta: { dryRun: true },
     }),
     run: async (ctx, input) => {
@@ -67,10 +45,9 @@ export function createRunTools(
       let finishedCases = 0;
       const { summary } = await streamRunToCompletion(
         engine,
-        toRunPlanInput(input),
+        toRunRequest(input),
         {
           allowEnvRefs: options.allowEnvRefs,
-          explicitKeys: extractCliExplicitKeys(input),
           signal: ctx.signal,
           onEvent: (ev, handle) => {
             options.onRunEvent?.(ev);

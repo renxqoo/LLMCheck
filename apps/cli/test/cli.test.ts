@@ -4,8 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CliIo } from "@renxqoo/toolkit/cli";
 import { RelayAuditEngine } from "@llmcheck/core";
-import { FaultyRelayMockServer } from "@llmcheck/core/testing";
-import type { RunSummary } from "@llmcheck/spec";
+import { FaultyRelayMockServer } from "@llmcheck/test-fixtures";
+import {
+  TestSetDefinitionSchema,
+  RunStatusSchema,
+  type RunStatus,
+} from "@llmcheck/spec";
 import { createLLMCheckCli, deriveCiExitCode } from "../src/app.ts";
 import { runInteractiveWizard } from "../src/wizard.ts";
 import {
@@ -178,6 +182,100 @@ describe("@llmcheck/cli (@renxqoo/toolkit)", () => {
     expect(blListIo.getStdout()).toContain("cli-gold");
   });
 
+  test("run flags and config files override only supplied TestSet fields, including zero and schema defaults", async () => {
+    const cli = createLLMCheckCli({ engine, streamLiveEvents: false });
+    const defaults = {
+      budget: { maxUsd: 0.05, timeoutMs: 8000, maxTokens: 5000 },
+      modelParams: { temperature: 0.2, maxTokens: 90 },
+      thinking: {
+        enabled: false,
+        highEffort: "medium",
+        budgetTokens: 1200,
+        verifyTamperedSignature: false,
+      },
+    };
+    const set = engine.createTestSet({
+      name: "options",
+      title: "Options",
+      description: "",
+      tags: [],
+      definition: TestSetDefinitionSchema.parse({
+        defaults,
+        cases: [{ id: "a", prompt: "Hello", streams: [false] }],
+      }),
+    });
+    for (const [flags, overrides] of [
+      [
+        [
+          "--max-tokens",
+          "3000",
+          "--temperature",
+          "0",
+          "--thinking-budget",
+          "2048",
+        ],
+        {
+          budget: { maxTokens: 3000 },
+          modelParams: { temperature: 0 },
+          thinking: { budgetTokens: 2048 },
+        },
+      ],
+      [
+        [
+          "--max-budget-usd",
+          "1",
+          "--max-output-tokens",
+          "128",
+          "--thinking-effort",
+          "high",
+        ],
+        {
+          budget: { maxUsd: 1 },
+          modelParams: { maxTokens: 128 },
+          thinking: { enabled: true, highEffort: "high" },
+        },
+      ],
+    ] as const) {
+      const path = join(tempDir, "options.json");
+      writeFileSync(
+        path,
+        JSON.stringify({
+          baseUrl: mockUrl,
+          apiKey: "sk-local-options",
+          models: ["gpt-5"],
+          testSetName: set.name,
+          ...overrides,
+        }),
+      );
+      for (const args of [
+        [
+          "run",
+          "--base-url",
+          mockUrl,
+          "--api-key",
+          "sk-local-options",
+          "--models",
+          "gpt-5",
+          "--test-set",
+          set.name,
+          ...flags,
+        ],
+        ["run.config", path],
+      ]) {
+        const io = captureIo();
+        await cli.execute([...args, "--json"], io.io);
+        const { data } = JSON.parse(io.getStdout());
+        expect(data?.summary?.status, io.getStderr()).toBe("completed");
+        const { config } = engine.getRun(data.summary.id)!;
+        for (const key of ["budget", "thinking", "modelParams"] as const)
+          expect(config[key]).toMatchObject({
+            ...defaults[key],
+            ...overrides[key],
+          });
+      }
+    }
+  });
+
   test("run.config --dry-run plans the OpenAI example without starting a run or resolving a key", async () => {
     const cli = createLLMCheckCli({ engine, streamLiveEvents: false });
     const before = engine.listRuns();
@@ -304,83 +402,47 @@ describe("@llmcheck/cli (@renxqoo/toolkit)", () => {
     expect(line).toContain("  ~ protocol.openai-chat.streaming [FLAKY]");
   });
 
-  test("deriveCiExitCode returns 3 from structured gateFailureCodes TAMPERED_MODEL even without English tampering text", () => {
-    const baseSummary: RunSummary = {
-      id: "run_exit_code_test",
-      targetName: "mock-main",
-      preset: "forensic",
-      models: ["claude-opus-4-6"],
-      protocols: ["openai-chat"],
-      suites: ["fingerprint"],
-      status: "completed",
-      budgetLimitUsd: 1,
-      estimatedCostUsd: 0.01,
-      totalInputTokens: 100,
-      totalOutputTokens: 50,
-      caseTotal: 1,
-      casePassed: 1,
-      caseFlaky: 0,
-      caseFailed: 0,
-      caseWarned: 0,
-      rubricId: "relay-production",
-      rubricVersion: "1.0.0",
-      traceMode: "compact",
-      errorBreakdown: {},
-      scorecard: {
-        overall: 40,
-        grade: "F",
-        stability: {
-          score: 100,
-          testedCount: 1,
-          passedCount: 1,
-          highlights: [],
-        },
-        protocolCompliance: {
-          score: 100,
-          testedCount: 0,
-          passedCount: 0,
-          highlights: [],
-        },
-        billingIntegrity: {
-          score: 100,
-          testedCount: 0,
-          passedCount: 0,
-          highlights: [],
-        },
-        modelAuthenticity: {
-          score: 10,
-          testedCount: 1,
-          passedCount: 0,
-          highlights: [],
-        },
-      },
-      gatePassed: false,
-      gateFailures: ["检测到疑似模型替换"],
-      gateFailureCodes: ["TAMPERED_MODEL"],
-      startedAt: "2026-12-27T00:00:00.000Z",
-      createdAt: "2026-12-27T00:00:00.000Z",
-    };
+  const nonSuccessCode: Record<RunStatus, number> = {
+    pending: 1,
+    running: 1,
+    completed: 1,
+    cancelled: 1,
+    failed: 3,
+    budget_exceeded: 3,
+    aborted_on_restart: 3,
+  };
 
-    expect(deriveCiExitCode(baseSummary)).toBe(3);
-
-    // Backward-compatible fallback for legacy runs without gateFailureCodes
-    expect(
-      deriveCiExitCode({
-        ...baseSummary,
-        gateFailureCodes: undefined,
-        gateFailures: ["Model tampering confirmed"],
-      }),
-    ).toBe(3);
-
-    // Ordinary quality gate failure returns 1
-    expect(
-      deriveCiExitCode({
-        ...baseSummary,
-        gateFailureCodes: ["MIN_OVERALL_SCORE"],
-        gateFailures: ["Overall score 40 < minOverallScore 80"],
-      }),
-    ).toBe(1);
-  });
+  test.each(RunStatusSchema.options)(
+    "deriveCiExitCode respects status %s regardless of translated gate messages",
+    (status) => {
+      for (const gatePassed of [true, false]) {
+        for (const gateFailures of [
+          [],
+          ["检测到疑似模型替换"],
+          ["Model tampering confirmed"],
+          ["No TAMPERING detected", "Score below minimum"],
+        ]) {
+          const result = { status, gatePassed, gateFailures };
+          for (const gateFailureCodes of [
+            undefined,
+            [],
+            ["MIN_OVERALL_SCORE"],
+          ]) {
+            const code = deriveCiExitCode({ ...result, gateFailureCodes });
+            expect(code).toBe(
+              status === "completed" && gatePassed ? 0 : nonSuccessCode[status],
+            );
+          }
+          for (const gateFailureCodes of [
+            ["TAMPERED_MODEL"],
+            ["MIN_OVERALL_SCORE", "TAMPERED_MODEL"],
+          ]) {
+            expect(deriveCiExitCode({ ...result, gateFailureCodes })).toBe(3);
+          }
+        }
+      }
+    },
+  );
 
   test("CLI human formatters safely degrade on malformed inputs without throwing TypeError", () => {
     const formatters = [

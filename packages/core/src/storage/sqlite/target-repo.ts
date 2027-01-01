@@ -1,6 +1,11 @@
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
-import type { TargetCreateInput, TargetRecord } from "@llmcheck/spec";
+import {
+  LLMCheckError,
+  type TargetCreateInput,
+  type TargetRecord,
+  type TargetUpdateInput,
+} from "@llmcheck/spec";
 import {
   aadForTargetHeaders,
   aadForTargetKey,
@@ -19,11 +24,82 @@ export class SqliteTargetRepository implements TargetRepository {
   ) {}
 
   upsertTarget(input: TargetCreateInput): TargetRecord {
-    const { storedRef, preview } = protectApiKeyRef(
-      input.apiKeyRef,
-      this.dataDir,
-      { aad: aadForTargetKey(input.name) },
-    );
+    return runInTransaction(this.db, () => this.writeTarget(input));
+  }
+
+  updateTarget(
+    id: string,
+    { expectedUpdatedAt, ...patch }: TargetUpdateInput,
+  ): TargetRecord {
+    return runInTransaction(this.db, () => {
+      const current = this.getTargetById(id);
+      if (!current)
+        throw new LLMCheckError("TARGET_NOT_FOUND", "Target not found");
+      if (current.updatedAt !== expectedUpdatedAt) {
+        throw new LLMCheckError(
+          "TARGET_CONFLICT",
+          "The channel changed while you were editing it. Reload and review the current URL before saving.",
+        );
+      }
+      const moved =
+        patch.baseUrl !== undefined && patch.baseUrl !== current.baseUrl;
+      if (moved && !patch.apiKeyRef) {
+        throw new LLMCheckError(
+          "VALIDATION_ERROR",
+          "Changing the base URL requires a new API key",
+        );
+      }
+      return this.writeTarget(
+        {
+          ...current,
+          ...patch,
+          defaultModel:
+            patch.defaultModel === null
+              ? undefined
+              : (patch.defaultModel ?? current.defaultModel),
+          notes:
+            patch.notes === null ? undefined : (patch.notes ?? current.notes),
+          headers: patch.headers ?? (moved ? {} : current.headers),
+          queryParams: patch.queryParams ?? (moved ? {} : current.queryParams),
+        },
+        patch.apiKeyRef === undefined ? current : undefined,
+      );
+    });
+  }
+
+  // Lookup and deletion must work even if stored credentials cannot be read.
+  private findIdentifiers(value: string) {
+    return this.db
+      .query(
+        "SELECT id, name, updated_at FROM targets WHERE id = ? OR name = ?",
+      )
+      .all(value, value) as { id: string; name: string; updated_at: string }[];
+  }
+
+  private writeTarget(
+    input: TargetCreateInput,
+    retainedKey?: TargetRecord,
+  ): TargetRecord {
+    const matches = this.findIdentifiers(input.name);
+    if (matches.some((row) => row.name !== input.name)) {
+      throw new LLMCheckError(
+        "TARGET_CONFLICT",
+        "The target name matches another target's ID. Choose a different name.",
+      );
+    }
+    const existing = matches[0];
+    let id = existing?.id;
+    if (!id) {
+      do {
+        id = `tgt_${randomUUID().slice(0, 10)}`;
+      } while (id === input.name || this.findIdentifiers(id).length > 0);
+    }
+
+    const { storedRef, preview } = retainedKey
+      ? { storedRef: retainedKey.apiKeyRef, preview: retainedKey.apiKeyPreview }
+      : protectApiKeyRef(input.apiKeyRef, this.dataDir, {
+          aad: aadForTargetKey(input.name),
+        });
     const encryptedHeaders = encryptJsonAtRest(
       input.headers ?? {},
       this.dataDir,
@@ -35,29 +111,21 @@ export class SqliteTargetRepository implements TargetRepository {
       aadForTargetQueryParams(input.name),
     );
 
-    return runInTransaction(this.db, () => {
-      const existing = this.db
-        .query("SELECT id, updated_at FROM targets WHERE name = ?")
-        .get(input.name) as { id?: string; updated_at?: string } | null;
+    const existingUpdatedMs = existing?.updated_at
+      ? Date.parse(String(existing.updated_at))
+      : 0;
+    const now = new Date(
+      Math.max(
+        Date.now(),
+        Number.isFinite(existingUpdatedMs) && existingUpdatedMs > 0
+          ? existingUpdatedMs + 1
+          : 0,
+      ),
+    ).toISOString();
 
-      const existingUpdatedMs = existing?.updated_at
-        ? Date.parse(String(existing.updated_at))
-        : 0;
-      const now = new Date(
-        Math.max(
-          Date.now(),
-          Number.isFinite(existingUpdatedMs) && existingUpdatedMs > 0
-            ? existingUpdatedMs + 1
-            : 0,
-        ),
-      ).toISOString();
-      const id = existing?.id
-        ? String(existing.id)
-        : `tgt_${randomUUID().slice(0, 10)}`;
-
-      this.db
-        .query(
-          `INSERT INTO targets (
+    this.db
+      .query(
+        `INSERT INTO targets (
             id, name, base_url, api_key_ref, api_key_preview, protocols_json,
             auth_overrides_json, default_model, headers_json, query_params_json,
             notes, created_at, updated_at
@@ -73,25 +141,24 @@ export class SqliteTargetRepository implements TargetRepository {
             query_params_json = excluded.query_params_json,
             notes = excluded.notes,
             updated_at = excluded.updated_at`,
-        )
-        .run(
-          id,
-          input.name,
-          input.baseUrl,
-          storedRef,
-          preview,
-          JSON.stringify(input.protocols),
-          JSON.stringify(input.authOverrides ?? {}),
-          input.defaultModel ?? null,
-          encryptedHeaders,
-          encryptedQueryParams,
-          input.notes ?? null,
-          now,
-          now,
-        );
+      )
+      .run(
+        id,
+        input.name,
+        input.baseUrl,
+        storedRef,
+        preview,
+        JSON.stringify(input.protocols),
+        JSON.stringify(input.authOverrides ?? {}),
+        input.defaultModel ?? null,
+        encryptedHeaders,
+        encryptedQueryParams,
+        input.notes ?? null,
+        now,
+        now,
+      );
 
-      return this.getTargetByName(input.name)!;
-    });
+    return this.getTargetByName(input.name)!;
   }
 
   getTargetByName(name: string): TargetRecord | null {
@@ -117,13 +184,15 @@ export class SqliteTargetRepository implements TargetRepository {
 
   deleteTarget(idOrName: string): boolean {
     return runInTransaction(this.db, () => {
-      const row = this.db
-        .query(
-          "SELECT id FROM targets WHERE id = ? OR name = ? ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END LIMIT 1",
-        )
-        .get(idOrName, idOrName, idOrName) as { id?: string } | null;
-      if (!row?.id) return false;
-      const targetId = String(row.id);
+      const matches = this.findIdentifiers(idOrName);
+      if (matches.length > 1) {
+        throw new LLMCheckError(
+          "TARGET_CONFLICT",
+          "Ambiguous target identifier. Use a unique name or ID.",
+        );
+      }
+      const targetId = matches[0]?.id;
+      if (!targetId) return false;
       this.db
         .query("UPDATE runs SET target_id = NULL WHERE target_id = ?")
         .run(targetId);

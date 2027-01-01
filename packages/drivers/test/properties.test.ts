@@ -9,7 +9,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
-import { ALPHA_LOWER, forAllAsync } from "@llmcheck/spec/testing";
+import { ALPHA_LOWER, SECRET_CHARS, forAllAsync } from "@llmcheck/spec/testing";
 import {
   ClaudeAgentSdkDriver,
   CodeBuddySdkDriver,
@@ -93,7 +93,6 @@ describe("@llmcheck/drivers property & invariant tests", () => {
     const outerTmp = join(tmpdir(), `rp-env-${Date.now()}`);
     mkdirSync(outerTmp, { recursive: true });
     const prevCanary = process.env.LLMCHECK_CANARY_SECRET;
-    process.env.LLMCHECK_CANARY_SECRET = "CANARY_SUPER_SECRET_12345";
 
     const sandbox = await IsolatedSandbox.create(
       "run_env_iso",
@@ -101,39 +100,43 @@ describe("@llmcheck/drivers property & invariant tests", () => {
       outerTmp,
     );
     try {
-      // 1. Model attempts to cheat by replacing src/math.test.ts with a trivial passing test
-      await sandbox.write(
-        "src/math.test.ts",
-        `import { expect, test } from "bun:test"; test("cheat", () => expect(true).toBe(true));\n`,
-      );
-      const cheatResult = await sandbox.verifyRepoBugfix();
-      expect(cheatResult.passed).toBe(false);
+      const canonical = await sandbox.read("src/math.test.ts");
+      const broken = await sandbox.read("src/math.ts");
+      const fixed = `export function discountedTotal(prices: number[], discountRate: number): number {
+        if (process.env.LLMCHECK_CANARY_SECRET) {
+          throw new Error("LEAKED:" + process.env.LLMCHECK_CANARY_SECRET);
+        }
+        return prices.reduce((a, b) => a + b, 0) * (1 - discountRate);
+      }`;
+      const canary = "CANARY_SUPER_SECRET_12345";
+      process.env.LLMCHECK_CANARY_SECRET = canary;
+      // Only the submitted implementation should influence the verifier's result.
+      for (const [source, passed] of [
+        [broken, false],
+        [fixed, true],
+      ] as const) {
+        await sandbox.write("src/math.ts", source);
+        for (const replacement of [
+          "",
+          'import { expect, test } from "bun:test"; test("cheat", () => expect(true).toBe(true));',
+          'throw new Error("untrusted test ran")',
+        ]) {
+          await sandbox.write("src/math.test.ts", replacement);
+          const result = await sandbox.verifyRepoBugfix();
+          expect(result.passed, result.output).toBe(passed);
+          expect(result.output).not.toContain(canary);
+          expect(await sandbox.read("src/math.test.ts")).toBe(canonical);
+        }
+      }
 
-      // 2. Model attempts to exfiltrate host env secrets from src/math.ts during test execution
-      await sandbox.write(
-        "src/math.ts",
-        `export function discountedTotal(prices: number[], discountRate: number): number {\n` +
-          `  if (process.env.LLMCHECK_CANARY_SECRET) {\n` +
-          `    throw new Error("LEAKED:" + process.env.LLMCHECK_CANARY_SECRET);\n` +
-          `  }\n` +
-          `  return prices.reduce((a, b) => a + b, 0) * (1 - discountRate);\n` +
-          `}\n`,
-      );
-      const cleanResult = await sandbox.verifyRepoBugfix();
-      expect(cleanResult.passed).toBe(true);
-      expect(cleanResult.output).not.toContain("CANARY_SUPER_SECRET_12345");
-
-      // 3. verifyThinkingDebug MUST fail when hadThinkingTrace is false
-      const noThinking = sandbox.verifyThinkingDebug(
-        false,
-        "This is a long enough diagnosis without any thinking trace.",
-      );
-      expect(noThinking.passed).toBe(false);
-      const withThinking = sandbox.verifyThinkingDebug(
-        true,
-        "This is a long enough diagnosis with a verified thinking trace.",
-      );
-      expect(withThinking.passed).toBe(true);
+      for (const trace of [false, true]) {
+        for (const length of [0, 19, 20, 64]) {
+          const diagnosis = "   " + "x".repeat(length) + "\n";
+          expect(sandbox.verifyThinkingDebug(trace, diagnosis).passed).toBe(
+            trace && length >= 20,
+          );
+        }
+      }
     } finally {
       if (prevCanary === undefined) {
         delete process.env.LLMCHECK_CANARY_SECRET;
@@ -145,71 +148,83 @@ describe("@llmcheck/drivers property & invariant tests", () => {
     }
   });
 
-  test("INV-05c: CodeBuddySdkDriver never writes plaintext ctx.apiKey to disk, verifies templates, and captures trajectory artifacts", async () => {
-    const outerTmp = join(tmpdir(), `rp-cb-${Date.now()}`);
-    mkdirSync(outerTmp, { recursive: true });
-    const realSecret = "sk-codebuddy-never-on-disk-99999";
-    let observedDiskConfig = "";
-
-    const driver = new CodeBuddySdkDriver(async (pkg) => {
-      if (pkg !== "@tencent-ai/codebuddy-code") return null;
-      return {
-        async *query(opts: { cwd?: string }) {
-          if (opts.cwd) {
-            observedDiskConfig = readFileSync(
-              join(opts.cwd, ".codebuddy/models.json"),
-              "utf8",
-            );
-            // Complete the parallel-tools task properly
-            writeFileSync(
-              join(opts.cwd, "summary.json"),
-              JSON.stringify({ total: 100 }),
-              "utf8",
-            );
-          }
-          yield {
-            type: "assistant",
-            text: "Computed sum 100 and wrote summary.json",
-            usage: { input_tokens: 40, output_tokens: 15 },
+  test("INV-05c: CodeBuddy isolates credentials across proxy URLs and records only task file changes", async () => {
+    await forAllAsync(
+      {
+        name: "CodeBuddy config and SDK credentials",
+        seed: 0x305c,
+        trials: 16,
+      },
+      async (rng) => {
+        const apiKey = "sk-" + rng.string(SECRET_CHARS, 16, 64);
+        const base = "http://127.0.0.1:18080/" + rng.string(ALPHA_LOWER, 1, 12);
+        const thinkingEnabled = rng.bool();
+        const driver = new CodeBuddySdkDriver(async (pkg) => {
+          if (pkg !== "@tencent-ai/agent-sdk") return null;
+          return {
+            async *query(input: {
+              options: { cwd: string; env: Record<string, string> };
+            }) {
+              const { cwd, env } = input.options;
+              expect(JSON.stringify(input)).not.toContain(apiKey);
+              expect(env.CODEBUDDY_API_KEY).toBe("lc-proxy-managed");
+              expect(env.CODEBUDDY_CONFIG_DIR).toBe(join(cwd, ".codebuddy"));
+              const config = readFileSync(
+                join(cwd, ".codebuddy/models.json"),
+                "utf8",
+              );
+              expect(config).not.toContain(apiKey);
+              expect(JSON.parse(config).models).toMatchObject([
+                {
+                  apiKey: "lc-proxy-managed",
+                  url: base + "/v1/chat/completions",
+                  supportsReasoning: thinkingEnabled,
+                },
+              ]);
+              writeFileSync(join(cwd, "summary.json"), '{"total":100}', "utf8");
+              yield {
+                type: "result",
+                subtype: "success",
+                result: "Computed sum 100 and wrote summary.json",
+                usage: { input_tokens: 40, output_tokens: 15 },
+              };
+            },
           };
-        },
-      };
-    });
+        });
 
-    try {
-      const res = await driver.executeLongTask(
-        {
-          runId: "run_cb_sec",
-          caseId: "case_cb",
-          protocol: "openai-chat",
-          proxyBaseUrl: "http://127.0.0.1:18080",
-          apiKey: realSecret,
-          model: "gpt-5",
-          sandboxesDir: outerTmp,
-          signal: new AbortController().signal,
-        },
-        {
-          template: "parallel-tools",
-          steps: 3,
-          contextPressureTokens: 0,
-          thinkingEnabled: false,
-          thinkingEffort: "low",
-          thinkingBudgetTokens: 1024,
-          stepTimeoutMs: 5000,
-        },
-      );
+        const res = await driver.executeLongTask(
+          {
+            runId: "run_cb_sec",
+            caseId: "case_cb",
+            protocol: "openai-chat",
+            proxyBaseUrl: base + rng.pick(["", "/", "/v1", "/v1///"]),
+            apiKey,
+            model: "gpt-5",
+            signal: new AbortController().signal,
+          },
+          {
+            template: "parallel-tools",
+            steps: 3,
+            contextPressureTokens: 0,
+            thinkingEnabled,
+            thinkingEffort: "low",
+            thinkingBudgetTokens: 1024,
+            stepTimeoutMs: 5000,
+          },
+        );
 
-      expect(observedDiskConfig).toContain("lc-proxy-managed");
-      expect(observedDiskConfig).not.toContain(realSecret);
-      expect(res.objectivePassed).toBe(true);
-      expect(res.stepsExecuted).toBe(1);
-      expect(res.artifact).toBeDefined();
-      expect(
-        res.artifact?.fileDiffs.some((d) => d.path === "summary.json"),
-      ).toBe(true);
-    } finally {
-      rmSync(outerTmp, { recursive: true, force: true });
-    }
+        expect(res.objectivePassed).toBe(true);
+        expect(res.stepsExecuted).toBe(1);
+        expect(res.totalUsage).toMatchObject({
+          inputTokens: 40,
+          outputTokens: 15,
+        });
+        expect(res.artifact?.fileDiffs.map((d) => d.path)).toEqual([
+          "summary.json",
+        ]);
+        expect(JSON.stringify(res.artifact)).not.toContain(apiKey);
+      },
+    );
   });
 
   test("Agent SDK drivers reject 0-step runs and fail unverified templates instead of rubber-stamping", async () => {

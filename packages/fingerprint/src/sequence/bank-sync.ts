@@ -5,7 +5,6 @@ import { zstdDecompressSync } from "node:zlib";
 import {
   LMFPD_CACHE_FILENAME,
   TOKENIZER_BANK_FILENAME,
-  isValidBankObject,
   resolveDetectorBankDir,
   writeSharedV2CacheAtomic,
 } from "./bank-store.ts";
@@ -32,15 +31,6 @@ const MAX_MANIFEST_BYTES = 2 * 1024 * 1024; // 2 MiB
 const MAX_BANK_DOWNLOAD_BYTES = 50 * 1024 * 1024; // 50 MiB
 const MAX_BANK_DECOMPRESSED_BYTES = 100 * 1024 * 1024; // 100 MiB
 const MAX_SYNC_REDIRECTS = 5;
-
-export interface DetectorBankSyncManifest {
-  readonly schema: "llmcheck-seq-manifest-v1";
-  readonly version: string;
-  readonly bankUrl: string;
-  readonly sha256: string;
-  readonly gzip?: boolean;
-  readonly notice?: string;
-}
 
 async function readResponseBytesCapped(
   resp: Response,
@@ -145,10 +135,7 @@ async function fetchUrlValidated(params: {
 }
 
 async function syncLmfpdBundle(params: {
-  bundleBytes: Uint8Array;
-  bundle: SharedV2BundleManifest;
-  bundleFinalUrl: string;
-  sourceUrl: string;
+  bundleUrl: string;
   bankDir: string;
   fetcher: typeof fetch;
   validateUrl?: (url: string) => Promise<unknown>;
@@ -158,9 +145,21 @@ async function syncLmfpdBundle(params: {
   sha256: string;
   modelCount: number;
   savedPath: string;
-  sourceUrl: string;
 }> {
-  const { bundle, bundleBytes, bundleFinalUrl } = params;
+  const { bytes: bundleBytes, finalUrl: bundleFinalUrl } =
+    await fetchUrlValidated({
+      url: params.bundleUrl,
+      fetcher: params.fetcher,
+      validateUrl: params.validateUrl,
+      maxBytes: MAX_MANIFEST_BYTES,
+      label: "lmfpd-data bundle.json",
+      signal: params.signal,
+    });
+
+  const bundle = JSON.parse(
+    new TextDecoder().decode(bundleBytes),
+  ) as SharedV2BundleManifest;
+
   const fileMeta = bundle?.files?.["shared_detector.bin"];
   if (
     bundle?.schema !== "lmfpd-data-v1" ||
@@ -243,53 +242,7 @@ async function syncLmfpdBundle(params: {
     sha256: actualSha,
     modelCount: bundle.models.length,
     savedPath,
-    sourceUrl: params.sourceUrl,
   };
-}
-
-async function syncLmfpdFromBaseUrl(params: {
-  baseUrl: string;
-  bankDir: string;
-  fetcher: typeof fetch;
-  validateUrl?: (url: string) => Promise<unknown>;
-  signal?: AbortSignal;
-}): Promise<{
-  version: string;
-  sha256: string;
-  modelCount: number;
-  savedPath: string;
-  sourceUrl: string;
-}> {
-  const normalizedBase = params.baseUrl.endsWith("bundle.json")
-    ? params.baseUrl.slice(0, -"bundle.json".length)
-    : params.baseUrl.endsWith("/")
-      ? params.baseUrl
-      : `${params.baseUrl}/`;
-
-  const { bytes: bundleBytes, finalUrl: bundleFinalUrl } =
-    await fetchUrlValidated({
-      url: `${normalizedBase}bundle.json`,
-      fetcher: params.fetcher,
-      validateUrl: params.validateUrl,
-      maxBytes: MAX_MANIFEST_BYTES,
-      label: "lmfpd-data bundle.json",
-      signal: params.signal,
-    });
-
-  const bundle = JSON.parse(
-    new TextDecoder().decode(bundleBytes),
-  ) as SharedV2BundleManifest;
-
-  return syncLmfpdBundle({
-    bundleBytes,
-    bundle,
-    bundleFinalUrl,
-    sourceUrl: normalizedBase,
-    bankDir: params.bankDir,
-    fetcher: params.fetcher,
-    validateUrl: params.validateUrl,
-    signal: params.signal,
-  });
 }
 
 /**
@@ -340,7 +293,6 @@ async function syncUpstreamTokenizerBankBestEffort(params: {
  *   (plus best-effort 62-class `tokenizer_bank.json`).
  * - When `manifestUrl` points to a `bundle.json` / `lmfpd-data` directory: syncs `shared-detector-v2`
  *   reusing the already-fetched manifest without re-downloading `bundle.json`.
- * - When `manifestUrl` points to a `llmcheck-seq-manifest-v1` JSON: syncs legacy v1 bank.
  *
  * Every outbound URL (initial, manifest-referenced, chunk URLs, and redirect hops) is validated
  * against SSRF policy (`validateUrl`) and bounded by strict download/decompression size caps.
@@ -359,147 +311,40 @@ export async function syncDetectorBank(params: {
   savedPath: string;
   tokenizerBankSynced?: boolean;
 }> {
-  const fetcher = params.fetcher ?? fetch;
-  const bankDir = resolveDetectorBankDir(params.dataDir);
-
-  // Zero-config default: sync latest real 90-model `lmfpd-data@latest` bank via CDN mirrors
-  if (!params.manifestUrl) {
-    const sources = params.sourceUrls?.length
-      ? params.sourceUrls
-      : DEFAULT_LMFPD_DATA_URLS;
-    const errors: string[] = [];
-    for (const src of sources) {
-      if (params.signal?.aborted) break;
-      try {
-        const res = await syncLmfpdFromBaseUrl({
-          baseUrl: src,
-          bankDir,
-          fetcher,
-          validateUrl: params.validateUrl,
-          signal: params.signal,
-        });
-        const tokenizerBankSynced = await syncUpstreamTokenizerBankBestEffort({
-          bankDir,
-          fetcher,
-          validateUrl: params.validateUrl,
-          signal: params.signal,
-        });
-        return {
-          version: res.version,
-          sha256: res.sha256,
-          modelCount: res.modelCount,
-          savedPath: res.savedPath,
-          tokenizerBankSynced,
-        };
-      } catch (err) {
-        errors.push(
-          `${src}: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
-    }
-    throw new Error(
-      `Failed to sync real lmfpd-data detector bank from all sources: ${errors.join(" | ")}`,
-    );
-  }
-
-  // Explicit URL: auto-detect `lmfpd-data-v1` (bundle.json or base dir) vs `llmcheck-seq-manifest-v1`
-  const manifestFetchUrl =
-    params.manifestUrl.endsWith("/") && !params.manifestUrl.endsWith(".json/")
-      ? `${params.manifestUrl}bundle.json`
-      : params.manifestUrl;
-
-  const { bytes: manifestBytes, finalUrl: manifestFinalUrl } =
-    await fetchUrlValidated({
-      url: manifestFetchUrl,
-      fetcher,
-      validateUrl: params.validateUrl,
-      maxBytes: MAX_MANIFEST_BYTES,
-      label: "detector bank manifest",
-      signal: params.signal,
-    });
-  const rawManifest = JSON.parse(
-    new TextDecoder().decode(manifestBytes),
-  ) as Record<string, unknown>;
-
-  if (rawManifest?.schema === "lmfpd-data-v1") {
-    const baseDir = manifestFinalUrl.slice(
-      0,
-      manifestFinalUrl.lastIndexOf("/") + 1,
-    );
-    const res = await syncLmfpdBundle({
-      bundleBytes: manifestBytes,
-      bundle: rawManifest as unknown as SharedV2BundleManifest,
-      bundleFinalUrl: manifestFinalUrl,
-      sourceUrl: baseDir,
-      bankDir,
-      fetcher,
-      validateUrl: params.validateUrl,
-      signal: params.signal,
-    });
-    return {
-      version: res.version,
-      sha256: res.sha256,
-      modelCount: res.modelCount,
-      savedPath: res.savedPath,
-    };
-  }
-
-  const manifest = rawManifest as unknown as DetectorBankSyncManifest;
-  if (
-    manifest?.schema !== "llmcheck-seq-manifest-v1" ||
-    typeof manifest.bankUrl !== "string" ||
-    !/^[a-f0-9]{64}$/i.test(manifest.sha256 ?? "")
-  ) {
-    throw new Error("Invalid detector bank sync manifest format");
-  }
-
-  const resolvedBankUrl = new URL(
-    manifest.bankUrl,
-    manifestFinalUrl,
-  ).toString();
-  const { bytes: rawBytes } = await fetchUrlValidated({
-    url: resolvedBankUrl,
-    fetcher,
+  const options = {
+    bankDir: resolveDetectorBankDir(params.dataDir),
+    fetcher: params.fetcher ?? fetch,
     validateUrl: params.validateUrl,
-    maxBytes: MAX_BANK_DOWNLOAD_BYTES,
-    label: "detector bank asset",
     signal: params.signal,
-  });
-  const actualSha = createHash("sha256").update(rawBytes).digest("hex");
-  if (actualSha.toLowerCase() !== manifest.sha256.toLowerCase()) {
-    throw new Error(
-      `Detector bank SHA-256 mismatch: expected ${manifest.sha256}, got ${actualSha}`,
-    );
-  }
-
-  const decompressed = manifest.gzip ? Bun.gunzipSync(rawBytes) : rawBytes;
-  if (decompressed.byteLength > MAX_BANK_DECOMPRESSED_BYTES) {
-    throw new Error(
-      `Decompressed detector bank exceeds limit (${decompressed.byteLength} > ${MAX_BANK_DECOMPRESSED_BYTES} bytes)`,
-    );
-  }
-  const jsonText = new TextDecoder().decode(decompressed);
-  const parsed = JSON.parse(jsonText) as unknown;
-  if (!isValidBankObject(parsed)) {
-    throw new Error("Downloaded detector bank failed schema validation");
-  }
-
-  mkdirSync(bankDir, { recursive: true, mode: 0o700 });
-  const savedPath = join(
-    bankDir,
-    manifest.gzip ? "synced-bank.json.gz" : "synced-bank.json",
-  );
-  writeFileSync(savedPath, rawBytes);
-  writeFileSync(
-    join(bankDir, "NOTICE.txt"),
-    manifest.notice ?? SEQUENCE_DETECTOR_NOTICE,
-    "utf8",
-  );
-
-  return {
-    version: manifest.version,
-    sha256: actualSha,
-    modelCount: parsed.models.length,
-    savedPath,
   };
+  if (params.manifestUrl) {
+    const url = params.manifestUrl;
+    const bundleUrl =
+      url.endsWith("/") && !url.endsWith(".json/") ? `${url}bundle.json` : url;
+    return syncLmfpdBundle({ ...options, bundleUrl });
+  }
+
+  const sources = params.sourceUrls?.length
+    ? params.sourceUrls
+    : DEFAULT_LMFPD_DATA_URLS;
+  const errors: string[] = [];
+  for (const src of sources) {
+    if (params.signal?.aborted) break;
+    try {
+      const bundleUrl = src.endsWith("bundle.json")
+        ? src
+        : `${src.replace(/\/$/, "")}/bundle.json`;
+      const result = await syncLmfpdBundle({ ...options, bundleUrl });
+      const tokenizerBankSynced =
+        await syncUpstreamTokenizerBankBestEffort(options);
+      return { ...result, tokenizerBankSynced };
+    } catch (err) {
+      errors.push(
+        `${src}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+  throw new Error(
+    `Failed to sync real lmfpd-data detector bank from all sources: ${errors.join(" | ")}`,
+  );
 }

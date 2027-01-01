@@ -18,6 +18,7 @@ import {
   ReportExportFormatSchema,
   RunBudgetSchema,
   RunPlanInputSchema,
+  RunRequestSchema,
   RunSummarySchema,
   StandardRubricSchema,
   TargetCreateInputSchema,
@@ -390,4 +391,176 @@ describe("@llmcheck/spec contracts", () => {
     });
     expect(report.rankings[0]?.reasonCode).toBe("PRIMARY_FASTEST");
   });
+});
+
+test("inline scenarios and saved cases apply the same effective matrix and tool validation", () => {
+  for (const [scenario, valid] of [
+    [
+      {
+        matrix: { maxTokens: [1, 2, 3, 4, 5] },
+        streams: [false, true],
+        thinkingModes: ["default", "enabled", "disabled"],
+      },
+      false,
+    ],
+    [
+      {
+        matrix: { maxTokens: [1, 2, 3, 4] },
+        streams: [false, true],
+        thinkingModes: ["default", "enabled", "disabled"],
+      },
+      true,
+    ],
+    [
+      {
+        toolChoice: "none",
+        calls: [{ name: "test", arguments: {}, output: "ok" }],
+      },
+      false,
+    ],
+    [{ aiReview: { rubric: "quality" } }, false],
+    [{ aiReview: { judge: { mode: "self" }, rubric: "quality" } }, true],
+  ] as const) {
+    for (const field of ["testSet", "scenarios"]) {
+      const input = {
+        models: ["m"],
+        [field]: {
+          tools: [{ name: "test", description: "test", parameters: {} }],
+          cases: [{ id: "case", prompt: "ping", ...scenario }],
+        },
+      };
+      expect(
+        RunRequestSchema.safeParse(input).success,
+        JSON.stringify(input),
+      ).toBe(valid);
+    }
+  }
+});
+
+test("scenario validation uses effective protocol, thinking mode, tool choice and token caps", () => {
+  const tool = { name: "read", description: "Read", parameters: {} };
+  const calls = [{ name: "read", arguments: {}, output: "ok" }];
+  for (const toolChoice of ["named", "required", "auto"]) {
+    for (const [model, forcedAllowed] of [
+      ["claude-sonnet-4-5", false],
+      ["claude-opus-5", true],
+      ["claude-sonnet-5-6", false],
+    ] as const) {
+      for (const thinkingMode of ["enabled", "disabled"]) {
+        const blocked =
+          toolChoice !== "auto" &&
+          (model === "claude-sonnet-5-6" ||
+            (!forcedAllowed && thinkingMode === "enabled"));
+        const cases = [
+          {
+            id: "a",
+            prompt: "ok",
+            toolChoice,
+            calls,
+            matrix: { variants: [{ id: "t", thinkingMode }] },
+          },
+        ];
+        expect(
+          RunPlanInputSchema.safeParse({
+            models: [model],
+            protocols: ["anthropic-messages"],
+            scenarios: { tools: [tool], cases },
+          }).success,
+        ).toBe(!blocked);
+      }
+    }
+  }
+  for (const protocol of ["openai-chat", "openai-responses"]) {
+    for (const limit of [1, 15, 16, 17]) {
+      const cases = [{ id: "a", prompt: "ok", matrix: { maxTokens: [limit] } }];
+      expect(
+        RunPlanInputSchema.safeParse({
+          models: ["m"],
+          protocols: [protocol],
+          scenarios: { cases },
+        }).success,
+      ).toBe(protocol === "openai-chat" || limit >= 16);
+    }
+  }
+});
+
+test("inline scenarios cannot be shadowed by a TestSet or bypass plan constraints with nested extraBody", () => {
+  const item = { id: "sample", prompt: "go" };
+  const plan = { models: ["m"], scenarios: { cases: [item] } };
+  for (const other of [
+    { testSetName: "x" },
+    { testSetId: "x" },
+    { testSet: { cases: [item] } },
+  ]) {
+    expect(RunPlanInputSchema.safeParse({ ...plan, ...other }).success).toBe(
+      false,
+    );
+  }
+  for (const extraBody of [
+    { stream: true },
+    { model: "other" },
+    { max_tokens: 1 },
+  ]) {
+    const modelParams = { extraBody };
+    for (const patch of [
+      { modelParams },
+      { matrix: { variants: [{ id: "v", modelParams }] } },
+    ]) {
+      expect(
+        RunPlanInputSchema.safeParse({
+          ...plan,
+          scenarios: { cases: [{ ...item, ...patch }] },
+        }).success,
+      ).toBe(false);
+    }
+  }
+});
+
+test("TestSet inputs stay sparse until resolution and cannot select two definitions", () => {
+  const models = ["m"];
+  const testSet = { cases: [{ id: "a", prompt: "Hello" }] };
+  const testSetSnapshot = {
+    id: "s",
+    name: "set",
+    title: "Set",
+    definition: testSet,
+  };
+  for (const source of [
+    { testSetId: "s" },
+    { testSetName: "set" },
+    { testSet },
+  ]) {
+    const request = RunRequestSchema.parse({
+      models,
+      ...source,
+      budget: { maxTokens: 42 },
+      thinking: { budgetTokens: 1024 },
+    });
+    expect(request.protocols).toBeUndefined();
+    expect(request.budget).toEqual({ maxTokens: 42 });
+    expect(request.thinking).toEqual({ budgetTokens: 1024 });
+    expect(RunPlanInputSchema.safeParse(request).success).toBe(false);
+    expect(
+      RunRequestSchema.safeParse({ ...request, scenarios: testSet }).success,
+    ).toBe(false);
+  }
+  for (const mixed of [
+    { testSet, testSetId: "s" },
+    { testSet, testSetName: "set" },
+    { testSet, testSetSnapshot },
+    { testSetSnapshot, testSetName: "other" },
+    { testSetSnapshot, testSetId: "other" },
+  ]) {
+    expect(RunRequestSchema.safeParse({ models, ...mixed }).success).toBe(
+      false,
+    );
+  }
+  expect(
+    RunPlanInputSchema.safeParse({
+      models,
+      testSetSnapshot,
+      testSetId: "s",
+      testSetName: "set",
+    }).success,
+  ).toBe(true);
 });

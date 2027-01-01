@@ -10,14 +10,52 @@ import {
   callImageGeneration,
   createTestPngBytes,
   estimateTokensLocal,
-  hasCompletePngChunks,
+  extractUsageFromWires,
   validateImageBytes,
+  type ImageProbeResult,
+  type VideoGenerationResult,
 } from "@llmcheck/protocols";
-import { sendRaw } from "../helpers/raw-client.ts";
+import { probeSignal, sendRaw } from "../helpers/raw-client.ts";
 import {
   deriveStatusFromAssertions,
   type SuiteCaseDefinition,
+  type SuiteExecutionContext,
 } from "../types.ts";
+
+const IMAGE_ESTIMATE_USD = 0.04;
+
+// Never apply the per-output fallback on top of measured tokens, to prior
+// attempts, or to a rejected request with no output.
+export function recordMediaUsage(
+  ctx: SuiteExecutionContext,
+  before: number,
+  response: ImageProbeResult | VideoGenerationResult,
+  estimatedUsd: number,
+) {
+  if (!ctx.recordUsage) return;
+  const usage = extractUsageFromWires(ctx.getWireExchanges().slice(before));
+  if (
+    usage.inputTokens ||
+    usage.outputTokens ||
+    usage.reasoningTokens ||
+    usage.toolInputTokens
+  ) {
+    ctx.recordUsage(ctx.model, usage);
+    return;
+  }
+  // A later download failure can change the HTTP status after generation.
+  const generated =
+    ("imageUrl" in response && response.imageUrl) ||
+    ("finalStatus" in response &&
+      (response.finalStatus === "completed" ||
+        response.finalStatus === "succeeded")) ||
+    (response.statusCode >= 200 &&
+      response.statusCode < 300 &&
+      response.bytes?.length);
+  if (generated) {
+    ctx.recordUsage(ctx.model, { estimatedCostUsd: estimatedUsd });
+  }
+}
 
 export function buildImageEditCase(imageModel?: string): SuiteCaseDefinition {
   const editModel = imageModel ?? "gpt-image-1";
@@ -30,8 +68,10 @@ export function buildImageEditCase(imageModel?: string): SuiteCaseDefinition {
     driver: "raw",
     model: editModel,
     estimatedTokens: 500,
+    estimatedUsd: IMAGE_ESTIMATE_USD,
     run: async (ctx) => {
       const sourcePng = createTestPngBytes(64, 64);
+      const before = ctx.getWireExchanges().length;
       const res = await callImageEdit({
         baseUrl: ctx.proxyBaseUrl,
         apiKey: ctx.apiKey,
@@ -39,9 +79,9 @@ export function buildImageEditCase(imageModel?: string): SuiteCaseDefinition {
         model: editModel,
         prompt: "Add a clean black border around the geometric image",
         imageBytes: sourcePng,
-        signal: ctx.signal,
+        signal: probeSignal(ctx),
       });
-      ctx.recordUsage?.(editModel, { estimatedCostUsd: 0.04 });
+      recordMediaUsage(ctx, before, res, IMAGE_ESTIMATE_USD);
       const check = res.bytes ? validateImageBytes(res.bytes) : undefined;
       const assertions: AssertionResult[] = [
         {
@@ -86,7 +126,9 @@ export function buildImageGenProbeCase(
     driver: "raw",
     model: imgModel,
     estimatedTokens: 500,
+    estimatedUsd: IMAGE_ESTIMATE_USD,
     run: async (ctx) => {
+      const before = ctx.getWireExchanges().length;
       const res = await callImageGeneration({
         baseUrl: ctx.proxyBaseUrl,
         apiKey: ctx.apiKey,
@@ -94,9 +136,9 @@ export function buildImageGenProbeCase(
         authScheme: ctx.authScheme,
         model: imgModel,
         prompt: "A crisp geometric blue cube on a white background",
-        signal: ctx.signal,
+        signal: probeSignal(ctx),
       });
-      ctx.recordUsage?.(imgModel, { estimatedCostUsd: 0.04 });
+      recordMediaUsage(ctx, before, res, IMAGE_ESTIMATE_USD);
       const check = res.bytes ? analyzeImageQuality(res.bytes) : undefined;
       let visionRoundtripOk: boolean | undefined;
       if (
@@ -133,7 +175,7 @@ export function buildImageGenProbeCase(
           },
           { timeoutMs: 30_000 },
         );
-        visionRoundtripOk = vlm.ok && /\b(?:yes|blue|cube)\b/i.test(vlm.text);
+        visionRoundtripOk = vlm.ok && /^\s*yes\b/i.test(vlm.text);
       }
 
       const assertions: AssertionResult[] = [
@@ -222,12 +264,16 @@ export function buildImageGenerationCases(
           if (!driver.generateImage)
             throw new Error("Image generation requires the OpenAI SDK");
           const started = performance.now();
-          const result = await driver.generateImage(ctx, {
-            prompt,
-            size: opts.size,
-            quality: opts.quality,
-            timeoutMs: opts.timeoutMs,
-          });
+          const timeoutMs = Math.min(ctx.timeoutMs ?? Infinity, opts.timeoutMs);
+          const result = await driver.generateImage(
+            { ...ctx, signal: probeSignal(ctx, timeoutMs) },
+            {
+              prompt,
+              size: opts.size,
+              quality: opts.quality,
+              timeoutMs,
+            },
+          );
           const latencyMs = Math.round(performance.now() - started);
           const wire = ctx.getWireExchanges().at(-1);
           const requestId =
@@ -235,12 +281,7 @@ export function buildImageGenerationCases(
             wire?.responseHeaders["x-request-id"];
           const bytes = result.bytes;
           const check = bytes ? validateImageBytes(bytes) : undefined;
-          const valid = Boolean(
-            bytes &&
-            check?.valid &&
-            check.format === "png" &&
-            hasCompletePngChunks(bytes),
-          );
+          const valid = check?.format === "png" && check.valid;
           const actualSize = check?.valid
             ? `${check.width}x${check.height}`
             : undefined;

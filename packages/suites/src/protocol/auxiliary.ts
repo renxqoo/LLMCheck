@@ -5,6 +5,7 @@ import {
   callModeration,
   callRerank,
 } from "@llmcheck/protocols";
+import { probeSignal } from "../helpers/raw-client.ts";
 import {
   deriveStatusFromAssertions,
   type SuiteCaseDefinition,
@@ -35,7 +36,7 @@ export function buildAuxiliaryEndpointsCase(params: {
         model: opts?.moderationModel,
         input: "LLMCheck API gateway health verification message.",
         authScheme: ctx.authScheme,
-        signal: ctx.signal,
+        signal: probeSignal(ctx),
       });
 
       const rerank = await callRerank({
@@ -49,7 +50,7 @@ export function buildAuxiliaryEndpointsCase(params: {
           "Weather forecast for mountain hiking trails",
         ],
         authScheme: ctx.authScheme,
-        signal: ctx.signal,
+        signal: probeSignal(ctx),
       });
       const rerankTopRelevant =
         rerank.ok &&
@@ -62,14 +63,14 @@ export function buildAuxiliaryEndpointsCase(params: {
         baseUrl: ctx.proxyBaseUrl,
         apiKey: ctx.apiKey,
         authScheme: ctx.authScheme,
-        signal: ctx.signal,
+        signal: probeSignal(ctx),
       });
 
       const batches = await callBatchesListProbe({
         baseUrl: ctx.proxyBaseUrl,
         apiKey: ctx.apiKey,
         authScheme: ctx.authScheme,
-        signal: ctx.signal,
+        signal: probeSignal(ctx),
       });
 
       const assertions: AssertionResult[] = [

@@ -3,7 +3,6 @@ export {
   type UseCopyClipboardResult,
 } from "./useCopyClipboard.ts";
 export {
-  defaultFormatRunEvent,
   useRunStream,
   type StartRunStreamOptions,
   type UseRunStreamResult,

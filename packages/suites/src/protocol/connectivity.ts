@@ -1,4 +1,5 @@
 import type { AssertionResult, DriverId, ProtocolId } from "@llmcheck/spec";
+import { describeRefusal } from "../helpers/assertions.ts";
 import {
   deriveStatusFromAssertions,
   type SuiteCaseDefinition,
@@ -56,6 +57,7 @@ export function buildBasicConnectivityCase(params: {
         },
       );
 
+      const refusal = describeRefusal(resp);
       const assertions: AssertionResult[] = [
         {
           id: "http_ok",
@@ -70,15 +72,19 @@ export function buildBasicConnectivityCase(params: {
         },
         {
           id: "non_empty_text",
-          name: "Non-empty model output (anti-fake-alive)",
-          passed: resp.text.trim().length > 0,
+          name: "Non-empty model answer",
+          passed: !refusal && resp.text.trim().length > 0,
           severity: "critical",
           expected: "non-empty text containing PONG",
-          actual: resp.text.trim().slice(0, 80) || "<empty>",
+          actual:
+            resp.refusal?.slice(0, 80) ??
+            refusal ??
+            (resp.text.trim().slice(0, 80) || "<empty>"),
           message:
-            resp.text.trim().length > 0
+            refusal ??
+            (resp.text.trim().length > 0
               ? `Model output "${resp.text.trim().slice(0, 40)}"`
-              : "HTTP 200 returned empty assistant content",
+              : "HTTP 200 returned empty assistant content"),
         },
         {
           id: "usage_present",

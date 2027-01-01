@@ -7,7 +7,6 @@ import type {
   LatencyDistribution,
   RubricProfileId,
   RunDetail,
-  RunPlanInput,
   RunStatus,
   RunSummary,
   StandardRubric,
@@ -191,7 +190,7 @@ export class SqliteRunRepository implements RunRepository {
     }
     if (filter.model) {
       clauses.push(
-        "EXISTS (SELECT 1 FROM json_each(json_extract(config_json, '$.models')) WHERE value = ?)",
+        "EXISTS (SELECT 1 FROM json_each(coalesce(json_extract(config_json, '$.rerunScope.models'), json_extract(config_json, '$.models'))) WHERE value = ?)",
       );
       args.push(filter.model);
     }
@@ -375,12 +374,9 @@ export class SqliteRunRepository implements RunRepository {
 
   private parseRunSummaryRow(row: Record<string, unknown>): {
     summary: RunSummary;
-    config: Omit<RunPlanInput, "apiKey">;
+    config: RunDetail["config"];
   } {
-    const config = JSON.parse(String(row.config_json)) as Omit<
-      RunPlanInput,
-      "apiKey"
-    >;
+    const config = JSON.parse(String(row.config_json)) as RunDetail["config"];
     const extra = row.summary_metrics_json
       ? (JSON.parse(String(row.summary_metrics_json)) as {
           ttftDistribution?: LatencyDistribution;
@@ -390,6 +386,7 @@ export class SqliteRunRepository implements RunRepository {
           gateFailureCodes?: string[];
         })
       : {};
+    const scope = config.rerunScope ?? config;
     const summary: RunSummary = {
       id: String(row.id),
       targetId: row.target_id ? String(row.target_id) : null,
@@ -407,9 +404,9 @@ export class SqliteRunRepository implements RunRepository {
             ) as EvaluationReport,
           }
         : {}),
-      models: config.models ?? [],
-      protocols: config.protocols ?? ["openai-chat"],
-      suites: config.suites ?? [],
+      models: scope.models ?? [],
+      protocols: scope.protocols ?? ["openai-chat"],
+      suites: scope.suites ?? [],
       status: row.status as RunStatus,
       budgetLimitUsd: Number(row.budget_limit_usd),
       estimatedCostUsd: Number(row.estimated_cost_usd),

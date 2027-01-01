@@ -133,6 +133,23 @@ describe("Server /api/test-sets REST API & plan inheritance", () => {
       );
       expect(cancelMissingCal.status).toBe(404);
 
+      // Feed errors are terminal. A cancelled request must not open a subscription.
+      for (const [path, code] of [
+        [
+          "/api/fingerprints/calibrations/missing/events",
+          "CALIBRATION_NOT_FOUND",
+        ],
+        ["/api/runs/missing/events", "RUN_NOT_FOUND"],
+      ] as const) {
+        const stream = await req(path);
+        const event = await stream.text();
+        expect(event).toContain("event: error");
+        expect(event).toContain(code);
+        expect(event.trim().split("\n\n")).toHaveLength(1);
+        const cancelled = await req(path, { signal: AbortSignal.abort() });
+        expect(await cancelled.text()).toBe("");
+      }
+
       // 10. Large (>2MB) TestSet import succeeds on /api/test-sets/import
       const bigPrompt = "A".repeat(25_000);
       const bigJsonl = Array.from({ length: 100 }, (_, idx) =>
@@ -156,4 +173,75 @@ describe("Server /api/test-sets REST API & plan inheritance", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+});
+
+test("Idempotency-Key distinguishes inherited TestSet values from explicit plan defaults, regardless of key order", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "llmcheck-idem-"));
+  const engine = new RelayAuditEngine({
+    storeOptions: { dataDir: dir, dbPath: join(dir, "state.db") },
+  });
+  const bundle = createLLMCheckServer({ engine, enableScheduler: false });
+  const relay = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: () =>
+      Response.json({
+        choices: [{ message: { content: "ok" }, finish_reason: "stop" }],
+      }),
+  });
+  const request = (body: object) =>
+    bundle.app.request("/api/runs", {
+      method: "POST",
+      headers: { "content-type": "application/json", "idempotency-key": "one" },
+      body: JSON.stringify(body),
+    });
+  try {
+    const testSet = {
+      defaults: {
+        protocols: ["openai-responses"],
+        crossProtocolMatrix: true,
+        drivers: ["openai-sdk"],
+        concurrency: 1,
+      },
+      cases: [{ id: "one", prompt: "test", protocols: ["openai-chat"] }],
+    };
+    const original = {
+      baseUrl: relay.url.origin,
+      models: ["m"],
+      testSet,
+      budget: { maxTokens: 150 },
+      thinking: { budgetTokens: 1024 },
+    };
+    const first = await request(original);
+    expect(first.status).toBe(202);
+    const { runId } = (await first.json()) as { runId: string };
+    await engine.getActiveRun(runId)?.done;
+    const repeated = await request({
+      testSet,
+      thinking: original.thinking,
+      budget: original.budget,
+      models: original.models,
+      baseUrl: original.baseUrl,
+    });
+    expect(((await repeated.json()) as { runId: string }).runId).toBe(runId);
+    for (const override of [
+      { protocols: ["openai-chat"] },
+      { drivers: ["raw"] },
+      { crossProtocolMatrix: false },
+      { concurrency: 3 },
+      { budget: { ...original.budget, maxUsd: 1 } },
+      { thinking: { ...original.thinking, enabled: true } },
+    ]) {
+      expect(
+        (await request({ ...original, ...override })).status,
+        JSON.stringify(override),
+      ).toBe(409);
+    }
+    expect(engine.listRuns()).toHaveLength(1);
+  } finally {
+    await bundle.close();
+    await engine.dispose();
+    await relay.stop(true);
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

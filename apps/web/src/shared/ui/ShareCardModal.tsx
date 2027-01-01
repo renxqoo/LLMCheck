@@ -214,7 +214,7 @@ function drawScoreArc(
   ctx.textAlign = "left";
 }
 
-function renderShareCardCanvas(
+export function renderShareCardCanvas(
   canvas: HTMLCanvasElement,
   data: ShareCardData,
   options: {
@@ -394,8 +394,8 @@ function renderShareCardCanvas(
     const mTone = m.tone ? palette.tones[m.tone] : null;
     ctx.fillStyle = mTone && m.tone !== "neutral" ? mTone.fg : palette.ink;
     ctx.font = `700 18px ${mono}`;
-    const valText = wrapTextLines(ctx, m.value, cardW - 28, 1)[0] ?? m.value;
-    ctx.fillText(valText, x + 14, cursorY + 55);
+    // Fit the complete number and unit, even when the tile is narrow.
+    ctx.fillText(m.value, x + 14, cursorY + 55, cardW - 28);
   });
   cursorY += 96;
 

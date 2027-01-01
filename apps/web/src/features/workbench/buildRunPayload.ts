@@ -1,5 +1,11 @@
 import {
+  buildRunConnection,
+  type SelectedRunTarget,
+} from "../../shared/utils/runConnection.ts";
+import { parseCsvModels } from "../../shared/utils/collections.ts";
+import {
   ALL_PROTOCOLS,
+  DEFAULT_CONCURRENCY,
   CURSOR_PROTOCOL,
   ContextProfileSchema,
   CursorTemplateSchema,
@@ -21,9 +27,10 @@ import {
   type PresetId,
   type ProtocolId,
   type RubricProfileId,
-  type RunPlanInput,
+  type RunRequest,
   type ScenarioOptions,
   type SuiteId,
+  type TestSetSummary,
   type ThinkingEffort,
   type TraceMode,
 } from "@llmcheck/spec";
@@ -101,7 +108,7 @@ export function createInitialWorkbenchState(
     testSetName: "",
     baseUrl: "",
     apiKey: "",
-    modelsText: "claude-opus-4-6",
+    modelsText: "",
     protocols: ["openai-chat", "anthropic-messages"],
     crossProtocol: false,
     selectedDrivers: ["raw"],
@@ -171,88 +178,36 @@ export function parseScenarioJson(text: string): ScenarioOptions {
   return parsed.data;
 }
 
-export type EffectiveRunPayload =
-  | RunPlanInput
-  | {
-      readonly targetName?: string;
-      readonly baseUrl?: string;
-      readonly apiKey?: string;
-      readonly models: string[];
-      readonly testSetName: string;
-    };
+type SelectedPlaybook = Pick<TestSetSummary, "name" | "id" | "version">;
 
-/**
- * Builds the HTTP request payload for `/api/runs` & `/api/runs/plan`.
- * When a valid TestSet is selected, sends only connection + models + testSetName
- * so the TestSet's own defaults govern execution without accidental overrides.
- */
-export function buildEffectiveRunPayload(
+/** Pin the selected records without overriding the playbook's execution defaults. */
+export function buildRunPayload(
   state: WorkbenchFormState,
-  activeTestSet: { readonly name: string } | null,
-): EffectiveRunPayload {
-  if (activeTestSet) {
+  activeTestSet: SelectedPlaybook | null,
+  activeTarget: SelectedRunTarget | null,
+  concurrency?: number,
+): RunRequest {
+  if (state.testSetName !== (activeTestSet?.name ?? ""))
+    throw new Error("The selected playbook is no longer available.");
+  const connection = buildRunConnection(state, activeTarget);
+  const models = parseCsvModels(state.modelsText);
+  if (activeTestSet)
     return {
-      ...(state.targetName ? { targetName: state.targetName } : {}),
-      ...(!state.targetName && state.baseUrl.trim()
-        ? { baseUrl: state.baseUrl.trim() }
-        : {}),
-      ...(!state.targetName && state.apiKey ? { apiKey: state.apiKey } : {}),
-      models: state.modelsText
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean),
+      ...connection,
+      models,
+      ...(concurrency === undefined ? {} : {concurrency}),
       testSetName: activeTestSet.name,
+      expectedTestSet: { id: activeTestSet.id, version: activeTestSet.version },
     };
-  }
-  return buildRunPayload({ ...state, testSetName: "" });
-}
-
-export function buildRunPayload(state: WorkbenchFormState): RunPlanInput {
-  if (state.testSetName.trim()) {
-    return {
-      targetName: state.targetName || undefined,
-      baseUrl:
-        !state.targetName && state.baseUrl.trim()
-          ? state.baseUrl.trim()
-          : undefined,
-      apiKey: !state.targetName && state.apiKey ? state.apiKey : undefined,
-      testSetName: state.testSetName.trim(),
-      models: state.modelsText
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean),
-      protocols: state.protocols,
-      crossProtocolMatrix: state.crossProtocol,
-      drivers: state.selectedDrivers,
-      preset: state.preset,
-      concurrency: 3,
-      budget: {
-        maxUsd: state.maxBudgetUsd,
-      },
-    };
-  }
 
   const cursorChain = isCursorChainActive(state);
-  const hasCursorTemplates = state.templates.some(isCursorTemplate);
   const hasScenarioSuite = state.customSuites.includes("scenario");
-
   return {
-    targetName: state.targetName || undefined,
-    baseUrl:
-      !state.targetName && state.baseUrl.trim()
-        ? state.baseUrl.trim()
-        : undefined,
-    apiKey: !state.targetName && state.apiKey ? state.apiKey : undefined,
-    models: state.modelsText
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean),
+    ...connection,
+    models,
     protocols: state.protocols,
     crossProtocolMatrix: state.crossProtocol,
-    drivers:
-      hasCursorTemplates && !cursorChain && hasScenarioSuite
-        ? state.selectedDrivers.filter((d) => !isCursorDriver(d))
-        : state.selectedDrivers,
+    drivers: state.selectedDrivers,
     preset: state.preset,
     rubric: state.rubric,
     traceMode: state.traceMode,
@@ -262,7 +217,7 @@ export function buildRunPayload(state: WorkbenchFormState): RunPlanInput {
       ? parseScenarioJson(state.scenarioText)
       : undefined,
     suites: state.customSuites.length > 0 ? state.customSuites : undefined,
-    concurrency: 3,
+    concurrency: concurrency ?? DEFAULT_CONCURRENCY,
     budget: {
       maxUsd: state.maxBudgetUsd,
     },
@@ -274,7 +229,7 @@ export function buildRunPayload(state: WorkbenchFormState): RunPlanInput {
       verifyTamperedSignature: true,
     },
     longTask:
-      hasCursorTemplates && !cursorChain
+      state.customSuites.length > 0 && !state.customSuites.includes("long-task")
         ? undefined
         : {
             steps: state.steps,
@@ -331,13 +286,46 @@ function applyChainAgents(
   };
 }
 
+function updateSuites(
+  state: WorkbenchFormState,
+  customSuites: SuiteId[],
+): WorkbenchFormState {
+  const next = { ...state, customSuites };
+  if (!isCursorChainActive(state)) {
+    if (customSuites.includes("scenario")) next.crossProtocol = false;
+    return next;
+  }
+  if (!customSuites.includes("long-task")) {
+    const core = state.selectedDrivers.filter((d) => !isCursorDriver(d));
+    return {
+      ...next,
+      templates: createInitialWorkbenchState().templates,
+      selectedDrivers: core.length ? core : ["raw"],
+    };
+  }
+  if (
+    state.customSuites.includes("scenario") ===
+    customSuites.includes("scenario")
+  )
+    return next;
+  return {
+    ...next,
+    ...applyChainAgents(next, state.selectedDrivers.filter(isCursorDriver)),
+  };
+}
+
 export function workbenchReducer(
   state: WorkbenchFormState,
   action: WorkbenchAction,
 ): WorkbenchFormState {
   switch (action.type) {
     case "PATCH":
-      return { ...state, ...action.patch };
+      return {
+        ...(action.patch.customSuites
+          ? updateSuites(state, action.patch.customSuites)
+          : state),
+        ...action.patch,
+      };
 
     case "TOGGLE_PROTOCOL":
       return {
@@ -364,13 +352,10 @@ export function workbenchReducer(
     }
 
     case "TOGGLE_SUITE":
-      return {
-        ...state,
-        customSuites: toggleItem(state.customSuites, action.suite),
-      };
+      return updateSuites(state, toggleItem(state.customSuites, action.suite));
 
     case "CLEAR_CUSTOM_SUITES":
-      return { ...state, customSuites: [] };
+      return updateSuites(state, []);
 
     case "TOGGLE_STANDARD_TEMPLATE": {
       if (isCursorChainActive(state)) {
@@ -421,6 +406,8 @@ export function workbenchReducer(
     case "APPLY_SCENARIO_OPENAI": {
       const activeAgents = state.selectedDrivers.filter(isCursorDriver);
       const cursorChain = isCursorChainActive(state);
+      if (cursorChain && activeAgents.includes("claude-agent-sdk"))
+        return state;
       return {
         ...state,
         crossProtocol: false,

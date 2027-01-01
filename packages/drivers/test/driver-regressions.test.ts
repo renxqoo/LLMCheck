@@ -8,6 +8,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, spyOn, test } from "bun:test";
+import { ALPHA_LOWER, forAllAsync } from "@llmcheck/spec/testing";
 import { mergeUsage as protocolMergeUsage } from "@llmcheck/protocols";
 import {
   CodeBuddySdkDriver,
@@ -132,77 +133,76 @@ describe("@llmcheck/drivers bugfix regressions", () => {
     }
   });
 
-  test("Bug 2: PiAgentDriver.executePrompt safely handles malformed argumentsRaw in multi-turn history", async () => {
-    let capturedContext: Record<string, unknown> | undefined;
-    const driver = new PiAgentDriver(async (pkg) => {
-      if (pkg !== "@mariozechner/pi-ai") return null;
-      return {
-        complete: async (
-          _model: Record<string, unknown>,
-          context: Record<string, unknown>,
-        ) => {
-          capturedContext = context;
+  test("Bug 2: malformed Pi tool arguments never corrupt other calls in a replayed turn", async () => {
+    await forAllAsync(
+      { name: "Pi tool argument isolation", seed: 0x3102, trials: 64 },
+      async (rng) => {
+        const valid = {
+          city: rng.string(ALPHA_LOWER, 1, 12),
+          extra: rng.jsonValue(),
+        };
+        const json = JSON.stringify(valid);
+        const calls = rng.shuffle([
+          { id: "valid", raw: json, expected: valid },
+          { id: "truncated", raw: json.slice(0, -1), expected: {} },
+          {
+            id: "non-object",
+            raw: rng.pick(["null", "1", "true", "[" + json + "]"]),
+            expected: {},
+          },
+        ]);
+        const driver = new PiAgentDriver(async (pkg) => {
+          if (pkg !== "@mariozechner/pi-ai") return null;
           return {
-            content: [{ type: "text", text: "Recovered cleanly" }],
-            usage: { input: 10, output: 3, total: 13 },
+            async complete(
+              _model: unknown,
+              context: {
+                messages: {
+                  role: string;
+                  content: { type: string; id?: string; arguments?: unknown }[];
+                }[];
+              },
+            ) {
+              const assistant = context.messages.find(
+                (m) => m.role === "assistant",
+              );
+              const replayed = assistant?.content
+                .filter((block) => block.type === "toolCall")
+                .map((call) => [call.id, call.arguments]);
+              expect(replayed).toEqual(
+                calls.map(({ id, expected }) => [id, expected]),
+              );
+              return { content: [{ type: "text", text: "Recovered cleanly" }] };
+            },
           };
-        },
-      };
-    });
-
-    const res = await driver.executePrompt(makeBaseContext(), {
-      protocol: "openai-chat",
-      model: "gpt-5",
-      messages: [
-        { role: "user", content: "Run tools" },
-        {
-          role: "assistant",
-          content: "",
-          toolCalls: [
+        });
+        const res = await driver.executePrompt(makeBaseContext(), {
+          protocol: "openai-chat",
+          model: "gpt-5",
+          messages: [
+            { role: "user", content: "Run tools" },
             {
-              id: "call_bad",
-              name: "broken_tool",
-              argumentsRaw: "{broken",
-              jsonValid: false,
+              role: "assistant",
+              content: "",
+              toolCalls: calls.map(({ id, raw }) => ({
+                id,
+                name: "lookup",
+                argumentsRaw: raw,
+                jsonValid: id === "valid",
+              })),
             },
-            {
-              id: "call_ok",
-              name: "good_tool",
-              argumentsRaw: '{"city":"Tokyo"}',
-              jsonValid: true,
-            },
+            ...calls.map(({ id }) => ({
+              role: "tool" as const,
+              toolCallId: id,
+              toolName: "lookup",
+              content: id === "valid" ? '{"temp":22}' : '{"error":"bad args"}',
+            })),
           ],
-        },
-        {
-          role: "tool",
-          toolCallId: "call_bad",
-          toolName: "broken_tool",
-          content: '{"error":"bad args"}',
-        },
-        {
-          role: "tool",
-          toolCallId: "call_ok",
-          toolName: "good_tool",
-          content: '{"temp":22}',
-        },
-      ],
-    });
-
-    expect(res.ok).toBe(true);
-    expect(res.text).toBe("Recovered cleanly");
-    const messages = capturedContext?.messages as Array<{
-      role: string;
-      content: Array<{ type: string; id?: string; arguments?: unknown }>;
-    }>;
-    const assistantMsg = messages.find((m) => m.role === "assistant");
-    const badCall = assistantMsg?.content.find(
-      (b) => b.type === "toolCall" && b.id === "call_bad",
+        });
+        expect(res.ok).toBe(true);
+        expect(res.text).toBe("Recovered cleanly");
+      },
     );
-    const okCall = assistantMsg?.content.find(
-      (b) => b.type === "toolCall" && b.id === "call_ok",
-    );
-    expect(badCall?.arguments).toEqual({});
-    expect(okCall?.arguments).toEqual({ city: "Tokyo" });
   });
 
   test("Bug 3: CodeBuddySdkDriver CLI fallback injects CODEBUDDY_CONFIG_DIR and CODEBUDDY_API_KEY", async () => {
@@ -279,54 +279,72 @@ describe("@llmcheck/drivers bugfix regressions", () => {
     }
   });
 
-  test("readSdkEvents measures TTFT at first non-empty output frame rather than empty metadata", async () => {
-    async function* syntheticEvents() {
-      yield {
-        id: "chatcmpl-direct",
-        object: "chat.completion.chunk",
-        created: 1,
-        model: "gpt-5",
-        choices: [
+  test("Bug 1: SDK TTFT falls inside the first non-empty output frame, regardless of empty metadata", async () => {
+    await forAllAsync(
+      { name: "SDK first output timing", seed: 0x3101, trials: 80 },
+      async (rng) => {
+        const frame = (delta: object, finish_reason: string | null = null) => ({
+          choices: [{ index: 0, delta, finish_reason }],
+        });
+        const metadata = Array.from({ length: rng.int(1, 12) }, () =>
+          frame(
+            rng.pick([
+              {},
+              { role: "assistant" },
+              { content: null },
+              { content: "" },
+              { reasoning_content: "" },
+              { tool_calls: [] },
+            ]),
+          ),
+        );
+        const token = rng.string(ALPHA_LOWER, 1, 12);
+        const first = rng.pick([
+          undefined,
+          { content: token },
+          { reasoning: token },
+          { reasoning_content: token },
           {
-            index: 0,
-            delta: { role: "assistant", content: "" },
-            finish_reason: null,
+            tool_calls: [
+              {
+                index: 0,
+                id: "call",
+                function: { name: token, arguments: "{}" },
+              },
+            ],
           },
-        ],
-      };
-      await Bun.sleep(60);
-      yield {
-        id: "chatcmpl-direct",
-        object: "chat.completion.chunk",
-        created: 1,
-        model: "gpt-5",
-        choices: [
-          {
-            index: 0,
-            delta: { content: "Hi" },
-            finish_reason: null,
-          },
-        ],
-      };
-      yield {
-        id: "chatcmpl-direct",
-        object: "chat.completion.chunk",
-        created: 1,
-        model: "gpt-5",
-        choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
-      };
-    }
-
-    const startedAt = performance.now();
-    const res = await readSdkEvents(
-      syntheticEvents(),
-      makeBaseContext({ protocol: "openai-chat" }),
-      startedAt,
+        ]);
+        const startedAt = performance.now();
+        let before = 0;
+        let after = 0;
+        async function* events() {
+          yield* metadata;
+          if (first) {
+            before = performance.now() - startedAt;
+            yield frame(first);
+            after = performance.now() - startedAt;
+            if (!("tool_calls" in first)) yield frame({ content: "tail" });
+          }
+          yield frame(
+            {},
+            first && "tool_calls" in first ? "tool_calls" : "stop",
+          );
+        }
+        const res = await readSdkEvents(events(), makeBaseContext(), startedAt);
+        expect(res.ok).toBe(true);
+        if (first) {
+          expect(res.ttftMs).toBeGreaterThanOrEqual(before);
+          expect(res.ttftMs).toBeLessThanOrEqual(after);
+          if ("content" in first) expect(res.text).toBe(token + "tail");
+          if ("reasoning" in first || "reasoning_content" in first)
+            expect(res.thinkingText).toBe(token);
+          if ("tool_calls" in first) expect(res.toolCalls[0]?.name).toBe(token);
+        } else {
+          expect(res.ttftMs).toBeUndefined();
+          expect(res.text).toBe("");
+        }
+      },
     );
-    expect(res.ok).toBe(true);
-    expect(res.text).toBe("Hi");
-    expect(res.ttftMs).toBeDefined();
-    expect(res.ttftMs!).toBeGreaterThanOrEqual(50);
   });
 
   test("DriverRegistry.register() supports extending and overriding drivers while preserving defaults", async () => {

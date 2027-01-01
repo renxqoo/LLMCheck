@@ -4,10 +4,14 @@ import {
   callVideoGenerationAsync,
   validateVideoBytes,
 } from "@llmcheck/protocols";
+import { probeSignal } from "../helpers/raw-client.ts";
 import {
   deriveStatusFromAssertions,
   type SuiteCaseDefinition,
 } from "../types.ts";
+import { recordMediaUsage } from "./media-gen.ts";
+
+const VIDEO_ESTIMATE_USD = 0.2;
 
 export function buildVideoGenCase(
   protocol: ProtocolId,
@@ -28,7 +32,9 @@ export function buildVideoGenCase(
     driver: "raw",
     model: vidModel,
     estimatedTokens: 1000,
+    estimatedUsd: VIDEO_ESTIMATE_USD,
     run: async (ctx) => {
+      const before = ctx.getWireExchanges().length;
       const res = await callVideoGenerationAsync({
         baseUrl: ctx.proxyBaseUrl,
         apiKey: ctx.apiKey,
@@ -38,9 +44,9 @@ export function buildVideoGenCase(
         prompt: "Minimalist studio animation of a rotating metallic sphere",
         pollIntervalMs: ctx.plan.multimodal?.pollIntervalMs ?? 250,
         pollTimeoutMs: ctx.plan.multimodal?.pollTimeoutMs ?? 30_000,
-        signal: ctx.signal,
+        signal: probeSignal(ctx),
       });
-      ctx.recordUsage?.(vidModel, { estimatedCostUsd: 0.2 });
+      recordMediaUsage(ctx, before, res, VIDEO_ESTIMATE_USD);
       const check = res.bytes ? await validateVideoBytes(res.bytes) : undefined;
       const assertions: AssertionResult[] = [
         {
@@ -113,7 +119,7 @@ export function buildAudioRealtimeCase(
         protocol: ctx.protocol,
         authScheme: ctx.authScheme,
         model: rtModel,
-        timeoutMs: 8000,
+        timeoutMs: ctx.timeoutMs ?? 8000,
         signal: ctx.signal,
       });
       const assertions: AssertionResult[] = [

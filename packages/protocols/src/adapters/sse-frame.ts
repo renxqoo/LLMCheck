@@ -1,11 +1,6 @@
+import { isProtocolError } from "@llmcheck/spec";
+import { asRecord } from "./helpers.ts";
 import { parseJsonObject } from "../json.ts";
-
-const failureEvents = new Set([
-  "error",
-  "response.error",
-  "response.cancelled",
-  "response.canceled",
-]);
 
 export function readSseFrame(
   frame: { event?: string; data: string; isComment: boolean },
@@ -14,17 +9,13 @@ export function readSseFrame(
   if (frame.isComment) return {};
   const text = frame.data.trim();
   const payload = text && text !== "[DONE]" ? parseJsonObject(text) : null;
-  if (
-    failureEvents.has(frame.event ?? "") ||
-    (typeof payload?.type === "string" && failureEvents.has(payload.type)) ||
-    payload?.error ||
-    (frame.event === "response.failed" &&
-      (!payload || (payload.type && payload.type !== "response.failed")))
-  ) {
-    violations.push("Received an error event in SSE stream");
-    return {
-      error: payload?.error || payload || { message: text || "SSE error" },
-    };
-  }
-  return { payload };
+  if (!isProtocolError(payload, frame.event)) return { payload };
+  violations.push("Received an error event in SSE stream");
+  // Keep the payload so adapters can still collect billed usage on failure.
+  return {
+    payload,
+    error: asRecord(payload?.response)?.error ||
+      payload?.error ||
+      payload || { message: text || "SSE error" },
+  };
 }

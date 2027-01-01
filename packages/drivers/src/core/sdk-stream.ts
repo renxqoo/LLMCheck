@@ -1,7 +1,7 @@
-import type { ProtocolId } from "@llmcheck/spec";
 import {
   asRecord,
   getProtocolAdapter,
+  streamFailure,
   type NormalizedResponse,
 } from "@llmcheck/protocols";
 import type { DriverExecutionContext } from "../types.ts";
@@ -58,7 +58,7 @@ export async function readSdkEvents(
   if (
     ctx.signal.aborted ||
     !frames.length ||
-    !result.streamValidation?.hasEndMarker ||
+    streamFailure(result) ||
     (!result.rawFinishReason &&
       !result.text &&
       !result.toolCalls.length &&
@@ -72,35 +72,4 @@ export async function readSdkEvents(
     };
   }
   return result;
-}
-
-export function sdkErrorResponse(
-  protocol: ProtocolId,
-  err: unknown,
-  totalMs: number,
-  aborted = false,
-): NormalizedResponse {
-  const status =
-    typeof err === "object" &&
-    err !== null &&
-    "status" in err &&
-    typeof (err as { status: unknown }).status === "number"
-      ? (err as { status: number }).status
-      : aborted
-        ? 499
-        : 500;
-  const message = err instanceof Error ? err.message : String(err);
-  return {
-    protocol,
-    statusCode: status,
-    ok: false,
-    text: "",
-    toolCalls: [],
-    usage: {},
-    errorBody: { message },
-    rawBodyText: message,
-    headers: {},
-    totalMs,
-    aborted,
-  };
 }

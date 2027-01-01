@@ -9,6 +9,7 @@ import {
   SseStreamInspector,
   WireAuditProxy,
   buildRedactedCurl,
+  extractCompactUsageJson,
   isPrivateIpAddress,
   joinGeminiUrl,
   joinRelayUrl,
@@ -568,4 +569,114 @@ describe("@llmcheck/wire-proxy property & invariant tests", () => {
       proxy.unregisterRoute(route.routeId);
     });
   });
+});
+
+test("failure evidence survives preview truncation, compact frame eviction and arbitrary byte boundaries", async () => {
+  const { responsePreview } = await import("../src/exchange-builder.ts");
+  const enc = new TextEncoder();
+  forAll({ seed: 0x310, trials: 36 }, (rng, i) => {
+    const failed = i % 2 === 0;
+    const payload = {
+      text: 'quoted {"error":"not a failure"}' + "x".repeat(17000),
+      usage: { prompt_tokens: 20 },
+      ...(failed
+        ? rng.pick([
+            { error: { message: "down" } },
+            { status: "failed" },
+            { type: "error" },
+          ])
+        : { error: null }),
+    };
+    const preview = responsePreview(
+      enc.encode(JSON.stringify(payload)),
+      [],
+      "compact",
+    );
+    expect(preview.truncated).toBe(true);
+    expect(Boolean(preview.hasProtocolError)).toBe(failed);
+    const inspector = new SseStreamInspector({
+      startedAtMs: 0,
+      maxStoredFrames: 1,
+    });
+    const terminal = failed
+      ? rng.pick([
+          "event: error\ndata: overloaded",
+          'data: {"type":"response.failed"}',
+          'data: {"error":{"message":"failed"}}',
+          'data: {"type":"response.completed","response":{"status":"cancelled"}}',
+        ])
+      : 'data: {"type":"response.completed","response":{"error":null}}';
+    const bytes = enc.encode(
+      ': error\n\ndata: {"text":"中🚀"}\n\n' + terminal + "\n\n",
+    );
+    for (const chunk of rng.partitionBytes(bytes)) inspector.pushChunk(chunk);
+    const result = inspector.finish();
+    expect(result.frames).toHaveLength(1);
+    expect(Boolean(result.hasProtocolError)).toBe(failed);
+  });
+});
+
+test("compacting large usage details retains tool input and thinking counts", () => {
+  forAll({ seed: 0xb11, trials: 32 }, (rng) => {
+    const counts = {
+      usageMetadata: { toolUsePromptTokenCount: rng.int(0, 10000) },
+      usage: { thinking_tokens: rng.int(0, 10000) },
+    };
+    const details = "x".repeat(rng.int(512, 4096));
+    const raw = JSON.stringify({
+      usageMetadata: { ...counts.usageMetadata, details },
+      usage: { ...counts.usage, details },
+    });
+    expect(JSON.parse(extractCompactUsageJson(raw, 256)!)).toEqual(counts);
+  });
+});
+
+test("SSE dispatch needs data and a blank line, even at EOF or a CRLF split", () => {
+  for (const nl of ["\n", "\r", "\r\n"]) {
+    for (const tail of ["", nl, nl + nl]) {
+      const complete = tail === nl + nl;
+      const bytes = new TextEncoder().encode(
+        [
+          "id: abc",
+          "event: error",
+          "",
+          "id: ignore\0this",
+          'data: {"x":"好"}',
+          "",
+          "data: [DONE]" + tail,
+        ].join(nl),
+      );
+      for (let cut = 0; cut <= bytes.length; cut++) {
+        const inspector = new SseStreamInspector({ startedAtMs: 0 });
+        inspector.pushChunk(bytes.slice(0, cut), 5);
+        inspector.pushChunk(bytes.slice(cut), 9);
+        const { frames, stats, hasProtocolError } = inspector.finish();
+        expect(hasProtocolError).toBe(false);
+        expect(stats.hasDoneSentinel).toBe(complete);
+        expect(frames.map((f) => [f.id, f.data])).toEqual([
+          ["abc", '{"x":"好"}'],
+          ...(complete ? [["abc", "[DONE]"]] : []),
+        ]);
+      }
+    }
+  }
+});
+
+test("compact and full SSE evidence redact secrets in event names, ids and data", () => {
+  const secret = "my-private-event-key";
+  for (const uncapped of [false, true]) {
+    const inspector = new SseStreamInspector({
+      startedAtMs: 0,
+      uncapped,
+      knownSecrets: [secret],
+    });
+    inspector.pushChunk(
+      new TextEncoder().encode(
+        `id: ${secret}\nevent: ${secret}\ndata: {"a":"${secret}"}\n\n`,
+      ),
+    );
+    const { frames } = inspector.finish();
+    expect(frames).toHaveLength(1);
+    expect(JSON.stringify(frames)).not.toContain(secret);
+  }
 });

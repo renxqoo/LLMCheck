@@ -1,5 +1,10 @@
 import { expect, test } from "bun:test";
 import {
+  abortableSleep,
+  effectiveInputTokens,
+  effectiveOutputTokens,
+} from "@llmcheck/protocols";
+import {
   PiAgentDriver,
   CodeBuddySdkDriver,
   OpenAiSdkDriver,
@@ -23,6 +28,7 @@ const req = {
   messages: [{ role: "user" as const, content: "PING" }],
   temperature: 0.3,
   maxTokens: 32,
+  timeoutMs: 5_000,
 };
 
 test("Pi uses the native endpoint per protocol and rejects errors, aborts and empty output", async () => {
@@ -39,7 +45,13 @@ test("Pi uses the native endpoint per protocol and rejects errors, aborts and em
         expect(model.maxTokens).toBe(32);
         return {
           content: [{ type: "text", text: "PONG" }],
-          usage: { input: 6, output: 2, totalTokens: 8, cacheRead: 3 },
+          usage: {
+            input: 6,
+            output: 2,
+            totalTokens: 11,
+            cacheRead: 3,
+            reasoning: 1,
+          },
         };
       },
     }));
@@ -49,7 +61,10 @@ test("Pi uses the native endpoint per protocol and rejects errors, aborts and em
     );
     expect(response.ok).toBe(true);
     expect(response.usage).toMatchObject({
-      totalTokens: 8,
+      inputTokens: protocol === "gemini-generate" ? 9 : 6,
+      outputTokens: protocol === "gemini-generate" ? 1 : 2,
+      reasoningTokens: 1,
+      totalTokens: 11,
       cacheReadInputTokens: 3,
     });
   }
@@ -70,11 +85,91 @@ test("Pi uses the native endpoint per protocol and rejects errors, aborts and em
   ).toBe(false);
 });
 
+test("Pi Gemini counts cached input, tool prompts and thinking once per turn", async () => {
+  const protocol = "gemini-generate";
+  const turns = [0, 40, 100].flatMap((cacheRead) =>
+    [0, 5].flatMap((reasoning) =>
+      [0, 7].map((tool) => ({
+        cacheRead,
+        reasoning,
+        tool,
+        input: 100 - cacheRead,
+        output: 10 + reasoning,
+        totalTokens: 110 + reasoning + tool,
+      })),
+    ),
+  );
+  // The standalone Pi provider only exposes combined output. The coding
+  // agent additionally reports reasoning as a subset of that output.
+  for (const { reasoning, tool, ...usage } of turns) {
+    const driver = new PiAgentDriver(async () => ({
+      complete: async () => ({ text: "ok", usage }),
+    }));
+    const response = await driver.executePrompt(
+      { ...ctx, protocol },
+      { ...req, protocol },
+    );
+    expect(effectiveInputTokens(response.usage, protocol)).toBe(100 + tool);
+    expect(effectiveOutputTokens(response.usage, protocol)).toBe(
+      10 + reasoning,
+    );
+  }
+  let emit: (event: unknown) => void;
+  const driver = new PiAgentDriver(async () => ({
+    createAgentSession: async () => ({
+      session: {
+        subscribe(fn: typeof emit) {
+          emit = fn;
+          return () => {};
+        },
+        async prompt() {
+          for (const { tool: _, ...usage } of turns)
+            emit({ type: "turn_end", message: { usage } });
+        },
+      },
+    }),
+  }));
+  const result = await driver.executeLongTask(
+    { ...ctx, protocol },
+    {
+      template: "long-output",
+      steps: turns.length,
+      contextPressureTokens: 0,
+      thinkingEnabled: true,
+      thinkingEffort: "low",
+      thinkingBudgetTokens: 1024,
+      stepTimeoutMs: 5000,
+    },
+  );
+  for (const [i, { cacheRead, reasoning, tool }] of turns.entries()) {
+    const usage = result.steps[i]!.usage;
+    expect(usage).toMatchObject({
+      inputTokens: 100,
+      cacheReadInputTokens: cacheRead,
+      outputTokens: 10,
+      reasoningTokens: reasoning,
+    });
+    expect(effectiveInputTokens(usage, protocol)).toBe(100 + tool);
+    expect(effectiveOutputTokens(usage, protocol)).toBe(10 + reasoning);
+  }
+  expect(result.totalUsage).toMatchObject({
+    inputTokens: 1200,
+    outputTokens: 120,
+    reasoningTokens: 30,
+    toolInputTokens: 42,
+    totalTokens: 1392,
+  });
+});
+
 test("CodeBuddy uses the SDK query interface, isolated config and one terminal result", async () => {
-  expect(
-    (await new CodeBuddySdkDriver(async () => ({})).checkAvailability())
-      .available,
-  ).toBe(false);
+  const unavailable = new CodeBuddySdkDriver(async (pkg) => {
+    expect(pkg).toBe("@tencent-ai/agent-sdk");
+    return {};
+  });
+  expect((await unavailable.checkAvailability()).available).toBe(false);
+  await expect(unavailable.executePrompt(ctx, req)).rejects.toMatchObject({
+    code: "DRIVER_UNAVAILABLE",
+  });
   const driver = new CodeBuddySdkDriver(async (pkg) =>
     pkg === "@tencent-ai/agent-sdk"
       ? {
@@ -113,6 +208,14 @@ test("CodeBuddy uses the SDK query interface, isolated config and one terminal r
     },
   }));
   await expect(bad.executePrompt(ctx, req)).rejects.toThrow("failed");
+  const truncated = new CodeBuddySdkDriver(async () => ({
+    async *query() {
+      yield { type: "assistant", message: { text: "partial" } };
+    },
+  }));
+  await expect(truncated.executePrompt(ctx, req)).rejects.toThrow(
+    "without a result",
+  );
 });
 
 test("Responses recovers only a rejected previous ID with an explicit full transcript", async () => {
@@ -180,6 +283,50 @@ test("Responses recovers only a rejected previous ID with an explicit full trans
     expect(result.usage.totalTokens).toBe(10);
   } finally {
     server.stop(true);
+  }
+});
+
+test("Responses history recovery shares the original request deadline", async () => {
+  let calls = 0;
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      calls++;
+      // Either attempt fits the deadline on its own, but both cannot.
+      await abortableSleep(150, request.signal);
+      if (calls === 1) {
+        return Response.json(
+          {
+            error: { code: "previous_response_not_found", message: "expired" },
+          },
+          { status: 400 },
+        );
+      }
+      return Response.json({ id: "resp_new", status: "completed", output: [] });
+    },
+  });
+  try {
+    const protocol = "openai-responses";
+    const result = await new OpenAiSdkDriver().executePrompt(
+      { ...ctx, protocol, proxyBaseUrl: server.url.origin },
+      {
+        ...req,
+        protocol,
+        previousResponseId: "resp_expired",
+        previousResponseHistory: [{ role: "user", content: "earlier" }],
+        timeoutMs: 240,
+      },
+    );
+    expect(calls).toBe(2);
+    expect(result).toMatchObject({
+      ok: false,
+      aborted: true,
+      statusCode: 499,
+      errorBody: { message: "Request timeout" },
+    });
+  } finally {
+    await server.stop(true);
   }
 });
 

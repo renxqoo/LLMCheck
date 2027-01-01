@@ -2,8 +2,16 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { RunPlanInputSchema } from "@llmcheck/spec";
-import { RelayAuditEngine, exportRunReport } from "../src/index.ts";
+import {
+  CaseResultSchema,
+  RunPlanInputSchema,
+  RunRequestSchema,
+} from "@llmcheck/spec";
+import {
+  RelayAuditEngine,
+  exportRunReport,
+  compatibilityTables,
+} from "../src/index.ts";
 
 async function fixture(fn: (engine: RelayAuditEngine) => Promise<void>) {
   const dir = mkdtempSync(join(tmpdir(), "rp-matrix-"));
@@ -466,6 +474,9 @@ test("stream scenario timing excludes initial heartbeat and retains measurable d
       const c = engine.getRun(h.runId)!.cases[0]!;
       expect(c.status).toBe("passed");
       expect(c.ttftMs).toBeGreaterThanOrEqual(25);
+      for (const wire of engine.getWireExchanges(h.runId)) {
+        expect(wire.timings.ttftMs).toBeGreaterThanOrEqual(25);
+      }
       expect(c.waterfall?.decodeTps).toBeGreaterThan(0);
     });
   } finally {
@@ -520,6 +531,186 @@ test("Messages plans accept short adaptive limits and reject manual thinking ove
         RunPlanInputSchema.safeParse({ ...plan, models: ["claude-opus-4-6"] })
           .success,
       ).toBe(false);
+    });
+  } finally {
+    await server.stop(true);
+  }
+});
+
+test("SDK compatibility checks each Chat terminal marker and rejects filtered answers", async () => {
+  const failures: Record<string, string[]> = {
+    ok: [],
+    "delayed-eof": [],
+    "bad-text": ["sdk_stream_ok"],
+    "bad-tool": ["sdk_stream_tools_ok"],
+    filtered: [
+      "sdk_stream_ok",
+      "sdk_stream_tools_ok",
+      "sdk_structured_output_ok",
+    ],
+  };
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      const { model, tools, stream } = (await req.json()) as {
+        model: string;
+        tools?: unknown[];
+        stream: boolean;
+      };
+      // Even a plausible partial answer cannot satisfy a task after refusal.
+      const refusal = model === "filtered" ? "不能执行" : null;
+      if (!stream) {
+        const content = JSON.stringify({
+          status: "ok",
+          score: 99,
+          tags: ["probe"],
+        });
+        return Response.json({
+          choices: [
+            {
+              message: { role: "assistant", content, refusal },
+              finish_reason: "stop",
+            },
+          ],
+        });
+      }
+      const tool = {
+        index: 0,
+        id: "call-1",
+        type: "function",
+        function: { name: "get_weather", arguments: '{"city":"Tokyo"}' },
+      };
+      const delta = tools
+        ? { tool_calls: [tool] }
+        : { content: "中转接口流式测试通过🚀" };
+      const choice = {
+        index: 0,
+        delta: { ...delta, refusal },
+        finish_reason: tools ? "tool_calls" : "stop",
+      };
+      const missing = model === (tools ? "bad-tool" : "bad-text");
+      const text =
+        "data: " +
+        JSON.stringify({ choices: [choice] }) +
+        "\n\n" +
+        (missing ? "" : "data: [DONE]\n\n");
+      const body =
+        model === "delayed-eof"
+          ? new ReadableStream({
+              start(controller) {
+                controller.enqueue(new TextEncoder().encode(text));
+              },
+            })
+          : text;
+      return new Response(body, {
+        headers: { "content-type": "text/event-stream" },
+      });
+    },
+  });
+  try {
+    await fixture(async (engine) => {
+      const run = await engine.startRun(
+        RunRequestSchema.parse({
+          baseUrl: server.url.origin,
+          apiKey: "fixture",
+          models: Object.keys(failures),
+          protocols: ["openai-chat"],
+          drivers: ["openai-sdk"],
+          testSet: {
+            probes: [
+              { id: "sdk", suite: "protocol", includeCases: [".sdk_deep"] },
+            ],
+          },
+        }),
+      );
+      await run.done;
+      const { cases } = engine.getRun(run.runId)!;
+      expect(cases).toHaveLength(Object.keys(failures).length);
+      for (const c of cases) {
+        const failed = c.assertions.filter((a) => !a.passed);
+        expect(failed.map((a) => a.id)).toEqual(failures[c.model]!);
+        for (const failure of failed)
+          expect(failure.message).toContain(
+            c.model === "filtered" ? "refused" : "[DONE]",
+          );
+        expect(c.status).toBe(failures[c.model]!.length ? "failed" : "passed");
+      }
+    });
+  } finally {
+    await server.stop(true);
+  }
+});
+
+test("an explicit refusal fails answer checks without reporting fake-alive or a broken stream", async () => {
+  const refusal = "不能执行";
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      const { stream } = (await req.json()) as { stream: boolean };
+      const chat = new URL(req.url).pathname.endsWith("/chat/completions");
+      const response = {
+        status: "completed",
+        output: [{ type: "message", content: [{ type: "refusal", refusal }] }],
+      };
+      const choice = {
+        finish_reason: "stop",
+        [stream ? "delta" : "message"]: { refusal },
+      };
+      if (!stream)
+        return Response.json(chat ? { choices: [choice] } : response);
+      const events = chat
+        ? [{ choices: [choice] }, "[DONE]"]
+        : [
+            { type: "response.created" },
+            { type: "response.refusal.delta", delta: refusal },
+            { type: "response.completed", response },
+          ];
+      return new Response(
+        events
+          .map(
+            (e) =>
+              "data: " +
+              (typeof e === "string" ? e : JSON.stringify(e)) +
+              "\n\n",
+          )
+          .join(""),
+        { headers: { "content-type": "text/event-stream" } },
+      );
+    },
+  });
+  try {
+    await fixture(async (engine) => {
+      const handle = await engine.startRun(
+        RunRequestSchema.parse({
+          baseUrl: server.url.origin,
+          apiKey: "fixture",
+          models: ["example"],
+          protocols: ["openai-chat", "openai-responses"],
+          drivers: ["openai-sdk"],
+          testSet: {
+            cases: [{ id: "answer", prompt: "Say OK", streams: [true, false] }],
+            probes: [
+              {
+                id: "p",
+                suite: "protocol",
+                includeCases: [".basic", ".streaming"],
+              },
+            ],
+          },
+        }),
+      );
+      await handle.done;
+      const { cases } = engine.getRun(handle.runId)!;
+      expect(cases).toHaveLength(8);
+      for (const c of cases) {
+        expect(c.status).toBe("failed");
+        expect(c.diagnostics).toEqual([]);
+        expect(
+          c.assertions.some((a) => !a.passed && a.message.includes("refused")),
+        ).toBe(true);
+      }
     });
   } finally {
     await server.stop(true);
@@ -582,5 +773,31 @@ test("usage reconciliation fails when a plausible terminal Gemini total hides an
     });
   } finally {
     await server.stop(true);
+  }
+});
+
+test("compatibility rows use the recorded scenario axes even when variant names look like reasoning modes", () => {
+  for (const name of ["disabled", "t0", "mt100", "enabled", "a~b"]) {
+    for (const stream of [false, true]) {
+      const mode = stream ? "stream" : "json";
+      const row = CaseResultSchema.parse({
+        id: "example",
+        runId: "r",
+        seq: 1,
+        suiteId: "scenario",
+        caseId: `scenario.openai-chat.raw.a~b.${mode}.${name}@model`,
+        title: "Case",
+        protocol: "openai-chat",
+        driver: "raw",
+        model: "m",
+        status: "passed",
+        durationMs: 1,
+        createdAt: "2027-01-01",
+        metrics: { caseBaseId: "a.b", stream, thinkingMode: "default" },
+      });
+      expect(compatibilityTables([row], ["openai-chat"])[0]?.rows[0]?.[0]).toBe(
+        `a.b · raw · ${mode} · default`,
+      );
+    }
   }
 });

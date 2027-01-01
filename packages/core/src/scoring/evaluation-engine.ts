@@ -1,6 +1,6 @@
 import {
   computeLatencyDistribution,
-  effectiveInputTokens,
+  summarizeCache,
 } from "@llmcheck/protocols";
 import type {
   CaseResult,
@@ -113,13 +113,6 @@ export function extractEvaluationMetrics(params: {
   const maxItls: number[] = [];
   let fakeStreamingCount = 0;
 
-  let totalInput = 0;
-  let totalCacheRead = 0;
-  let verifiedCacheRead = 0;
-  let totalCacheCreate = 0;
-  let hasFakeCacheAnomaly = false;
-  let hasUsageAudit = false;
-  const cacheSpeedups: number[] = [];
   const inputDrifts: number[] = [];
   const outputDrifts: number[] = [];
 
@@ -156,28 +149,6 @@ export function extractEvaluationMetrics(params: {
     if (typeof itl === "number") maxItls.push(itl);
     if (c.waterfall?.fakeStreamingDetected) fakeStreamingCount++;
 
-    const fakeCache = Boolean(
-      c.usageAudit?.anomalies?.some((a) => /fake|fabricated.*cache/i.test(a)),
-    );
-    if (c.usageAudit) hasUsageAudit = true;
-    if (fakeCache) hasFakeCacheAnomaly = true;
-    if (c.usage) {
-      totalInput += effectiveInputTokens(c.usage, c.protocol);
-      const cacheRead = Math.max(0, c.usage.cacheReadInputTokens ?? 0);
-      totalCacheRead += cacheRead;
-      if (!fakeCache) {
-        verifiedCacheRead += cacheRead;
-      }
-      totalCacheCreate += Math.max(0, c.usage.cacheCreationInputTokens ?? 0);
-    }
-    if (
-      !fakeCache &&
-      c.usageAudit?.cacheReadObserved !== false &&
-      typeof c.usageAudit?.cacheSpeedupRatio === "number" &&
-      c.usageAudit.cacheSpeedupRatio > 0
-    ) {
-      cacheSpeedups.push(c.usageAudit.cacheSpeedupRatio);
-    }
     if (typeof c.usageAudit?.inputDeltaRatio === "number") {
       inputDrifts.push(Math.abs(c.usageAudit.inputDeltaRatio));
     }
@@ -209,27 +180,7 @@ export function extractEvaluationMetrics(params: {
   const isGlobal = !hasActiveScope(scope);
   const econ = isGlobal ? params.summaryMetrics?.economics : undefined;
 
-  const verifiedHitRatePct =
-    verifiedCacheRead > 0 && totalInput > 0
-      ? Math.min(100, Math.round((verifiedCacheRead / totalInput) * 1000) / 10)
-      : 0;
-  const cacheHitRatePct =
-    totalInput > 0
-      ? verifiedHitRatePct
-      : isGlobal
-        ? econ?.cacheHitRatePct
-        : undefined;
-  const cacheSpeedupRatio =
-    mean(cacheSpeedups) ??
-    (isGlobal && verifiedCacheRead > 0 && !hasFakeCacheAnomaly && !hasUsageAudit
-      ? econ?.cacheSpeedupRatio
-      : undefined);
-  const cacheSavingsPct =
-    totalInput > 0
-      ? Math.min(90, Math.round(verifiedHitRatePct * 0.9 * 10) / 10)
-      : isGlobal
-        ? econ?.cacheSavingsPct
-        : undefined;
+  const cache = summarizeCache(scopedCases, econ?.totalInputTokens);
 
   const hasNonFingerprintScopeFilter = Boolean(
     (scope?.suite && scope.suite !== "fingerprint") ||
@@ -299,21 +250,11 @@ export function extractEvaluationMetrics(params: {
     set("stream.fakeStreamingCount", fakeStreamingCount);
   }
 
-  set("cache.hitRatePct", cacheHitRatePct);
-  set(
-    "cache.readTokens",
-    totalInput > 0
-      ? totalCacheRead
-      : isGlobal
-        ? econ?.totalCacheReadTokens
-        : undefined,
-  );
-  set(
-    "cache.creationTokens",
-    totalCacheCreate > 0 ? totalCacheCreate : undefined,
-  );
-  set("cache.speedupRatio", cacheSpeedupRatio);
-  set("cache.savingsPct", cacheSavingsPct);
+  set("cache.hitRatePct", cache.hitRatePct);
+  set("cache.readTokens", cache.input > 0 ? cache.read : undefined);
+  set("cache.creationTokens", cache.created || undefined);
+  set("cache.speedupRatio", cache.speedupRatio);
+  set("cache.savingsPct", cache.savingsPct);
 
   if (scopedCases.length > 0) {
     set("cases.total", scopedCases.length);

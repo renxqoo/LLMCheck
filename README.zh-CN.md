@@ -17,7 +17,7 @@
 - **三层执行驱动**：
   - 严格 Raw HTTP / SSE / WebSocket 驱动
   - 官方核心 SDK：`openai`、`@anthropic-ai/sdk`、`@google/genai`
-  - 可选 Coding Agent SDK（懒加载 + 隔离临时沙盒）：Pi（`@earendil-works/pi-coding-agent` / `@mariozechner/pi-ai`）、Claude Agent SDK（`@anthropic-ai/claude-agent-sdk`）、OpenAI Codex SDK（`@openai/codex-sdk`）、CodeBuddy/WorkBuddy（`@tencent-ai/agent-sdk` 及兼容旧版 `@tencent-ai/codebuddy-code`）。
+  - 可选 Coding Agent SDK（懒加载 + 隔离临时沙盒）：Pi（`@earendil-works/pi-coding-agent` / `@mariozechner/pi-ai`）、Claude Agent SDK（`@anthropic-ai/claude-agent-sdk`）、OpenAI Codex SDK（`@openai/codex-sdk`）、CodeBuddy/WorkBuddy（`@tencent-ai/agent-sdk`）。
 - **多层模型真实性取证**：
   - 加密推理签名存在性检查 + **1 字节篡改签名重放反证**（`thinking.signature`、`thoughtSignature`、`encrypted_content`）
   - 精确 Tokenizer 对账与 OLS 线性计费回归审计（识别注水计费与隐藏系统提示词）
@@ -92,6 +92,22 @@ bun run start
 ```
 
 打开 `http://127.0.0.1:4318` 即可使用工作台、渠道验收对比、模型真实性检测器、运行与取证详情、定时监控热力图、目标管理及测试标准目录。
+
+在「在线模型目录」中勾选多个模型，也可以用逗号分隔输入 ID。全选只影响当前筛选结果。快速验真按模型分别发起请求，最多同时检测 3 个，可逐项查看结果或重试。首页体检、工作台和深度取证各自将所选模型放在同一次运行中，共享该次预算。
+
+巡检为每个模型创建独立任务。官方校准最多同时运行 3 个任务，全部提交前请保持页面打开。指纹录入会更新同一个参考库，按模型依次执行。
+
+编辑渠道时，密钥留空会保留原值。更换地址需要新密钥，且会清空原请求头和查询参数。若其他页面已修改该渠道，请重新打开后核对配置。
+
+快捷复测沿用原计划快照与同一版本的已保存渠道。有失败或出错用例时，仅复测这些用例。执行记录不完整、临时连接、脱敏后需补充配置或使用独立 AI 评审渠道的任务，请从工作台发起。自定义测试集每个用例最多 24 个变体，完整计划最多 1000 项。
+
+远程检测库同步使用当前共享库格式，停止读取旧远程清单和 synced-bank JSON 或 gzip 文件。本地自定义录入仍可使用。详见[审查记录、反例与验证边界](docs/invariants.md)。
+
+### 运行请求与校准
+
+调用 `engine.plan` 和 `engine.startRun` 时直接传请求对象，或通过 `RunRequestSchema.parse` 预校验。`RunPlanInputSchema` 只用于独立计划或已解析的快照。使用已保存或内联测试集时，未指定的字段沿用测试集默认值。例如 `budget: { maxUsd: 1 }` 会保留超时与令牌上限。需要更改超时时，请显式填写 `timeoutMs`。同一请求不能同时指定内联定义和已保存的测试集。
+
+渠道验收完成预估后会再次检查所选渠道和测试集的版本。收到 HTTP 409 后请刷新并重新选择。实时校准调用 `POST /api/fingerprints/calibrations` 创建任务，再订阅 `GET /api/fingerprints/calibrations/:id/events`。重连会返回最新快照。旧的 `POST /api/fingerprints/calibrate/stream` 已移除，同步请求仍可使用 `POST /api/fingerprints/calibrate`。
 
 ### Docker 自托管部署
 

@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { RelayAuditEngine, SqliteStore } from "@llmcheck/core";
-import { FaultyRelayMockServer } from "@llmcheck/core/testing";
+import { FaultyRelayMockServer } from "@llmcheck/test-fixtures";
 import { createLLMCheckServer } from "../src/app.ts";
 
 describe("@llmcheck/server exact numerical & end-to-end verification", () => {

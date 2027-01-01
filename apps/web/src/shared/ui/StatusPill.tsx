@@ -1,3 +1,6 @@
+import type { RunSummary } from "@llmcheck/spec";
+import { formatStatus, useI18n } from "../i18n/index.tsx";
+import { runOutcomeTone } from "../utils/runStatus.ts";
 import React from "react";
 
 export type StatusTone = "ok" | "warn" | "err" | "neutral";
@@ -66,4 +69,19 @@ export function StatusPill({
       <span>{label}</span>
     </span>
   );
+}
+
+export function RunOutcomePill({ run }: { run: RunSummary }) {
+  const { locale, t } = useI18n();
+  const label =
+    run.status !== "completed"
+      ? formatStatus(run.status, locale)
+      : !run.gatePassed
+        ? t("门禁未通过", "Gate failed")
+        : run.evaluation
+          ? `${run.evaluation.verdictLabel} · ${run.evaluation.customScore}`
+          : run.scorecard.grade === "N/A"
+            ? t("未评分", "Unscored")
+            : `${run.scorecard.grade} · ${run.scorecard.overall}`;
+  return <StatusPill label={label} tone={runOutcomeTone(run)} mono />;
 }

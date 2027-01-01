@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { RunPlanInputSchema } from "@llmcheck/spec";
 import { RelayAuditEngine } from "../src/index.ts";
-import { FaultyRelayMockServer } from "../src/testing/faulty-relay-mock.ts";
+import { FaultyRelayMockServer } from "@llmcheck/test-fixtures";
 
 describe("@llmcheck/core protocol & API gap coverage", () => {
   let mock: FaultyRelayMockServer;

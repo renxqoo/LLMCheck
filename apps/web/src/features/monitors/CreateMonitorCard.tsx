@@ -8,6 +8,7 @@ import {
 } from "@llmcheck/spec";
 import { api } from "../../api/index.ts";
 import { formatProtocolLabel, useI18n } from "../../shared/i18n/index.tsx";
+import { useConcurrency } from "../../shared/ui/ConcurrencyField.tsx";
 import {
   Icons,
   isAutoDiscoverableUrl,
@@ -15,7 +16,13 @@ import {
   resolveSelectedTargetName,
   TargetEndpointFields,
 } from "../../shared/ui/index.ts";
+import { parseCsvModels } from "../../shared/utils/collections.ts";
 import { toErrorMessage } from "../../shared/utils/errors.ts";
+import {
+  createMonitors,
+  planMonitors,
+  type MonitorTask,
+} from "./monitorBatch.ts";
 import { localizeTemplateMeta } from "../testsets/testSetHelpers.ts";
 
 const TARGET_NAME_PATTERN = /^[a-zA-Z0-9._-]+$/;
@@ -73,7 +80,7 @@ export interface CreateMonitorCardProps {
   targets: TargetSummary[];
   testSets?: TestSetSummary[];
   existingMonitorNames?: readonly string[];
-  onCreated: (message?: string) => Promise<void>;
+  onCreated: (message: string, partial?: boolean) => Promise<void>;
   onTargetsChanged?: () => Promise<void>;
   onNavigateTargets?: () => void;
   onError: (message: string | null) => void;
@@ -93,7 +100,8 @@ export function CreateMonitorCard({
   const [targetName, setTargetName] = useState(targets[0]?.name ?? "");
   const [baseUrl, setBaseUrl] = useState("");
   const [apiKey, setApiKey] = useState("");
-  const [model, setModel] = useState("claude-opus-4-6");
+  const [modelsText, setModelsText] = useState("");
+  const [pending, setPending] = useState<MonitorTask[] | null>(null);
   const [protocol, setProtocol] = useState<ProtocolId>("openai-chat");
   const [mode, setMode] = useState<MonitorMode>("availability");
   const [testSetName, setTestSetName] = useState("");
@@ -101,21 +109,27 @@ export function CreateMonitorCard({
   const [intervalSec, setIntervalSec] = useState(300);
   const [submitting, setSubmitting] = useState(false);
 
+  const models = parseCsvModels(modelsText);
+  function updateModels(value: string) {
+    setModelsText(value);
+    setPending(null);
+  }
+
   const effectiveTargetName = resolveSelectedTargetName(targetName, targets);
-  const effectiveTestSetName =
-    testSetName && testSets.some((ts) => ts.name === testSetName)
-      ? testSetName
-      : "";
+  const testSet = testSets.find((ts) => ts.name === testSetName);
+  const { concurrency, field, override } = useConcurrency({
+    scope: "cases",
+    disabled: submitting,
+    defaultValue: testSet?.defaultConcurrency,
+  });
   const hasEndpoint =
     Boolean(effectiveTargetName) ||
     (Boolean(baseUrl.trim()) && Boolean(apiKey.trim()));
-  const canSubmit =
-    Boolean(name.trim()) && Boolean(model.trim()) && hasEndpoint;
+  const canSubmit = Boolean(name.trim()) && models.length > 0 && hasEndpoint;
 
   const handleCreate = async () => {
     onError(null);
     const trimmedName = name.trim();
-    const trimmedModel = model.trim();
     const trimmedUrl = baseUrl.trim();
     const trimmedKey = apiKey.trim();
 
@@ -132,16 +146,19 @@ export function CreateMonitorCard({
       );
       return;
     }
-    if (existingMonitorNames.includes(trimmedName)) {
+    const tasks = pending ?? planMonitors(trimmedName, models);
+    const taken = new Set(existingMonitorNames);
+    const conflict = tasks.find((task) => taken.has(task.name));
+    if (conflict) {
       onError(
         t(
-          `巡检名称「${trimmedName}」已存在，请更换名称。`,
-          `Monitor "${trimmedName}" already exists; choose a different name.`,
+          `巡检名称「${conflict.name}」已存在，请更换名称。`,
+          `Monitor "${conflict.name}" already exists. Choose a different name.`,
         ),
       );
       return;
     }
-    if (!trimmedModel) {
+    if (!models.length) {
       onError(t("请填写或选择模型 ID。", "Model ID is required."));
       return;
     }
@@ -208,43 +225,72 @@ export function CreateMonitorCard({
           baseUrl: trimmedUrl,
           apiKeyRef: trimmedKey,
           protocols: [protocol],
-          defaultModel: trimmedModel,
+          defaultModel: models.length === 1 ? models[0] : undefined,
         });
         resolvedTargetName = saved.name;
         autoSavedTargetName = saved.name;
-        await onTargetsChanged?.();
-        if (onTargetsChanged) {
-          setTargetName(saved.name);
-        }
         setBaseUrl("");
         setApiKey("");
+        await onTargetsChanged?.();
+        setTargetName(saved.name);
       }
 
-      await api.addMonitor({
-        name: trimmedName,
-        targetName: resolvedTargetName,
-        model: trimmedModel,
-        protocol,
-        mode,
-        intervalSec,
-        preset: "smoke",
-        ...(effectiveTestSetName ? { testSetName: effectiveTestSetName } : {}),
-        enabled: true,
-        webhooks: [],
-        consecutiveFailureThreshold: 2,
-        driftAlertThreshold,
-      });
-      setName("");
-      const successMsg = autoSavedTargetName
+      const failed = await createMonitors(
+        tasks,
+        {
+          targetName: resolvedTargetName,
+          protocol,
+          mode,
+          intervalSec,
+          preset: "smoke",
+          testSetName: testSet?.name,
+          concurrency: override,
+          enabled: true,
+          webhooks: [],
+          consecutiveFailureThreshold: 2,
+          driftAlertThreshold,
+        },
+        api.addMonitor,
+        concurrency,
+      );
+      const savedTarget = autoSavedTargetName
         ? t(
-            `已使用 AES-256-GCM 加密保存目标「${autoSavedTargetName}」，并创建巡检任务「${trimmedName}」。`,
-            `Saved encrypted target "${autoSavedTargetName}" and created monitor "${trimmedName}".`,
+            `已保存渠道「${autoSavedTargetName}」。`,
+            `Saved target "${autoSavedTargetName}". `,
           )
-        : t(
-            `已创建巡检任务「${trimmedName}」。`,
-            `Created monitor "${trimmedName}".`,
-          );
-      await onCreated(successMsg);
+        : "";
+      if (failed.length) {
+        const first = failed[0]!;
+        const count = tasks.length - failed.length;
+        const detail = `${first.model} · ${first.error}`;
+        const message =
+          savedTarget +
+          (tasks.length === 1
+            ? detail
+            : t(
+                `成功创建 ${count} 项巡检，${failed.length} 项失败。表单保留了失败的模型，可以重试。${detail}`,
+                `Created ${count} monitors. ${failed.length} failed and remain selected for retry. ${detail}`,
+              ));
+        setPending(failed);
+        setModelsText(failed.map((task) => task.model).join(", "));
+        if (failed.length === 1) setName(first.name);
+        if (count > 0) await onCreated(message, true);
+        else onError(message);
+        return;
+      }
+      const successMsg =
+        tasks.length === 1
+          ? t(
+              `已创建巡检任务「${trimmedName}」。`,
+              `Created monitor "${trimmedName}".`,
+            )
+          : t(
+              `已为 ${tasks.length} 个模型分别创建巡检任务。`,
+              `Created ${tasks.length} model monitors.`,
+            );
+      setName("");
+      setPending(null);
+      await onCreated(savedTarget + successMsg);
     } catch (err) {
       onError(toErrorMessage(err));
     } finally {
@@ -253,7 +299,7 @@ export function CreateMonitorCard({
   };
 
   return (
-    <section className="card">
+    <fieldset className="card m-0" disabled={submitting}>
       <div className="card-head">
         <div>
           <h2 className="card-title">
@@ -297,11 +343,16 @@ export function CreateMonitorCard({
         )}
         rightSlot={
           <label className="field">
-            {t("巡检名称", "Monitor Name")}
+            {models.length > 1
+              ? t("巡检名称前缀", "Monitor Name Prefix")
+              : t("巡检名称", "Monitor Name")}
             <input
               type="text"
               value={name}
-              onChange={(e) => setName(e.target.value)}
+              onChange={(e) => {
+                setName(e.target.value);
+                setPending(null);
+              }}
               placeholder="prod-opus-sla"
             />
           </label>
@@ -319,12 +370,13 @@ export function CreateMonitorCard({
 
       <div className="field-row-3">
         <label className="field">
-          {t("模型 ID", "Model")}
+          {t("模型 ID（可多选）", "Model IDs (multi-select)")}
           <input
             type="text"
             className="mono"
-            value={model}
-            onChange={(e) => setModel(e.target.value)}
+            placeholder={t("多个模型用逗号分隔", "Comma-separated models")}
+            value={modelsText}
+            onChange={(e) => updateModels(e.target.value)}
           />
         </label>
         <label className="field">
@@ -372,7 +424,7 @@ export function CreateMonitorCard({
           <label className="field">
             {t("绑定自定义测试集（可选）", "Custom TestSet (optional)")}
             <select
-              value={effectiveTestSetName}
+              value={testSet?.name ?? ""}
               onChange={(e) => setTestSetName(e.target.value)}
             >
               <option value="">
@@ -428,11 +480,23 @@ export function CreateMonitorCard({
         baseUrl={!effectiveTargetName ? baseUrl : ""}
         apiKey={!effectiveTargetName ? apiKey : ""}
         protocol={protocol}
-        mode="single"
-        compact
-        selectedModels={model.trim() ? [model.trim()] : []}
-        onSelectSingle={setModel}
+        disabled={submitting}
+        selectedModels={models}
+        onChange={(selected) => updateModels(selected.join(", "))}
       />
+
+      {field}
+      <p className="field-hint mb-md">
+        {models.length > 1 &&
+          t(
+            `按模型创建 ${models.length} 项独立巡检，最多同时创建 ${Math.min(models.length, concurrency)} 项。`,
+            `Create ${models.length} independent monitors, up to ${Math.min(models.length, concurrency)} at once. `,
+          )}
+        {t(
+          `每项巡检每 ${intervalSec} 秒执行一次，最多并行 ${concurrency} 个用例。`,
+          `Each monitor runs every ${intervalSec} seconds with up to ${concurrency} concurrent cases.`,
+        )}
+      </p>
 
       <div className="btn-row">
         <button
@@ -444,7 +508,12 @@ export function CreateMonitorCard({
           <span>
             {submitting
               ? t("创建中…", "Creating…")
-              : t("创建巡检任务", "Create Monitor")}
+              : models.length > 1
+                ? t(
+                    `创建 ${models.length} 项巡检`,
+                    `Create ${models.length} Monitors`,
+                  )
+                : t("创建巡检任务", "Create Monitor")}
           </span>
           {!submitting && <Icons.ArrowRight size={14} />}
         </button>
@@ -461,6 +530,6 @@ export function CreateMonitorCard({
           </span>
         )}
       </div>
-    </section>
+    </fieldset>
   );
 }

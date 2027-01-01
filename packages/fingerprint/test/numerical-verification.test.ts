@@ -221,6 +221,47 @@ describe("@llmcheck/fingerprint exact numerical verification", () => {
     expect(sprtCont.decision).toBe("continue");
   });
 
+  test("CUSUM uses the raw threshold for both live and historical drift through missing observations and recovery", () => {
+    for (const baselineMean of [50, 80]) {
+      for (const baselineStd of [1, 2]) {
+        const opts = { baselineMean, baselineStd, k: 0.5, h: 4 };
+        // One downward step of (h + k) standard deviations reaches H exactly.
+        const boundary = baselineMean - 4.5 * baselineStd;
+        for (const offset of [0.00001, 0, -0.00001]) {
+          const score = boundary + offset;
+          const breached = offset <= 0;
+          const expected = computeEwmaCusum([score], opts);
+          expect(expected).toMatchObject({
+            currentlyDrifted: breached,
+            driftDetected: breached,
+            firstBreachIndex: breached ? 0 : null,
+          });
+          for (const gap of [NaN, Infinity, -Infinity]) {
+            const series = [gap, score, gap];
+            expect(computeEwmaCusum(series, opts)).toMatchObject({
+              currentEwma: expected.currentEwma,
+              currentCusumNeg: expected.currentCusumNeg,
+              currentlyDrifted: breached,
+              driftDetected: breached,
+              firstBreachIndex: breached ? 1 : null,
+            });
+            expect(
+              computeEwmaCusum(
+                [...series, baselineMean + 5 * baselineStd],
+                opts,
+              ),
+            ).toMatchObject({
+              currentCusumNeg: 0,
+              currentlyDrifted: false,
+              driftDetected: breached,
+              firstBreachIndex: breached ? 1 : null,
+            });
+          }
+        }
+      }
+    }
+  });
+
   test("EWMA + CUSUM change-point detector matches exact analytic recurrence and breach index", () => {
     // Baseline mu0=96, sigma=2, lambda=0.5, k=0.5 (K=1), h=4 (H=8)
     // Series: [96, 96, 96, 90, 90, 90]
@@ -351,23 +392,24 @@ describe("@llmcheck/fingerprint exact numerical verification", () => {
     expect(imported.imported).toBe(bundle.profiles.length);
     expect(freshRegistry.find("gpt-5")?.schemaVersion).toBe(2);
     expect(freshRegistry.find("gpt-5")?.source).toBe("community");
+  });
 
-    // Regression: built-in profiles are protected from untrusted bundle overwrites
+  test("importing case-variant names cannot replace any built-in profile", () => {
     const protectedReg = new FingerprintProfileRegistry();
+    const bundle = protectedReg.exportBundle();
+    const replacements = bundle.profiles.map((profile) => ({
+      ...profile,
+      modelId: profile.modelId.toUpperCase(),
+      family: "spoofed",
+      source: "calibrated-official",
+      version: "9.9.9",
+      supportsCryptoSignature: false,
+      singleTokenCells: { num_1_100_en: { "1": 1 } },
+    }));
     const hijackAttempt = protectedReg.importBundle({
-      bundleVersion: "2.0.0",
-      exportedAt: new Date().toISOString(),
+      ...bundle,
       profiles: [
-        {
-          modelId: "GPT-5",
-          family: "spoofed",
-          aliases: [],
-          source: "calibrated-official",
-          version: "9.9.9",
-          supportsCryptoSignature: false,
-          singleTokenCells: { num_1_100_en: { "1": 1 } },
-          updatedAt: new Date().toISOString(),
-        },
+        ...replacements,
         {
           modelId: "Custom-Lab-Model",
           family: "custom",
@@ -380,42 +422,79 @@ describe("@llmcheck/fingerprint exact numerical verification", () => {
         },
       ],
     });
-    expect(hijackAttempt.skippedBuiltins).toEqual(["GPT-5"]);
+    expect(hijackAttempt.skippedBuiltins).toEqual(
+      replacements.map((profile) => profile.modelId),
+    );
+    for (const profile of bundle.profiles) {
+      expect(protectedReg.find(profile.modelId)).toEqual(profile);
+    }
     expect(hijackAttempt.imported).toBe(1);
     expect(protectedReg.find("gpt-5")?.supportsCryptoSignature).toBe(true);
     expect(protectedReg.find("custom-lab-model")?.source).toBe("community");
+  });
 
-    // Regression: prototype property token ("constructor") never produces NaN in blind-test
-    const protoAnalysis = analyzeBlindTestResponses(
-      {
-        claimedModel: "gpt-5",
-        rawResponse:
-          "[P1] 73\n[P2] constructor\n[P3] toString\n[P4] Q\n[P5] 1. Tip\n```python\ndef f(x: int) -> int:\n return x\n```\n[P6] 9\n[P7] 速率限制示例 60。\n[P8] Please share details?",
-      },
-      protectedReg,
-    );
-    expect(Number.isFinite(protoAnalysis.confidence)).toBe(true);
-    for (const c of protoAnalysis.topCandidates) {
-      expect(Number.isFinite(c.similarity)).toBe(true);
-      expect(Number.isFinite(c.jsdDistance)).toBe(true);
-      expect(Number.isFinite(c.posteriorProbability ?? 0)).toBe(true);
+  test("blind-test probabilities remain finite for tokens named after object properties", () => {
+    const registry = new FingerprintProfileRegistry();
+    for (const token of [
+      "constructor",
+      "__proto__",
+      "toString",
+      "valueOf",
+      "hasOwnProperty",
+    ]) {
+      const protoAnalysis = analyzeBlindTestResponses(
+        {
+          claimedModel: "gpt-5",
+          rawResponse:
+            "[P1] 73\n[P2] " +
+            token +
+            "\n[P3] toString\n[P4] Q\n[P5] 1. Tip\n```python\ndef f(x: int) -> int:\n return x\n```\n[P6] 9\n[P7] 速率限制示例 60。\n[P8] Please share details?",
+        },
+        registry,
+      );
+      expect(protoAnalysis.matchedCount).toBe(8);
+      expect(protoAnalysis.topCandidates.length).toBeGreaterThan(0);
+      expect(Number.isFinite(protoAnalysis.confidence)).toBe(true);
+      for (const c of protoAnalysis.topCandidates) {
+        expect(Number.isFinite(c.similarity)).toBe(true);
+        expect(Number.isFinite(c.jsdDistance)).toBe(true);
+        expect(Number.isFinite(c.posteriorProbability ?? 0)).toBe(true);
+      }
+    }
+  });
+
+  test("invalid smoothing parameters and log probabilities preserve the valid distribution", () => {
+    const sample = { a: 5 };
+    const ref = { b: 1 };
+    const score = smoothedJsd(sample, ref);
+    expect(score).toBeGreaterThan(0.5);
+    for (const alpha of [NaN, Infinity, -Infinity]) {
+      expect(smoothedJsd(sample, ref, alpha)).toBe(score);
+    }
+    for (const eps of [0, -1, 1e-20]) {
+      const kl = symmetricKlDivergence(sample, ref, eps);
+      expect(Number.isFinite(kl)).toBe(true);
+      expect(kl).toBeGreaterThan(10);
+      expect(symmetricKlDivergence({}, {}, eps)).toBe(0);
     }
 
-    // Regression: stats.ts sanitizes NaN alpha, zero epsilon, positive logprobs, and CUSUM NaN + recovery
-    expect(smoothedJsd({ a: 5 }, { b: 1 }, Number.NaN)).toBeGreaterThan(0.5);
-    expect(symmetricKlDivergence({ a: 1 }, { b: 1 }, 0)).toBeGreaterThan(10);
-    expect(symmetricKlDivergence({}, {}, 0)).toBe(0);
-    const badLp = logprobsToDistribution({
-      token: "good",
-      logprob: -0.1,
-      topLogprobs: [
-        { token: "corrupt_pos", logprob: 5.0 },
-        { token: "good", logprob: -0.1 },
-      ],
-    });
-    expect(badLp.dist.corrupt_pos).toBeUndefined();
-    expect(badLp.dist.good).toBe(1);
+    const good = { token: "good", logprob: -0.1 };
+    const expected = logprobsToDistribution(good);
+    expect(expected.dist.good).toBe(1);
+    for (const logprob of [0.01, 5, NaN, Infinity, -Infinity]) {
+      const invalid = { token: "corrupt", logprob };
+      for (const topLogprobs of [
+        [invalid, good],
+        [good, invalid],
+      ]) {
+        expect(logprobsToDistribution({ ...good, topLogprobs })).toEqual(
+          expected,
+        );
+      }
+    }
+  });
 
+  test("CUSUM recovers after multiple below-baseline scores and a missing tick", () => {
     const cusumRecover = computeEwmaCusum(
       [96, 96, 80, 80, Number.NaN, 100, 100, 100, 100, 100, 100],
       { baselineMean: 96, baselineStd: 2, lambda: 0.5, k: 0.5, h: 4 },

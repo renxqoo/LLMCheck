@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { RelayAuditEngine } from "@llmcheck/core";
-import type { ChannelReport } from "@llmcheck/spec";
+import { TestSetCreateInputSchema, type ChannelReport } from "@llmcheck/spec";
 import { createLLMCheckServer } from "../src/app.ts";
 
 async function fixture(
@@ -12,6 +12,7 @@ async function fixture(
     post: (path: string, body: unknown) => Promise<Response>,
     get: (id: string) => Promise<ChannelReport>,
     origin: string,
+    engine: RelayAuditEngine,
   ) => Promise<void>,
 ) {
   const dir = mkdtempSync(join(tmpdir(), "rp-channel-"));
@@ -44,6 +45,7 @@ async function fixture(
           await bundle.app.request("/api/channel-checks/" + id)
         ).json() as Promise<ChannelReport>,
       upstream.url.origin,
+      engine,
     );
   } finally {
     await bundle.close();
@@ -70,6 +72,183 @@ function ok() {
     usage: { prompt_tokens: 12, completion_tokens: 2 },
   });
 }
+
+const playbook = TestSetCreateInputSchema.parse({
+  name: "arithmetic",
+  title: "Arithmetic",
+  definition: {
+    defaults: { budget: { maxUsd: 0.5, maxTokens: 80, timeoutMs: 8000 } },
+    cases: [
+      { id: "answer", prompt: "47 + 19?", expectedText: "66", useTools: false },
+    ],
+  },
+});
+
+test("a model-specific invalid playbook blocks the whole batch in either model order", async () => {
+  let calls = 0;
+  await fixture(
+    () => {
+      calls++;
+      return ok();
+    },
+    async (post, _get, _origin, engine) => {
+      const set = engine.createTestSet(
+        TestSetCreateInputSchema.parse({
+          name: "reasoning",
+          title: "Reasoning",
+          definition: {
+            defaults: {
+              protocols: ["anthropic-messages"],
+              modelParams: { maxTokens: 128 },
+            },
+            cases: [
+              {
+                id: "answer",
+                useTools: false,
+                prompt: "hello",
+                thinkingModes: ["enabled"],
+              },
+            ],
+          },
+        }),
+      );
+      const base = { ...input, protocols: [], testSetName: set.name };
+      const adaptive = "claude-sonnet-5";
+      const manual = "claude-sonnet-4";
+      expect(
+        (await post("channel-checks/plan", { ...base, models: [adaptive] }))
+          .status,
+      ).toBe(200);
+      for (const models of [
+        [adaptive, manual],
+        [manual, adaptive],
+      ]) {
+        for (const path of ["channel-checks/plan", "channel-checks"]) {
+          expect((await post(path, { ...base, models })).status).toBe(400);
+          expect(engine.listRuns()).toHaveLength(0);
+          expect(calls).toBe(0);
+        }
+      }
+    },
+  );
+});
+
+test("channel previews and launches check every selected revision before sending a request", async () => {
+  let calls = 0;
+  await fixture(
+    () => {
+      calls++;
+      return ok();
+    },
+    async (post, _get, _origin, engine) => {
+      let set = engine.createTestSet(playbook);
+      const selection = () => ({
+        ...input,
+        connections: engine.listTargets().map(({ name, id, updatedAt }) => ({
+          targetName: name,
+          expectedTarget: { id, updatedAt },
+        })),
+        testSetName: set.name,
+        expectedTestSet: { id: set.id, version: set.version },
+      });
+      for (const change of ["second-channel", "replace-set", "edit-set"]) {
+        const selected = selection();
+        expect((await post("channel-checks/plan", selected)).status).toBe(200);
+        if (change === "second-channel") {
+          const other = selected.connections[1]!;
+          engine.updateTarget(other.expectedTarget.id, {
+            expectedUpdatedAt: other.expectedTarget.updatedAt,
+            defaultModel: "changed",
+          });
+          const discovery = await post("models/discover", {
+            connection: other,
+            protocol: "openai-chat",
+          });
+          expect(discovery.status).toBe(409);
+        } else if (change === "edit-set") {
+          set = engine.updateTestSet(set.id, { title: "Changed" });
+        } else {
+          engine.deleteTestSet(set.id);
+          set = engine.createTestSet(playbook);
+        }
+        for (const path of ["channel-checks/plan", "channel-checks"]) {
+          const response = await post(path, selected);
+          expect(response.status).toBe(409);
+          expect(await response.json()).toMatchObject({
+            error: { code: "RUN_CONFLICT" },
+          });
+          expect(engine.listRuns()).toHaveLength(0);
+          expect(calls).toBe(0);
+        }
+      }
+      expect((await post("channel-checks/plan", selection())).status).toBe(200);
+      expect(
+        (
+          await post("channel-checks/plan", {
+            ...selection(),
+            testSetName: undefined,
+          })
+        ).status,
+      ).toBe(400);
+    },
+  );
+});
+
+test.each([1, 2])(
+  "changing the playbook during round %i blocks all later rounds and recommendations",
+  async (round) => {
+    let calls = 0;
+    let change: () => void;
+    await fixture(
+      () => {
+        if (++calls === round) change();
+        return ok();
+      },
+      async (post, get, _origin, engine) => {
+        const set = engine.createTestSet(playbook);
+        change = () => {
+          engine.updateTestSet(set.id, { title: "New playbook" });
+        };
+        const response = await post("channel-checks", {
+          ...input,
+          connections: [{ targetName: "east" }],
+          testSetName: set.name,
+          protocols: [],
+          maxUsd: 0.2,
+        });
+        expect(response.status).toBe(202);
+        let report = (await response.json()) as ChannelReport;
+        const deadline = Date.now() + 2000;
+        while (report.status === "running" && Date.now() < deadline) {
+          await Bun.sleep(10);
+          report = await get(report.id);
+        }
+        expect(report.status).toBe("completed");
+        expect(calls).toBe(round);
+        expect(report.rankings[0]?.verdict).toBe("hold");
+        expect(report.samples.map((s) => s.state)).toEqual(
+          round === 1
+            ? ["completed", "failed", "failed"]
+            : ["completed", "completed", "failed"],
+        );
+        for (const sample of report.samples.slice(round)) {
+          expect(sample.reasonCode).toBe("RUN_CONFLICT");
+          expect(sample.runId).toBeUndefined();
+        }
+        expect(engine.listRuns()).toHaveLength(round);
+        for (const sample of report.samples.slice(0, round)) {
+          const detail = engine.getRun(sample.runId!)!;
+          expect(detail.testSetVersion).toBe(set.version);
+          expect(detail.config.budget).toEqual({
+            maxUsd: 0.2,
+            maxTokens: 80,
+            timeoutMs: 8000,
+          });
+        }
+      },
+    );
+  },
+);
 test("discovery uses target credentials without disclosing keys or following a substituted target URL", async () => {
   const observed: string[] = [];
   await fixture(
@@ -307,7 +486,14 @@ test("a changed saved channel cannot silently contribute more rounds to an in-fl
         }
         expect(calls).toEqual(["/v1/chat/completions"]);
         expect(r.rankings[0]?.verdict).toBe("hold");
-        expect(r.samples[1]?.reason).toBe("TARGET_CONFLICT");
+        for (const sample of r.samples.slice(1)) {
+          expect(sample).toMatchObject({
+            state: "failed",
+            reason: "RUN_CONFLICT",
+            reasonCode: "RUN_CONFLICT",
+          });
+          expect(sample.runId).toBeUndefined();
+        }
       } finally {
         release.resolve();
       }

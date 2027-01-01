@@ -1,3 +1,4 @@
+import { countCaseMatrixVariants } from "@llmcheck/spec";
 import React, { useEffect, useState } from "react";
 import {
   ALL_PROTOCOLS,
@@ -17,7 +18,6 @@ import { CsvInput, RuleTargetInput } from "./CsvInput.tsx";
 import {
   AI_RUBRIC_PRESETS,
   QUICK_CASE_RULE_PRESETS,
-  countCaseMatrixVariants,
   createBlankCustomCase,
   duplicateCustomCase,
   formatMetricUnitDisplay,

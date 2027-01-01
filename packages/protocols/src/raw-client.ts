@@ -30,6 +30,7 @@ export function streamFailure(
 ): string | undefined {
   const sv = response.streamValidation;
   if (
+    !response.ok ||
     !sv?.isEventStream ||
     !sv.hasEndMarker ||
     !sv.stateTransitionsValid ||
@@ -93,14 +94,12 @@ export async function executeRawProtocolRequest(
         redact: false,
       });
       const reader = response.body.getReader();
-      let firstChunkMs: number | undefined;
 
       try {
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
           const now = performance.now();
-          if (firstChunkMs === undefined) firstChunkMs = now;
           inspector.pushChunk(value, now);
         }
       } finally {
@@ -117,7 +116,6 @@ export async function executeRawProtocolRequest(
       });
       const completedAtMs = performance.now();
       const ttfbMs = Math.max(0, firstByteMs - startedAtMs);
-      const ttftMs = Math.max(0, (firstChunkMs ?? firstByteMs) - startedAtMs);
       const totalMs = Math.max(0, completedAtMs - startedAtMs);
 
       const parsedSse = adapter.parseSse({
@@ -129,7 +127,6 @@ export async function executeRawProtocolRequest(
         abortedEarly: false,
         rawBodyText: inspected.assembledText,
         headers: respHeaders,
-        ttftMs,
         totalMs,
       });
 
@@ -138,7 +135,6 @@ export async function executeRawProtocolRequest(
         parsedSse.waterfall = computeLatencyWaterfall({
           protocol: req.protocol,
           ttfbMs,
-          ttftMs,
           totalMs,
           usage: parsedSse.usage,
           frames: inspected.frames,
@@ -153,8 +149,7 @@ export async function executeRawProtocolRequest(
           outputTextLength:
             parsedSse.text.length + (parsedSse.thinkingText?.length ?? 0),
         });
-      } else {
-        parsedSse.ttftMs = undefined;
+        parsedSse.ttftMs = parsedSse.waterfall.ttftMs;
       }
       parsedSse.diagnostic = diagnoseResponseIssue({
         protocol: req.protocol,

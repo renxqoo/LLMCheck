@@ -1,9 +1,9 @@
 import {
+  isProtocolError,
   omitsSamplingTemperature,
   usesAdaptiveThinking,
   type UsageMetrics,
 } from "@llmcheck/spec";
-import { joinRelayUrl } from "@llmcheck/wire-proxy";
 import { parseJsonObject, parseToolArguments } from "../json.ts";
 import type {
   AnthropicThinkingReplayBlock,
@@ -28,12 +28,14 @@ import type {
 import {
   asRecord,
   buildAuthHeaders,
+  probeUrl,
   buildErrorResponse,
   computeCappedTokenLimit,
   computeFramingTokens,
   EMPTY_STREAM_FRAME_CLASSIFICATION,
   finalizeSseViolations,
   hasAnyUsageField,
+  isHttpSuccess,
 } from "./helpers.ts";
 import { readSseFrame } from "./sse-frame.ts";
 
@@ -53,6 +55,27 @@ function mapStopReason(raw?: string): NormalizedResponse["finishReason"] {
   }
 }
 
+function thinkingFields(blocks: AnthropicThinkingReplayBlock[]) {
+  if (!blocks.length) return {};
+  let thinkingText = "";
+  let thinkingSignature: string | undefined;
+  let redactedThinking: string | undefined;
+  for (const block of blocks) {
+    if (block.type === "redacted_thinking") {
+      redactedThinking = block.data;
+    } else {
+      thinkingText += block.thinking;
+      if (block.signature) thinkingSignature = block.signature;
+    }
+  }
+  return {
+    anthropicThinkingBlocks: blocks,
+    thinkingText: thinkingText || undefined,
+    thinkingSignature,
+    redactedThinking,
+  };
+}
+
 function serializeBlocks(msg: NormalizedMessage): unknown {
   const blocks: unknown[] = [];
 
@@ -61,12 +84,21 @@ function serializeBlocks(msg: NormalizedMessage): unknown {
     msg.anthropicThinkingBlocks &&
     msg.anthropicThinkingBlocks.length > 0
   ) {
-    for (const tb of msg.anthropicThinkingBlocks) {
+    // The flat signature represents only the last signed block. Explicit
+    // overrides of that field must leave earlier blocks intact.
+    const native = msg.anthropicThinkingBlocks;
+    const target =
+      native.findLast((b) => b.type === "thinking" && b.signature) ??
+      native.findLast((b) => b.type === "thinking");
+    for (const tb of native) {
       if (tb.type === "thinking") {
         blocks.push({
           type: "thinking",
           thinking: tb.thinking,
-          signature: msg.thinkingSignature ?? tb.signature,
+          signature:
+            tb === target
+              ? (msg.thinkingSignature ?? tb.signature)
+              : tb.signature,
         });
       } else {
         blocks.push({ type: "redacted_thinking", data: tb.data });
@@ -163,7 +195,10 @@ export function buildAnthropicMessagesRequest(
   apiKey: string,
   req: NormalizedRequest,
 ): BuiltHttpRequest {
-  const url = joinRelayUrl(baseUrl, "/v1/messages");
+  const url = probeUrl(
+    { baseUrl, apiKey, authScheme: req.authScheme },
+    "/v1/messages",
+  );
   const headers = buildAuthHeaders(apiKey, req.authScheme, "x-api-key", {
     "content-type": "application/json",
     "anthropic-version": "2023-06-01",
@@ -389,7 +424,7 @@ export function parseAnthropicMessagesJson(
     });
   }
 
-  if (statusCode >= 400 || parsed.type === "error" || parsed.error) {
+  if (!isHttpSuccess(statusCode) || isProtocolError(parsed)) {
     return buildErrorResponse({
       protocol: "anthropic-messages",
       statusCode,
@@ -402,13 +437,10 @@ export function parseAnthropicMessagesJson(
 
   const content = Array.isArray(parsed.content) ? parsed.content : [];
   const textParts: string[] = [];
-  const thinkingParts: string[] = [];
   const toolCalls: NormalizedToolCall[] = [];
   const serverToolUses: NormalizedServerToolUse[] = [];
   const citations: NormalizedCitation[] = [];
   const anthropicThinkingBlocks: AnthropicThinkingReplayBlock[] = [];
-  let thinkingSignature: string | undefined;
-  let redactedThinking: string | undefined;
 
   for (const rawBlock of content) {
     const block = asRecord(rawBlock);
@@ -434,20 +466,15 @@ export function parseAnthropicMessagesJson(
         name: typeof block.name === "string" ? block.name : undefined,
       });
     } else if (block.type === "thinking") {
-      const thinkStr = typeof block.thinking === "string" ? block.thinking : "";
-      const sigStr = typeof block.signature === "string" ? block.signature : "";
-      if (thinkStr) thinkingParts.push(thinkStr);
-      if (sigStr.length > 0) thinkingSignature = sigStr;
       anthropicThinkingBlocks.push({
         type: "thinking",
-        thinking: thinkStr,
-        signature: sigStr,
+        thinking: typeof block.thinking === "string" ? block.thinking : "",
+        signature: typeof block.signature === "string" ? block.signature : "",
       });
     } else if (
       block.type === "redacted_thinking" &&
       typeof block.data === "string"
     ) {
-      redactedThinking = block.data;
       anthropicThinkingBlocks.push({
         type: "redacted_thinking",
         data: block.data,
@@ -475,10 +502,7 @@ export function parseAnthropicMessagesJson(
     responseId: typeof parsed.id === "string" ? parsed.id : undefined,
     echoedModel: typeof parsed.model === "string" ? parsed.model : undefined,
     text: textParts.join(""),
-    thinkingText: thinkingParts.length > 0 ? thinkingParts.join("") : undefined,
-    thinkingSignature,
-    redactedThinking,
-    ...(anthropicThinkingBlocks.length > 0 ? { anthropicThinkingBlocks } : {}),
+    ...thinkingFields(anthropicThinkingBlocks),
     toolCalls,
     ...(serverToolUses.length > 0 ? { serverToolUses } : {}),
     ...(citations.length > 0 ? { citations } : {}),
@@ -509,8 +533,6 @@ export function parseAnthropicMessagesSse(params: {
   let rawStop: string | undefined;
   let usage: UsageMetrics = {};
   const textParts: string[] = [];
-  const thinkingParts: string[] = [];
-  const signatureParts: string[] = [];
   const serverToolUses: NormalizedServerToolUse[] = [];
   const citations: NormalizedCitation[] = [];
   const anthropicThinkingBlocks: AnthropicThinkingReplayBlock[] = [];
@@ -518,8 +540,9 @@ export function parseAnthropicMessagesSse(params: {
     number,
     { thinking: string; signature: string }
   >();
-  let redactedThinking: string | undefined;
   const openBlocks = new Set<number>();
+  const seenBlocks = new Set<number>();
+  let sawMessageDelta = false;
   const serverToolIndices = new Set<number>();
   const toolAcc = new Map<
     number,
@@ -537,12 +560,17 @@ export function parseAnthropicMessagesSse(params: {
     const type =
       typeof payload.type === "string" ? payload.type : (frame.event ?? "");
     if (type === "ping") continue;
-    if (sawMessageStop && type !== "ping") {
+    if (sawMessageStop) {
       violations.push(
         `Unexpected Anthropic SSE event "${type}" received after message_stop`,
       );
+      continue;
+    }
+    if (!sawMessageStart && type !== "message_start") {
+      violations.push("Received data before message_start");
     }
     if (type === "message_start") {
+      if (sawMessageStart) violations.push("Duplicate message_start");
       sawMessageStart = true;
       const msg = asRecord(payload.message);
       if (msg) {
@@ -554,11 +582,23 @@ export function parseAnthropicMessagesSse(params: {
         }
       }
     } else if (type === "content_block_start") {
-      const idx =
-        typeof payload.index === "number" ? payload.index : openBlocks.size;
+      const idx = payload.index;
+      if (
+        typeof idx !== "number" ||
+        !Number.isSafeInteger(idx) ||
+        idx < 0 ||
+        seenBlocks.has(idx) ||
+        sawMessageDelta
+      ) {
+        violations.push("Invalid, duplicate or late content_block_start");
+        continue;
+      }
+      seenBlocks.add(idx);
       openBlocks.add(idx);
       const block = asRecord(payload.content_block);
-      if (block?.type === "tool_use") {
+      if (block?.type === "text" && typeof block.text === "string") {
+        textParts.push(block.text);
+      } else if (block?.type === "tool_use") {
         toolAcc.set(idx, {
           id: typeof block.id === "string" ? block.id : `toolu_${idx}`,
           missingCallId: typeof block.id !== "string" || !block.id,
@@ -573,22 +613,28 @@ export function parseAnthropicMessagesSse(params: {
           name: typeof block.name === "string" ? block.name : undefined,
         });
       } else if (block?.type === "thinking") {
-        activeThinkingByIndex.set(idx, {
+        const current: AnthropicThinkingReplayBlock = {
+          type: "thinking",
           thinking: typeof block.thinking === "string" ? block.thinking : "",
           signature: typeof block.signature === "string" ? block.signature : "",
-        });
+        };
+        anthropicThinkingBlocks.push(current);
+        activeThinkingByIndex.set(idx, current);
       } else if (
         block?.type === "redacted_thinking" &&
         typeof block.data === "string"
       ) {
-        redactedThinking = block.data;
         anthropicThinkingBlocks.push({
           type: "redacted_thinking",
           data: block.data,
         });
       }
     } else if (type === "content_block_delta") {
-      const idx = typeof payload.index === "number" ? payload.index : 0;
+      const idx = payload.index;
+      if (typeof idx !== "number" || !openBlocks.has(idx)) {
+        violations.push("Received content_block_delta for unopened block");
+        continue;
+      }
       const delta = asRecord(payload.delta);
       if (!delta) continue;
       if (delta.type === "text_delta" && typeof delta.text === "string") {
@@ -597,14 +643,12 @@ export function parseAnthropicMessagesSse(params: {
         delta.type === "thinking_delta" &&
         typeof delta.thinking === "string"
       ) {
-        thinkingParts.push(delta.thinking);
         const cur = activeThinkingByIndex.get(idx);
         if (cur) cur.thinking += delta.thinking;
       } else if (
         delta.type === "signature_delta" &&
         typeof delta.signature === "string"
       ) {
-        signatureParts.push(delta.signature);
         const cur = activeThinkingByIndex.get(idx);
         if (cur) cur.signature += delta.signature;
       } else if (delta.type === "citations_delta") {
@@ -634,15 +678,7 @@ export function parseAnthropicMessagesSse(params: {
       }
     } else if (type === "content_block_stop") {
       const idx = typeof payload.index === "number" ? payload.index : -1;
-      const doneThinking = activeThinkingByIndex.get(idx);
-      if (doneThinking) {
-        anthropicThinkingBlocks.push({
-          type: "thinking",
-          thinking: doneThinking.thinking,
-          signature: doneThinking.signature,
-        });
-        activeThinkingByIndex.delete(idx);
-      }
+      activeThinkingByIndex.delete(idx);
       serverToolIndices.delete(idx);
       if (!openBlocks.has(idx)) {
         violations.push(
@@ -652,6 +688,9 @@ export function parseAnthropicMessagesSse(params: {
         openBlocks.delete(idx);
       }
     } else if (type === "message_delta") {
+      if (openBlocks.size)
+        violations.push("Received message_delta before content_block_stop");
+      sawMessageDelta = true;
       const delta = asRecord(payload.delta);
       if (typeof delta?.stop_reason === "string") rawStop = delta.stop_reason;
       const usageRec = asRecord(payload.usage);
@@ -732,15 +771,11 @@ export function parseAnthropicMessagesSse(params: {
   return {
     protocol: "anthropic-messages",
     statusCode: params.statusCode,
-    ok: params.statusCode < 400 && !embeddedError,
+    ok: isHttpSuccess(params.statusCode) && !embeddedError,
     responseId,
     echoedModel,
     text: textParts.join(""),
-    thinkingText: thinkingParts.length > 0 ? thinkingParts.join("") : undefined,
-    thinkingSignature:
-      signatureParts.length > 0 ? signatureParts.join("") : undefined,
-    redactedThinking,
-    ...(anthropicThinkingBlocks.length > 0 ? { anthropicThinkingBlocks } : {}),
+    ...thinkingFields(anthropicThinkingBlocks),
     toolCalls,
     ...(serverToolUses.length > 0 ? { serverToolUses } : {}),
     ...(citations.length > 0 ? { citations } : {}),

@@ -150,6 +150,7 @@ export async function runAdaptiveSequenceProbes(
     }
   };
 
+  const runSequence = async () => {
   await runProbe(0);
   await runProbe(1);
 
@@ -167,13 +168,20 @@ export async function runAdaptiveSequenceProbes(
     analysis = scoreOutputs(outputs);
   }
 
-  const abilityQuickCheck = await abilityPromise;
+    return analysis;
+  };
+
+  // Cancellation can reject both branches in the same turn. Observe them
+  // together and keep the model slot until both branches have settled.
+  const [sequence, ability] = await Promise.allSettled([runSequence(), abilityPromise]);
+  if (sequence.status==="rejected") throw sequence.reason;
+  if (ability.status==="rejected") throw ability.reason;
   return {
     protocol: seqProtocol,
     challenge,
     outputs,
     probeErrors,
-    analysis,
-    abilityQuickCheck,
+    analysis: sequence.value,
+    abilityQuickCheck: ability.value,
   };
 }

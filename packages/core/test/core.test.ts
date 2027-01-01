@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { RunPlanInputSchema, TestSetCreateInputSchema } from "@llmcheck/spec";
+import { RunRequestSchema, TestSetCreateInputSchema } from "@llmcheck/spec";
 import {
   RelayAuditEngine,
   SqliteStore,
@@ -12,7 +12,7 @@ import {
   formatReportJunitXml,
   formatReportMarkdown,
 } from "../src/index.ts";
-import { FaultyRelayMockServer } from "../src/testing/faulty-relay-mock.ts";
+import { FaultyRelayMockServer } from "@llmcheck/test-fixtures";
 
 describe("@llmcheck/core full-matrix audit & fault detection", () => {
   let mock: FaultyRelayMockServer;
@@ -1042,6 +1042,9 @@ test("executeSingleCase enriches missing cache usage and backfills per-step Code
       outputTokens: 98,
       cacheReadInputTokens: 8093 + 8834,
     });
+    // Independent metadata-only replies never combine to a streaming decode window.
+    expect(result.ttftMs).toBeUndefined();
+    expect(result.waterfall?.decodeTps).toBeUndefined();
     const steps = result.metrics.steps as Array<{
       stepIndex: number;
       usage?: {
@@ -1289,7 +1292,7 @@ test("BudgetGuard allows unbounded tokens when maxTokens is omitted while enforc
   try {
     // 2a. Explicit timeoutMs still fires and records errorMessage
     const timedOutHandle = await engine.startRun(
-      RunPlanInputSchema.parse({
+      RunRequestSchema.parse({
         baseUrl: `http://127.0.0.1:${server.port}`,
         apiKey: "sk-test",
         models: ["gpt-5"],
@@ -1321,7 +1324,7 @@ test("BudgetGuard allows unbounded tokens when maxTokens is omitted while enforc
     expect(coreHtml).toContain("Run timed out after 40ms");
     expect(coreHtml).toContain("Termination Reason");
 
-    // 2a-bis. Programmatic explicit budget { maxUsd: 1.0 } overrides a TestSet's default budget
+    // 2a-bis. A budget patch inherits the other limits. An explicit deadline replaces the saved one.
     const ts = engine.createTestSet(
       TestSetCreateInputSchema.parse({
         name: "budget-override-ts",
@@ -1350,23 +1353,26 @@ test("BudgetGuard allows unbounded tokens when maxTokens is omitted while enforc
         },
       }),
     );
-    const overrideHandle = await engine.startRun(
-      RunPlanInputSchema.parse({
+    for (const timeoutMs of [undefined, 500]) {
+      const overrideHandle = await engine.startRun({
         baseUrl: `http://127.0.0.1:${server.port}`,
         apiKey: "sk-test",
         models: ["gpt-5"],
         testSetName: ts.name,
         headers: { "x-test-delay-ms": "80" },
-        budget: { maxUsd: 1.0 },
-      }),
-    );
-    const overrideSummary = await overrideHandle.done;
-    expect(overrideSummary.status).toBe("completed");
-    expect(overrideSummary.budgetLimitUsd).toBe(1.0);
+        budget: { maxUsd: 1, timeoutMs },
+      });
+      const overrideSummary = await overrideHandle.done;
+      expect(overrideSummary.status).toBe(timeoutMs ? "completed" : "failed");
+      expect(overrideSummary.errorMessage).toBe(
+        timeoutMs ? undefined : "Run timed out after 40ms",
+      );
+      expect(overrideSummary.budgetLimitUsd).toBe(1);
+    }
 
     // 2b. Omitting timeoutMs completes without auto-timeout, and manual cancelRun works cleanly
     const uncappedHandle = await engine.startRun(
-      RunPlanInputSchema.parse({
+      RunRequestSchema.parse({
         baseUrl: `http://127.0.0.1:${server.port}`,
         apiKey: "sk-test",
         models: ["gpt-5"],
@@ -1392,7 +1398,7 @@ test("BudgetGuard allows unbounded tokens when maxTokens is omitted while enforc
     expect(uncappedSummary.errorMessage).toBeUndefined();
 
     const cancelHandle = await engine.startRun(
-      RunPlanInputSchema.parse({
+      RunRequestSchema.parse({
         baseUrl: `http://127.0.0.1:${server.port}`,
         apiKey: "sk-test",
         models: ["gpt-5"],
@@ -1533,7 +1539,7 @@ test("prompt_cache probe sends sticky prompt_cache_key with 400 fallback, omits 
     // 1. Zero cache hit: sticky prompt_cache_key sent on all 3 turns, NO bogus cacheSpeedupRatio,
     // waterfall aligns with faster turn 3 rather than slow turn 2, and speedup rule warns instead of passing.
     const zeroHandle = await engine.startRun(
-      RunPlanInputSchema.parse({
+      RunRequestSchema.parse({
         baseUrl: `http://127.0.0.1:${server.port}`,
         apiKey: "sk-test",
         models: ["gpt-6.3-astra"],
@@ -1567,7 +1573,7 @@ test("prompt_cache probe sends sticky prompt_cache_key with 400 fallback, omits 
     mode = "reject_key";
 
     const fallbackHandle = await engine.startRun(
-      RunPlanInputSchema.parse({
+      RunRequestSchema.parse({
         baseUrl: `http://127.0.0.1:${server.port}`,
         apiKey: "sk-test",
         models: ["gpt-6.3-astra"],
@@ -1708,7 +1714,7 @@ test("prompt_cache injects unique session nonce, catches fabricated Turn-1 cache
     );
 
     const handle = await engine.startRun(
-      RunPlanInputSchema.parse({
+      RunRequestSchema.parse({
         baseUrl: `http://127.0.0.1:${server.port}`,
         apiKey: "sk-test",
         models: ["fake-turn1", "fake-turn1-err", "genuine", "nocache"],
@@ -1816,7 +1822,7 @@ test("prompt_cache injects unique session nonce, catches fabricated Turn-1 cache
       }),
     );
     const fakeOnlyHandle = await engine.startRun(
-      RunPlanInputSchema.parse({
+      RunRequestSchema.parse({
         baseUrl: `http://127.0.0.1:${server.port}`,
         apiKey: "sk-test",
         models: ["fake-turn1"],
@@ -1880,7 +1886,7 @@ test("prompt_cache injects unique session nonce, catches fabricated Turn-1 cache
       }),
     );
     const obsWarnHandle = await engine.startRun(
-      RunPlanInputSchema.parse({
+      RunRequestSchema.parse({
         baseUrl: `http://127.0.0.1:${server.port}`,
         apiKey: "sk-test",
         models: ["genuine"],
@@ -1981,7 +1987,7 @@ test("TestSet caseTimeoutMs propagates to built-in streaming probe and classifie
 
     const started = performance.now();
     const handle = await engine.startRun(
-      RunPlanInputSchema.parse({
+      RunRequestSchema.parse({
         baseUrl: `http://127.0.0.1:${server.port}`,
         apiKey: "sk-test",
         models: ["slow-thinker"],
@@ -2095,7 +2101,7 @@ test("multi-request prompt_cache Turn-2 mid-stream timeout diagnoses Turn-2 wire
     );
 
     const handle = await engine.startRun(
-      RunPlanInputSchema.parse({
+      RunRequestSchema.parse({
         baseUrl: `http://127.0.0.1:${server.port}`,
         apiKey: "sk-test",
         models: ["multi-timeout"],

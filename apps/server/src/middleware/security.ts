@@ -48,7 +48,7 @@ export function createCorsMiddleware(
   return cors({
     origin: (origin) =>
       isAllowedOrigin(origin, extraOrigins) ? origin : undefined,
-    allowMethods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allowMethods: ["GET", ...STATE_CHANGING_METHODS, "OPTIONS"],
     allowHeaders: [
       "Content-Type",
       "Authorization",

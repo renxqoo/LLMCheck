@@ -11,6 +11,8 @@
     "directory": "apps/web"
   },
   "dependencies": {
+    "@llmcheck/fingerprint": "workspace:*",
+    "@llmcheck/protocols": "workspace:*",
     "@llmcheck/spec": "workspace:*",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"

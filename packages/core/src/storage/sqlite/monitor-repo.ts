@@ -103,7 +103,7 @@ export class SqliteMonitorRepository implements MonitorRepository {
       const now = new Date().toISOString();
       this.db
         .query(
-          `INSERT INTO monitors (id, name, target_id, target_name, model, protocol, mode, interval_sec, preset, test_set_id, test_set_name, enabled, webhooks_json, consecutive_failure_threshold, drift_alert_threshold, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO monitors (id, name, target_id, target_name, model, protocol, mode, interval_sec, concurrency, preset, test_set_id, test_set_name, enabled, webhooks_json, consecutive_failure_threshold, drift_alert_threshold, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           id,
@@ -114,6 +114,7 @@ export class SqliteMonitorRepository implements MonitorRepository {
           input.protocol,
           input.mode ?? "availability",
           input.intervalSec,
+          input.concurrency ?? null,
           input.preset,
           input.testSetId ?? null,
           input.testSetName ?? null,
@@ -357,6 +358,9 @@ export class SqliteMonitorRepository implements MonitorRepository {
         ? "full-blood-drift"
         : "availability") as MonitorRecord["mode"],
       intervalSec: Number(row.interval_sec),
+      ...(row.concurrency != null
+        ? { concurrency: Number(row.concurrency) }
+        : {}),
       preset: row.preset as MonitorRecord["preset"],
       ...(row.test_set_id ? { testSetId: String(row.test_set_id) } : {}),
       ...(row.test_set_name ? { testSetName: String(row.test_set_name) } : {}),

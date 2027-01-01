@@ -1,4 +1,5 @@
 import { defineTool, type AnyLocalTool } from "@renxqoo/toolkit";
+import { z } from "zod";
 import {
   DetectorCheckInputSchema,
   DetectorEnrollInputSchema,
@@ -11,12 +12,12 @@ import {
 import type { RelayAuditEngine } from "../engine.ts";
 import type { CreateToolkitOptions } from "./shared.ts";
 
-const detectorCheckToolInputSchema = DetectorCheckInputSchema.omit({
-  targetName: true,
-  claimedModel: true,
-}).extend({
-  target: DetectorCheckInputSchema.shape.targetName,
-  model: DetectorCheckInputSchema.shape.claimedModel,
+const { targetName, claimedModel, ...checkFields } =
+  DetectorCheckInputSchema.shape;
+const detectorCheckToolInputSchema = z.object({
+  ...checkFields,
+  target: targetName,
+  model: claimedModel,
   sequenceProtocol: SequenceChallengeProtocolSchema.default("adaptive128-v2"),
 });
 
@@ -84,15 +85,9 @@ export function createDetectorTools(
     input: detectorCheckToolInputSchema,
     run: async (ctx, input) => {
       const normalized = DetectorCheckInputSchema.parse({
+        ...input,
         targetName: input.target,
-        baseUrl: input.baseUrl,
-        apiKey: input.apiKey,
-        protocol: input.protocol,
         claimedModel: input.model,
-        sequenceProtocol: input.sequenceProtocol,
-        mode: input.mode,
-        includeAbilityQuickCheck: input.includeAbilityQuickCheck,
-        seed: input.seed,
       });
       return {
         data: await engine.runDetectorCheck(normalized, {

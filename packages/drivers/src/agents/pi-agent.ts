@@ -100,6 +100,29 @@ export function piModel(
   };
 }
 
+function piUsage(raw: unknown, protocol: ProtocolId): UsageMetrics {
+  const usage = extractEventUsage(raw);
+  if (protocol !== "gemini-generate") return usage;
+
+  // Pi excludes cache reads from input and includes thoughts in output.
+  // Only the coding agent exposes the reasoning subset separately.
+  const { inputTokens, outputTokens, reasoningTokens, totalTokens } = usage;
+  if (inputTokens !== undefined)
+    usage.inputTokens = inputTokens + (usage.cacheReadInputTokens ?? 0);
+  if (outputTokens !== undefined && reasoningTokens !== undefined)
+    usage.outputTokens = Math.max(0, outputTokens - reasoningTokens);
+
+  // Both Pi providers omit Gemini's toolUsePromptTokenCount but retain it
+  // in totalTokenCount. Use the combined output here, before splitting it.
+  if (usage.inputTokens !== undefined && outputTokens !== undefined) {
+    const accounted = usage.inputTokens + outputTokens;
+    if (totalTokens !== undefined && totalTokens > accounted)
+      usage.toolInputTokens = totalTokens - accounted;
+    if (!totalTokens) usage.totalTokens = accounted;
+  }
+  return usage;
+}
+
 /**
  * Pi Coding Agent Driver (@earendil-works/pi-coding-agent & @mariozechner/pi-ai)
  */
@@ -255,7 +278,6 @@ export class PiAgentDriver implements ExecutionDriver {
       result.stopReason !== "error" &&
       !result.errorMessage &&
       !!(text.trim() || toolCalls.length);
-    const usage = (result.usage ?? {}) as Record<string, number>;
     return {
       protocol: ctx.protocol,
       statusCode: ok ? 200 : aborted ? 499 : 502,
@@ -269,13 +291,7 @@ export class PiAgentDriver implements ExecutionDriver {
           : result.stopReason === "length"
             ? "length"
             : "stop",
-      usage: {
-        ...extractEventUsage(usage),
-        totalTokens: usage.totalTokens ?? usage.total,
-        cacheReadInputTokens: usage.cacheRead ?? usage.cache_read_input_tokens,
-        cacheCreationInputTokens:
-          usage.cacheWrite ?? usage.cache_creation_input_tokens,
-      },
+      usage: piUsage(result.usage, ctx.protocol),
       errorBody: ok
         ? undefined
         : {
@@ -405,7 +421,7 @@ export class PiAgentDriver implements ExecutionDriver {
           hadThinkingTrace = true;
         }
         if (ev.type === "turn_end" || ev.type === "tool_execution_end") {
-          const evUsage = extractEventUsage(m?.usage ?? ev.usage);
+          const evUsage = piUsage(m?.usage ?? ev.usage, ctx.protocol);
           totalUsage = sumUsage(totalUsage, evUsage);
           const idx = stepCounter++;
           const summary =

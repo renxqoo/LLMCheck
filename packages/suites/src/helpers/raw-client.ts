@@ -35,6 +35,16 @@ export interface UsageTracker {
   usage(): UsageMetrics;
 }
 
+/** Non-chat endpoints receive the same per-request deadline as sendRaw. */
+export function probeSignal(
+  ctx: Pick<SuiteExecutionContext, "signal" | "timeoutMs">,
+  timeoutMs = ctx.timeoutMs,
+): AbortSignal {
+  return timeoutMs === undefined
+    ? ctx.signal
+    : AbortSignal.any([ctx.signal, AbortSignal.timeout(timeoutMs)]);
+}
+
 /**
  * Sends a normalized raw protocol request using `ctx` defaults (`proxyBaseUrl`,
  * `apiKey`, `protocol`, `model`, `authScheme`, `signal`) and records usage once.

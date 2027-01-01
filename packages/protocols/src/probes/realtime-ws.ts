@@ -1,6 +1,5 @@
 import type { AuthScheme, ProtocolId } from "@llmcheck/spec";
-import { joinRelayUrl } from "@llmcheck/wire-proxy";
-import { asRecord, buildAuthHeaders } from "../adapters/helpers.ts";
+import { asRecord, buildAuthHeaders, probeUrl } from "../adapters/helpers.ts";
 import { createTestWavBytes } from "../fixtures/media-fixtures.ts";
 import { parseJsonObject } from "../json.ts";
 
@@ -176,12 +175,9 @@ function toWebSocketUrl(httpUrl: string): string {
 export function runGeminiLiveSession(
   params: RealtimeProbeParams,
 ): Promise<RealtimeProbeResult> {
-  const httpUrl = joinRelayUrl(
-    params.baseUrl,
+  const httpUrl = probeUrl(
+    params,
     "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
-    params.authScheme === "query-key"
-      ? `?key=${encodeURIComponent(params.apiKey)}`
-      : "",
   );
   const headers = buildAuthHeaders(
     params.apiKey,
@@ -236,8 +232,8 @@ export function runGeminiLiveSession(
 export function runOpenAiRealtimeSession(
   params: RealtimeProbeParams,
 ): Promise<RealtimeProbeResult> {
-  const httpUrl = joinRelayUrl(
-    params.baseUrl,
+  const httpUrl = probeUrl(
+    params,
     "/v1/realtime",
     `?model=${encodeURIComponent(params.model)}`,
   );

@@ -9,7 +9,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { RelayAuditEngine } from "@llmcheck/core";
-import { FaultyRelayMockServer } from "@llmcheck/core/testing";
+import { FaultyRelayMockServer } from "@llmcheck/test-fixtures";
 import { LLMCheckError, type MonitorRecord } from "@llmcheck/spec";
 import { createLLMCheckServer } from "../src/app.ts";
 import { MonitorScheduler } from "../src/scheduler.ts";
@@ -702,11 +702,6 @@ describe("@llmcheck/server (Hono v5)", () => {
       "utf8",
     );
     writeFileSync(join(webDir, "service-worker.js"), "// sw", "utf8");
-    writeFileSync(
-      join(webDir, "assets", "bundle-a1b2c3d4.js"),
-      "// hashed",
-      "utf8",
-    );
     symlinkSync(outsideSecretPath, join(webDir, "assets", "leak.txt"));
     symlinkSync(b1Root, join(webDir, "linked-outside"));
 
@@ -726,42 +721,44 @@ describe("@llmcheck/server (Hono v5)", () => {
     });
 
     try {
-      // Escaping asset symlink must be rejected and never leak external contents
-      const leakAssetRes = await spa1.app.request("/assets/leak.txt");
-      const leakAssetBody = await leakAssetRes.text();
-      expect(leakAssetBody).not.toContain(secretContent);
-      expect(leakAssetRes.status).toBe(404);
+      for (const [spa, path] of [
+        [spa1, "/assets/leak.txt"],
+        [spa1, "/linked-outside/outside-secret.txt"],
+        [spa2, "/"],
+        [spa2, "/runs/abc"],
+      ] as const) {
+        for (const query of ["", "?v=12345678"]) {
+          const res = await spa.app.request(path + query);
+          expect(res.status, path).toBe(404);
+          expect(await res.text()).not.toContain(secretContent);
+        }
+      }
 
-      // Escaping directory symlink must also be rejected
-      const leakDirRes = await spa1.app.request(
-        "/linked-outside/outside-secret.txt",
-      );
-      const leakDirBody = await leakDirRes.text();
-      expect(leakDirBody).not.toContain(secretContent);
-      expect(leakDirRes.status).toBe(404);
-
-      // Escaping index.html symlink must be rejected on both / and SPA fallback routes
-      const leakRootRes = await spa2.app.request("/");
-      const leakRootBody = await leakRootRes.text();
-      expect(leakRootBody).not.toContain(secretContent);
-      expect(leakRootRes.status).toBe(404);
-
-      const leakFallbackRes = await spa2.app.request("/runs/abc");
-      const leakFallbackBody = await leakFallbackRes.text();
-      expect(leakFallbackBody).not.toContain(secretContent);
-      expect(leakFallbackRes.status).toBe(404);
-
-      // service-worker.js must NOT receive 1-year immutable Cache-Control
       const swRes = await spa1.app.request("/service-worker.js");
       expect(swRes.status).toBe(200);
       expect(swRes.headers.get("cache-control")).toBe("public, max-age=300");
 
-      // Hashed build artifact under /assets/ still gets immutable Cache-Control
-      const hashedRes = await spa1.app.request("/assets/bundle-a1b2c3d4.js");
-      expect(hashedRes.status).toBe(200);
-      expect(hashedRes.headers.get("cache-control")).toBe(
-        "public, max-age=31536000, immutable",
-      );
+      // Cache only versioned build assets. A query parameter cannot supply the hash.
+      for (const [suffix, immutable] of [
+        ["abcdef12", true],
+        ["a1b2c3d4", true],
+        ["X4mryQ_bH", true],
+        ["a1b2c3d", false],
+        ["abcdefgh", false],
+        ["worker", false],
+      ] as const) {
+        for (const ext of ["js", "css"]) {
+          const path = `assets/bundle-${suffix}.${ext}`;
+          writeFileSync(join(webDir, path), "/* asset */");
+          const res = await spa1.app.request("/" + path + "?v=12345678");
+          expect(res.status, path).toBe(200);
+          expect(res.headers.get("cache-control"), path).toBe(
+            immutable
+              ? "public, max-age=31536000, immutable"
+              : "public, max-age=300",
+          );
+        }
+      }
     } finally {
       await spa1.close();
       await spa2.close();
@@ -769,94 +766,83 @@ describe("@llmcheck/server (Hono v5)", () => {
     }
   });
 
-  test("B2: redacts LLMCheckError.details, ZodError.issues, and 404 paths against apiToken and secret patterns", async () => {
-    const apiToken = "srv-b2-bearer-token-998877";
-    const skSecret = "sk-b2-secret-value-1122334455";
-    const leakingEngine = Object.create(engine) as RelayAuditEngine;
-    leakingEngine.listTargets = () => {
-      throw new LLMCheckError(
-        "UPSTREAM_ERROR",
-        `Upstream rejected ${apiToken} and ${skSecret}`,
-        {
-          details: {
-            tokenEcho: apiToken,
-            nested: {
-              rawKey: skSecret,
-              arr: [`leaked=${apiToken}`, `key=${skSecret}`],
+  test.each([
+    "srv-b2-bearer-token-998877",
+    "srv+token/part=42",
+    "opaque.EXAMPLE_9",
+  ])(
+    "B2: structured, validation and missing-route errors redact the configured token %s and patterned secrets",
+    async (apiToken) => {
+      const skSecret = "sk-b2-secret-value-1122334455";
+      const leakingEngine = Object.create(engine) as RelayAuditEngine;
+      leakingEngine.listTargets = () => {
+        throw new LLMCheckError(
+          "UPSTREAM_ERROR",
+          `Upstream rejected ${apiToken} and ${skSecret}`,
+          {
+            details: {
+              tokenEcho: apiToken,
+              nested: {
+                rawKey: skSecret,
+                arr: [`leaked=${apiToken}`, `key=${skSecret}`],
+              },
             },
           },
-        },
-      );
-    };
+        );
+      };
 
-    const srv = createLLMCheckServer({
-      engine: leakingEngine,
-      apiToken,
-      enableScheduler: false,
-    });
-    try {
-      // LLMCheckError.details must be recursively redacted
-      const rpeRes = await srv.app.request("/api/targets", {
-        headers: { authorization: `Bearer ${apiToken}` },
+      const srv = createLLMCheckServer({
+        engine: leakingEngine,
+        apiToken,
+        enableScheduler: false,
       });
-      expect(rpeRes.status).toBe(502);
-      const rpeText = await rpeRes.text();
-      expect(rpeText).not.toContain(apiToken);
-      expect(rpeText).not.toContain(skSecret);
-      expect(rpeText).toContain("***REDACTED***");
-
-      // ZodError invalid enum containing sk-* / apiToken must be redacted in issues
-      const zodRes = await srv.app.request(
-        `/api/runs?status=${encodeURIComponent(skSecret)}`,
-        {
+      try {
+        // LLMCheckError.details must be recursively redacted
+        const rpeRes = await srv.app.request("/api/targets", {
           headers: { authorization: `Bearer ${apiToken}` },
-        },
-      );
-      expect(zodRes.status).toBe(400);
-      const zodText = await zodRes.text();
-      expect(zodText).not.toContain(skSecret);
+        });
+        expect(rpeRes.status).toBe(502);
+        const rpeText = await rpeRes.text();
+        expect(rpeText).not.toContain(apiToken);
+        expect(rpeText).not.toContain(skSecret);
+        expect(rpeText).toContain("***REDACTED***");
 
-      const zodTokenRes = await srv.app.request(
-        `/api/runs?status=${encodeURIComponent(apiToken)}`,
-        {
-          headers: { authorization: `Bearer ${apiToken}` },
-        },
-      );
-      expect(zodTokenRes.status).toBe(400);
-      const zodTokenText = await zodTokenRes.text();
-      expect(zodTokenText).not.toContain(apiToken);
-
-      // ZodError in JSON POST body invalid enum must also redact sk-* secrets
-      const zodBodyRes = await srv.app.request("/api/runs", {
-        method: "POST",
-        headers: {
-          authorization: `Bearer ${apiToken}`,
-          "content-type": "application/json",
-        },
-        body: JSON.stringify({
-          targetName: "srv-relay",
-          models: ["gpt-5"],
-          preset: skSecret,
-        }),
-      });
-      expect(zodBodyRes.status).toBe(400);
-      const zodBodyText = await zodBodyRes.text();
-      expect(zodBodyText).not.toContain(skSecret);
-
-      // 404 unknown API path goes through onError redaction
-      const notFoundRes = await srv.app.request(
-        `/api/nope/${encodeURIComponent(skSecret)}`,
-        {
-          headers: { authorization: `Bearer ${apiToken}` },
-        },
-      );
-      expect(notFoundRes.status).toBe(404);
-      const notFoundText = await notFoundRes.text();
-      expect(notFoundText).not.toContain(skSecret);
-    } finally {
-      await srv.close();
-    }
-  });
+        const authorization = `Bearer ${apiToken}`;
+        for (const value of [skSecret, apiToken]) {
+          const encoded = encodeURIComponent(value);
+          for (const [path, init, status] of [
+            [
+              `/api/runs?status=${encoded}`,
+              { headers: { authorization } },
+              400,
+            ],
+            [
+              "/api/runs",
+              {
+                method: "POST",
+                headers: { authorization, "content-type": "application/json" },
+                body: JSON.stringify({
+                  targetName: "srv-relay",
+                  models: ["gpt-5"],
+                  preset: value,
+                }),
+              },
+              400,
+            ],
+            [`/api/nope/${encoded}`, { headers: { authorization } }, 404],
+          ] as const) {
+            const res = await srv.app.request(path, init);
+            expect(res.status).toBe(status);
+            const text = await res.text();
+            expect(text).not.toContain(value);
+            expect(text).not.toContain(encoded);
+          }
+        }
+      } finally {
+        await srv.close();
+      }
+    },
+  );
 
   test("security hardening: /mcp single Vary: Origin + /mcp/foo protection, canonical Origin check, /api/health method scoping, and streaming JSON body limit", async () => {
     const apiToken = "hardening-secret-token-1234";

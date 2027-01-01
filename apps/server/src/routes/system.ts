@@ -23,6 +23,7 @@ export function createSystemRoutes(deps: SystemRoutesDeps): Hono {
       bunVersion: runtime.bunVersion,
       authRequired,
       customSandboxEnabled: runtime.customSandboxEnabled,
+      maxConcurrentRuns: runtime.maxConcurrentRuns,
       targets: runtime.targetCount,
       monitors: engine.listMonitors().length,
       testSets: runtime.testSetCount,

@@ -1,4 +1,5 @@
-import React, { useEffect, useRef, useState } from "react";
+import {useConcurrency} from "../../shared/ui/ConcurrencyField.tsx";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   ALL_PROTOCOLS,
   ContextProfileSchema,
@@ -7,7 +8,6 @@ import {
   type ProtocolId,
   type RunSummary,
   type SequenceChallengeProtocol,
-  type SequenceDetectorAnalysis,
   type TargetSummary,
 } from "@llmcheck/spec";
 import { api } from "../../api/index.ts";
@@ -28,27 +28,34 @@ import {
   Icons,
   ModelDiscoveryPicker,
   StatusPill,
+  toneForStatus,
   TargetEndpointFields,
   type AlertVariant,
 } from "../../shared/ui/index.ts";
+import { parseCsvModels } from "../../shared/utils/collections.ts";
 import { formatByteSize } from "../../shared/utils/download.ts";
 import { toErrorMessage } from "../../shared/utils/errors.ts";
-import { formatForensicEvent, verdictAlertVariant } from "./detectorHelpers.ts";
+import {
+  buildRunConnection,
+  handleRunLaunchError,
+} from "../../shared/utils/runConnection.ts";
+import { formatForensicEvent } from "./detectorHelpers.ts";
 import {
   exportDetectorReport,
   type DetectorHistoryItem,
   type DetectorReportInput,
 } from "./detectorHistory.ts";
 import { SequenceResultPanel } from "./SequenceResultPanel.tsx";
+import { runQuickBatch, isPending, type QuickResult } from "./quickBatch.ts";
 
 interface ApiDetectTabProps {
   targets: TargetSummary[];
+  onRefreshTargets: () => void;
   bankStatus: DetectorBankStatus | null;
   runs?: RunSummary[];
   active?: boolean;
   onRunStarted?: () => void;
   onRunsChanged?: () => void;
-  selectedHistory?: DetectorHistoryItem | null;
   onOpenRun: (runId: string) => void;
   onError: (message: string | null) => void;
   onStatus: (message: string | null, variant?: AlertVariant) => void;
@@ -63,12 +70,12 @@ interface ApiDetectTabProps {
 
 export function ApiDetectTab({
   targets,
+  onRefreshTargets,
   bankStatus,
   runs = [],
   active = true,
   onRunStarted,
   onRunsChanged,
-  selectedHistory,
   onOpenRun,
   onError,
   onStatus,
@@ -81,10 +88,13 @@ export function ApiDetectTab({
   const { locale, t } = useI18n();
   const [checkTier, setCheckTier] = useState<"quick" | "deep">("quick");
   const [targetName, setTargetName] = useState(targets[0]?.name ?? "");
+  const activeTarget =
+    targets.find((target) => target.name === targetName) ?? null;
   const [baseUrl, setBaseUrl] = useState("");
   const [apiKey, setApiKey] = useState("");
   const [protocol, setProtocol] = useState<ProtocolId>("openai-chat");
-  const [apiModel, setApiModel] = useState("claude-opus-4-6");
+  const [modelText, setModelText] = useState(targets[0]?.defaultModel ?? "");
+  const models = parseCsvModels(modelText);
   const [seqProtocol, setSeqProtocol] =
     useState<SequenceChallengeProtocol>("adaptive128-v2");
   const [detectSpeed, setDetectSpeed] = useState<"standard" | "precision">(
@@ -95,14 +105,12 @@ export function ApiDetectTab({
   const [contextProfile, setContextProfile] =
     useState<ContextProfile>("standard");
   const [quickDetecting, setQuickDetecting] = useState(false);
-  const [apiSeqAnalysis, setApiSeqAnalysis] =
-    useState<SequenceDetectorAnalysis | null>(null);
-  const [analysisMeta, setAnalysisMeta] = useState<{
-    createdAt: string;
-    endpointLabel: string;
-    protocol: string;
-    claimedModel: string;
-  } | null>(null);
+  const [quickResults, setQuickResults] = useState<QuickResult[]>([]);
+  const [selectedModel, setSelectedModel] = useState<string>();
+  const current =
+    quickResults.find((row) => row.model === selectedModel) ?? quickResults[0];
+  const report = current?.report;
+  const [launchingForensic, setLaunchingForensic] = useState(false);
   const [finishedRunId, setFinishedRunId] = useState<string | null>(null);
   const [cancellingForensic, setCancellingForensic] = useState(false);
 
@@ -118,6 +126,13 @@ export function ApiDetectTab({
     clearError: clearForensicStreamError,
   } = useRunStream();
 
+  const busy = quickDetecting || launchingForensic || Boolean(activeRunId);
+  const {concurrency, field} = useConcurrency({scope:checkTier==="quick"?"operations":"cases",disabled:busy});
+  const missingEndpoint = targetName
+    ? !activeTarget
+    : !baseUrl.trim() || !apiKey.trim();
+  const ready = !missingEndpoint && models.length > 0;
+  const canRetry = ready && !busy && current && models.includes(current.model);
   const reattachedRunIdRef = useRef<string | null>(null);
   const onStatusRef = useRef(onStatus);
   const onErrorRef = useRef(onError);
@@ -128,193 +143,157 @@ export function ApiDetectTab({
   onRunsChangedRef.current = onRunsChanged;
   tRef.current = t;
 
+  const followForensics = useCallback(
+    (runId: string) => {
+      reattachedRunIdRef.current = runId;
+      setCheckTier("deep");
+      setFinishedRunId(null);
+      setCancellingForensic(false);
+      startStream(runId, {
+        locale,
+        maxLogs: 160,
+        formatEvent: (ev) => formatForensicEvent(ev, locale),
+        onCompleted: (completedRunId, { summary }) => {
+          setFinishedRunId(completedRunId);
+          setCancellingForensic(false);
+          onRunsChangedRef.current?.();
+          if (summary.status === "cancelled") {
+            onStatusRef.current(
+              tRef.current(
+                `取证任务已取消（已估算费用 $${summary.estimatedCostUsd.toFixed(4)}）。`,
+                `Forensics cancelled (est. $${summary.estimatedCostUsd.toFixed(4)}).`,
+              ),
+              "info",
+            );
+            return;
+          }
+          const score = summary.scorecard.modelAuthenticity.score;
+          onStatusRef.current(
+            tRef.current(
+              `7 引擎取证完成，综合真伪评分 ${score}/100。`,
+              `7-engine forensics completed. Overall authenticity ${score}/100.`,
+            ),
+            score >= 80 ? "ok" : "warn",
+          );
+        },
+        onError: (err) => {
+          setCancellingForensic(false);
+          onRunsChangedRef.current?.();
+          onErrorRef.current(toErrorMessage(err));
+        },
+      });
+    },
+    [locale, startStream],
+  );
+
   useEffect(() => {
-    if (activeRunId) {
-      reattachedRunIdRef.current = activeRunId;
-      return;
-    }
-    if (!active) return;
+    if (!active || busy) return;
     const runningFp = runs.find(
       (r) =>
         r.status === "running" &&
         r.suites.length === 1 &&
         r.suites[0] === "fingerprint",
     );
-    if (!runningFp || reattachedRunIdRef.current === runningFp.id) return;
-    reattachedRunIdRef.current = runningFp.id;
-    startStream(runningFp.id, {
-      locale,
-      maxLogs: 160,
-      formatEvent: (ev) => formatForensicEvent(ev, locale),
-      onCompleted: (completedRunId, ev) => {
-        setFinishedRunId(completedRunId);
-        setCancellingForensic(false);
-        onRunsChangedRef.current?.();
-        onStatusRef.current(
-          tRef.current(
-            `7 引擎取证完成：真伪评分 ${ev.summary.scorecard.modelAuthenticity.score}/100。`,
-            `7-engine forensics completed: Authenticity ${ev.summary.scorecard.modelAuthenticity.score}/100.`,
-          ),
-          ev.summary.scorecard.modelAuthenticity.score >= 80 ? "ok" : "warn",
-        );
-      },
-      onError: (err) => {
-        setCancellingForensic(false);
-        onRunsChangedRef.current?.();
-        onErrorRef.current(toErrorMessage(err));
-      },
-    });
-  }, [runs, active, activeRunId, locale, startStream]);
-
-  useEffect(() => {
-    if (selectedHistory && selectedHistory.mode === "api") {
-      setApiSeqAnalysis(selectedHistory.analysis);
-      setAnalysisMeta({
-        createdAt: selectedHistory.createdAt,
-        endpointLabel: selectedHistory.endpointLabel,
-        protocol: selectedHistory.protocol ?? "openai-chat",
-        claimedModel: selectedHistory.claimedModel,
-      });
-    }
-  }, [selectedHistory]);
+    if (runningFp && reattachedRunIdRef.current !== runningFp.id)
+      followForensics(runningFp.id);
+  }, [runs, active, busy, followForensics]);
 
   useEffect(() => {
     return () => {
       quickAbortRef.current?.abort();
+      quickAbortRef.current = null;
     };
   }, []);
 
-  const validateEndpoint = (): boolean => {
-    if (!apiModel.trim()) {
-      onError(t("请输入待测模型 ID。", "Enter a claimed model ID."));
-      return false;
-    }
-    if (!targetName && (!baseUrl.trim() || !apiKey.trim())) {
-      onError(
-        t(
-          "请选择已保存目标，或填写 Base URL 与 API Key。",
-          "Select a saved target or enter Base URL and API Key.",
-        ),
-      );
-      return false;
-    }
-    return true;
-  };
-
-  const runQuickSequenceDetect = async (overrides?: {
-    seqProtocol?: SequenceChallengeProtocol;
-    detectSpeed?: "standard" | "precision";
-  }) => {
+  const runQuickSequenceDetect = async (
+    retryModel?: string,
+    precision = false,
+  ) => {
+    if (!ready || busy) return;
     onError(null);
     onStatus(null);
-    if (!validateEndpoint()) return;
-
-    const effectiveSeqProtocol = overrides?.seqProtocol ?? seqProtocol;
-    const effectiveSpeed = overrides?.detectSpeed ?? detectSpeed;
-    if (overrides?.seqProtocol) setSeqProtocol(overrides.seqProtocol);
-    if (overrides?.detectSpeed) setDetectSpeed(overrides.detectSpeed);
-
-    quickAbortRef.current?.abort();
+    const batch = retryModel ? [retryModel] : models;
+    const connection = buildRunConnection(
+      { targetName, baseUrl, apiKey },
+      activeTarget,
+    );
     const ac = new AbortController();
     quickAbortRef.current = ac;
     setQuickDetecting(true);
-
-    try {
-      const claimed = apiModel.trim();
-      const endpointLabel = targetName || baseUrl.trim();
-      const res = await api.detectorCheck(
-        {
-          targetName: targetName || undefined,
-          baseUrl: !targetName ? baseUrl.trim() : undefined,
-          apiKey: !targetName ? apiKey.trim() : undefined,
-          protocol,
-          claimedModel: claimed,
-          sequenceProtocol: effectiveSeqProtocol,
-          mode: effectiveSpeed,
-          includeAbilityQuickCheck: includeAbility,
-        },
-        ac.signal,
+    setSelectedModel(batch[0]);
+    if (!retryModel) {
+      setQuickResults(batch.map((model) => ({ model, status: "pending" })));
+    }
+    const { failed, flagged, conflict } = await runQuickBatch(
+      batch,
+      {
+        ...connection,
+        protocol,
+        sequenceProtocol: precision ? "multilingual-random-v1" : seqProtocol,
+        mode: precision ? "precision" : detectSpeed,
+        includeAbilityQuickCheck: includeAbility,
+      },
+      concurrency,
+      ac.signal,
+      (row) => {
+        setQuickResults((prev) =>
+          prev.map((r) => (r.model === row.model ? row : r)),
+        );
+        if (row.report) onRecordAnalysis?.(row.report);
+      },
+    );
+    if (quickAbortRef.current !== ac) return;
+    quickAbortRef.current = null;
+    setQuickDetecting(false);
+    if (conflict) {
+      onRefreshTargets();
+      onError(
+        t(
+          "渠道已变更，请核对渠道地址和模型后再重试。",
+          "The channel changed. Check its address and the model IDs before retrying.",
+        ),
       );
-      setApiSeqAnalysis(res.analysis);
-      setAnalysisMeta({
-        createdAt: new Date().toISOString(),
-        endpointLabel,
-        protocol,
-        claimedModel: claimed,
-      });
-      onRecordAnalysis?.({
-        mode: "api",
-        endpointLabel,
-        protocol,
-        claimedModel: claimed,
-        analysis: res.analysis,
-      });
-      if (
-        res.analysis.decision === "unscorable" &&
-        res.analysis.usedOutputs === 0
-      ) {
-        const firstReason =
-          res.analysis.evidence[0] ??
-          t(
-            "上游接口未返回有效回复，请检查 Base URL、协议类型、模型 ID 与渠道状态。",
-            "Upstream returned no valid replies; check Base URL, protocol, model ID, and channel health.",
-          );
-        onError(
-          t(
-            `Detector v3 探针请求全部失败：${firstReason}`,
-            `Detector v3 probes failed: ${firstReason}`,
-          ),
-        );
-      } else {
-        onStatus(
-          t(
-            `检测完成：Top-1=${res.analysis.primaryCandidates[0]?.modelId ?? "n/a"}，结论=${formatVerdict(res.analysis.verdict, locale)}`,
-            `Detection completed: Top-1=${res.analysis.primaryCandidates[0]?.modelId ?? "n/a"}, verdict=${formatVerdict(res.analysis.verdict, locale)}`,
-          ),
-          verdictAlertVariant(res.analysis.verdict),
-        );
-      }
-    } catch (err) {
-      if (err instanceof Error && err.name === "AbortError") {
-        onStatus(
-          t("已取消本次快速检测。", "Quick detection cancelled."),
-          "info",
-        );
-      } else {
-        onError(toErrorMessage(err));
-      }
-    } finally {
-      if (quickAbortRef.current === ac) {
-        quickAbortRef.current = null;
-      }
-      setQuickDetecting(false);
+    }
+    if (ac.signal.aborted) {
+      setQuickResults((prev) =>
+        prev.map((row) =>
+          isPending(row) ? { model: row.model, status: "cancelled" } : row,
+        ),
+      );
+      onStatus(
+        t(
+          "已取消未完成的检测，已完成的结果仍可查看。",
+          "Cancelled unfinished checks. Completed results are still available.",
+        ),
+        "info",
+      );
+    } else if (batch.length > 1) {
+      onStatus(
+        t(
+          `快速验真结束，共 ${batch.length} 个模型，${failed} 个请求失败，${flagged} 个结论需关注。`,
+          `Checked ${batch.length} models. ${failed} failed, ${flagged} verdicts need review.`,
+        ),
+        failed === batch.length ? "err" : failed || flagged ? "warn" : "ok",
+      );
     }
   };
 
-  const handleCancelQuickDetect = () => {
-    quickAbortRef.current?.abort();
-  };
-
   const handleStartForensicRun = async () => {
+    if (!ready || busy) return;
     onError(null);
     onStatus(null);
-    setFinishedRunId(null);
-    setCancellingForensic(false);
+    setLaunchingForensic(true);
     clearLogs();
-    if (!validateEndpoint()) return;
-
     try {
       const { runId } = await api.startRun({
-        targetName: targetName || undefined,
-        baseUrl: !targetName ? baseUrl.trim() : undefined,
-        apiKey: !targetName ? apiKey.trim() : undefined,
-        models: [apiModel.trim()],
+        ...buildRunConnection({ targetName, baseUrl, apiKey }, activeTarget),
+        models,
         protocols: [protocol],
         crossProtocolMatrix: false,
         drivers: ["raw"],
         preset: depth === "forensic" ? "forensic" : "standard",
         suites: ["fingerprint"],
-        concurrency: 2,
+        concurrency,
         fingerprint: {
           depth,
           samplesPerCell: depth === "forensic" ? 8 : 6,
@@ -327,48 +306,11 @@ export function ApiDetectTab({
         },
       });
       onRunStarted?.();
-      startStream(runId, {
-        locale,
-        initialLogs: [
-          t(
-            `▶ 已启动 7 引擎融合取证 (${runId})…`,
-            `▶ Launched 7-engine forensic audit (${runId})…`,
-          ),
-        ],
-        maxLogs: 160,
-        formatEvent: (ev) => formatForensicEvent(ev, locale),
-        onCompleted: (completedRunId, ev) => {
-          setFinishedRunId(completedRunId);
-          setCancellingForensic(false);
-          onRunsChangedRef.current?.();
-          if (ev.summary.status === "cancelled") {
-            onStatus(
-              t(
-                `取证任务 ${completedRunId} 已取消（已估算费用 $${ev.summary.estimatedCostUsd.toFixed(4)}）。`,
-                `Forensic run ${completedRunId} cancelled (est. $${ev.summary.estimatedCostUsd.toFixed(4)}).`,
-              ),
-              "info",
-            );
-          } else {
-            onStatus(
-              t(
-                `7 引擎取证完成：真伪评分 ${ev.summary.scorecard.modelAuthenticity.score}/100。`,
-                `7-engine forensics completed: Authenticity ${ev.summary.scorecard.modelAuthenticity.score}/100.`,
-              ),
-              ev.summary.scorecard.modelAuthenticity.score >= 80
-                ? "ok"
-                : "warn",
-            );
-          }
-        },
-        onError: (err) => {
-          setCancellingForensic(false);
-          onRunsChangedRef.current?.();
-          onError(toErrorMessage(err));
-        },
-      });
+      followForensics(runId);
     } catch (err) {
-      onError(toErrorMessage(err));
+      onError(handleRunLaunchError(err, locale, onRefreshTargets));
+    } finally {
+      setLaunchingForensic(false);
     }
   };
 
@@ -383,26 +325,9 @@ export function ApiDetectTab({
     }
   };
 
-  const buildCurrentReportInput = (): DetectorReportInput | null => {
-    if (!apiSeqAnalysis) return null;
-    return {
-      createdAt: analysisMeta?.createdAt ?? new Date().toISOString(),
-      mode: "api",
-      endpointLabel:
-        analysisMeta?.endpointLabel ?? (targetName || baseUrl.trim()),
-      protocol: analysisMeta?.protocol ?? protocol,
-      claimedModel:
-        analysisMeta?.claimedModel ??
-        apiSeqAnalysis.claimedModel ??
-        apiModel.trim(),
-      analysis: apiSeqAnalysis,
-    };
-  };
-
   const handleExportCurrent = (format: "md" | "json" | "html") => {
-    const item = buildCurrentReportInput();
-    if (!item) return;
-    const { filename, bytes } = exportDetectorReport(item, format, locale);
+    if (!report) return;
+    const { filename, bytes } = exportDetectorReport(report, format, locale);
     onStatus(
       t(
         `已开始下载报告：${filename}（${formatByteSize(bytes)}）`,
@@ -427,246 +352,269 @@ export function ApiDetectTab({
             </h2>
             <p className="card-desc">
               {t(
-                "填写待测中转站与宣称模型，默认 2–3 次请求即可完成指纹比对。",
-                "Configure the relay endpoint and claimed model; quick detection finishes in 2–3 requests.",
+                "选择一个或多个模型，使用同一渠道和协议分别验真。",
+                "Check one or more models on the same channel and protocol.",
               )}
             </p>
           </div>
           <StatusPill
-            label={
-              quickDetecting || activeRunId
-                ? t("检测中…", "Detecting…")
-                : t("就绪", "Ready")
-            }
-            tone={quickDetecting || activeRunId ? "warn" : "ok"}
+            label={busy ? t("检测中…", "Detecting…") : t("就绪", "Ready")}
+            tone={busy ? "warn" : "ok"}
           />
         </div>
 
-        <TargetEndpointFields
-          targets={targets}
-          targetName={targetName}
-          onTargetNameChange={setTargetName}
-          baseUrl={baseUrl}
-          onBaseUrlChange={setBaseUrl}
-          apiKey={apiKey}
-          onApiKeyChange={setApiKey}
-          baseUrlLabel="Base URL"
-          apiKeyLabel="API Key"
-          rightSlot={
+        <fieldset className="fieldset-clean" disabled={busy}>
+          <TargetEndpointFields
+            targets={targets}
+            targetName={targetName}
+            onTargetNameChange={(name) => {
+              setTargetName(name);
+              setModelText(
+                targets.find((target) => target.name === name)?.defaultModel ??
+                  "",
+              );
+              setQuickResults([]);
+            }}
+            baseUrl={baseUrl}
+            onBaseUrlChange={(value) => {
+              setBaseUrl(value);
+              setQuickResults([]);
+            }}
+            apiKey={apiKey}
+            onApiKeyChange={(value) => {
+              setApiKey(value);
+              setQuickResults([]);
+            }}
+            baseUrlLabel="Base URL"
+            apiKeyLabel="API Key"
+            rightSlot={
+              <label className="field">
+                {t("待测模型 ID（逗号分隔）", "Model IDs (comma-separated)")}
+                <input
+                  type="text"
+                  className="mono"
+                  autoComplete="off"
+                  spellCheck={false}
+                  value={modelText}
+                  onChange={(e) => setModelText(e.target.value)}
+                  placeholder="gemini-3.6-flash, gemini-4-argon"
+                />
+              </label>
+            }
+          />
+
+          <div className="field-row">
             <label className="field">
-              {t("待测 / 宣称模型 ID", "Claimed Model ID")}
-              <input
-                type="text"
-                className="mono"
-                autoComplete="off"
-                spellCheck={false}
-                value={apiModel}
-                onChange={(e) => setApiModel(e.target.value)}
-                placeholder="claude-opus-4-6"
-              />
+              {t("接口协议", "Protocol")}
+              <select
+                value={protocol}
+                onChange={(e) => {
+                  setProtocol(e.target.value as ProtocolId);
+                  setQuickResults([]);
+                }}
+              >
+                {ALL_PROTOCOLS.map((p) => (
+                  <option key={p} value={p}>
+                    {formatProtocolLabel(p, locale)}
+                  </option>
+                ))}
+              </select>
             </label>
-          }
-        />
-
-        <div className="field-row">
-          <label className="field">
-            {t("接口协议", "Protocol")}
-            <select
-              value={protocol}
-              onChange={(e) => setProtocol(e.target.value as ProtocolId)}
-            >
-              {ALL_PROTOCOLS.map((p) => (
-                <option key={p} value={p}>
-                  {formatProtocolLabel(p, locale)}
+            <label className="field">
+              {t("检测精度档位", "Detection Precision")}
+              <select
+                value={`${seqProtocol}::${detectSpeed}`}
+                onChange={(e) => {
+                  const [nextSeq, nextSpeed] = e.target.value.split("::") as [
+                    SequenceChallengeProtocol,
+                    "standard" | "precision",
+                  ];
+                  setSeqProtocol(nextSeq);
+                  setDetectSpeed(nextSpeed);
+                }}
+              >
+                <option value="adaptive128-v2::standard">
+                  {t(
+                    "快速检测（2–3 轮 · 省 Token）",
+                    "Fast (2–3 reqs · low cost)",
+                  )}
                 </option>
-              ))}
-            </select>
-          </label>
-          <label className="field">
-            {t("检测精度档位", "Detection Precision")}
-            <select
-              value={`${seqProtocol}::${detectSpeed}`}
-              onChange={(e) => {
-                const [nextSeq, nextSpeed] = e.target.value.split("::") as [
-                  SequenceChallengeProtocol,
-                  "standard" | "precision",
-                ];
-                setSeqProtocol(nextSeq);
-                setDetectSpeed(nextSpeed);
-              }}
-            >
-              <option value="adaptive128-v2::standard">
-                {t(
-                  "快速检测（2–3 轮 · 省 Token）",
-                  "Fast (2–3 reqs · low cost)",
-                )}
-              </option>
-              <option value="adaptive128-v2::precision">
-                {t(
-                  "标准精排（强制 3 轮 · Top-4 精排）",
-                  "Balanced (3 rounds + rerank)",
-                )}
-              </option>
-              <option value="multilingual-random-v1::precision">
-                {t(
-                  "高精度多语种（3 轮 · 推荐排查）",
-                  "High Precision (multilingual 3 rounds)",
-                )}
-              </option>
-              <option value="multilingual-random-v1::standard">
-                {t(
-                  "多语种自适应（2+1 轮）",
-                  "Multilingual Adaptive (2+1 rounds)",
-                )}
-              </option>
-            </select>
-          </label>
-        </div>
-
-        <ModelDiscoveryPicker
-          targetName={targetName}
-          baseUrl={baseUrl}
-          apiKey={apiKey}
-          protocol={protocol}
-          mode="single"
-          compact
-          selectedModels={apiModel.trim() ? [apiModel.trim()] : []}
-          onSelectSingle={setApiModel}
-        />
-
-        <div className="section-label">
-          <span>{t("选择验真方式", "Detection Mode")}</span>
-        </div>
-        <div className="depth-choice-grid">
-          <button
-            type="button"
-            className={`depth-choice-card ${checkTier === "quick" ? "selected" : ""}`}
-            aria-pressed={checkTier === "quick"}
-            onClick={() => setCheckTier("quick")}
-          >
-            <div className="row-between gap-xs">
-              <strong className="text-md">
-                {t("快速验真", "Quick Authenticity")}
-              </strong>
-              <span className="pill text-xs">
-                {t("推荐 · ~10秒", "Fast · ~10s")}
-              </span>
-            </div>
-            <span className="muted text-xs">
-              {t(
-                "2–3 轮序列指纹比对，极省 Token，快速识别套壳、换模与弱模型顶替。",
-                "2–3 sequence probes against 90+ models. Low cost, fast swap detection.",
-              )}
-            </span>
-          </button>
-          <button
-            type="button"
-            className={`depth-choice-card ${checkTier === "deep" ? "selected" : ""}`}
-            aria-pressed={checkTier === "deep"}
-            onClick={() => setCheckTier("deep")}
-          >
-            <div className="row-between gap-xs">
-              <strong className="text-md">
-                {t("7 引擎深度取证", "7-Engine Deep Forensics")}
-              </strong>
-              <span className="pill text-xs">
-                {t("防高级伪装", "Deep Audit")}
-              </span>
-            </div>
-            <span className="muted text-xs">
-              {t(
-                "叠加加密思考签名篡改反证、Logprob 分布与量化检测，生成完整存档报告。",
-                "Adds thinking signature tamper test, logprobs & quantization check, archived to Reports.",
-              )}
-            </span>
-          </button>
-        </div>
-
-        <details className="fold-panel mt-md">
-          <summary>
-            <span>{t("高级参数选项", "Advanced Parameters")}</span>
-            <span className="fold-summary-hint">{advancedSummary}</span>
-          </summary>
-          <div className="fold-panel-body">
-            <div className="field-row">
-              <label className="field">
-                {t("序列探针协议", "Sequence Protocol")}
-                <select
-                  value={seqProtocol}
-                  onChange={(e) =>
-                    setSeqProtocol(e.target.value as SequenceChallengeProtocol)
-                  }
-                >
-                  <option value="adaptive128-v2">
-                    {formatSequenceProtocol("adaptive128-v2", locale)}
-                  </option>
-                  <option value="multilingual-random-v1">
-                    {formatSequenceProtocol("multilingual-random-v1", locale)}
-                  </option>
-                </select>
-              </label>
-              <label className="field">
-                {t("并发能力快检", "Quick Ability Check")}
-                <select
-                  value={includeAbility ? "yes" : "no"}
-                  onChange={(e) => setIncludeAbility(e.target.value === "yes")}
-                >
-                  <option value="yes">
-                    {t("开启（逻辑排程 + SVG 精度）", "Enabled (CSP + SVG)")}
-                  </option>
-                  <option value="no">
-                    {t("关闭（更快）", "Disabled (faster)")}
-                  </option>
-                </select>
-              </label>
-            </div>
-            <div className="field-row mb-0">
-              <label className="field">
-                {t("深度取证档位", "Forensic Depth")}
-                <select
-                  value={depth}
-                  onChange={(e) =>
-                    setDepth(e.target.value as "standard" | "forensic")
-                  }
-                >
-                  <option value="standard">
-                    {t("标准深度 (standard)", "standard")}
-                  </option>
-                  <option value="forensic">
-                    {t("深度取证 (forensic)", "forensic")}
-                  </option>
-                </select>
-              </label>
-              <label className="field">
-                {t("长上下文档位（深度取证）", "Context Depth (Forensics)")}
-                <select
-                  value={contextProfile}
-                  onChange={(e) =>
-                    setContextProfile(e.target.value as ContextProfile)
-                  }
-                >
-                  {ContextProfileSchema.options.map((profile) => (
-                    <option key={profile} value={profile}>
-                      {formatContextProfileLabel(profile, locale)}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            </div>
+                <option value="adaptive128-v2::precision">
+                  {t(
+                    "标准精排（强制 3 轮 · Top-4 精排）",
+                    "Balanced (3 rounds + rerank)",
+                  )}
+                </option>
+                <option value="multilingual-random-v1::precision">
+                  {t(
+                    "高精度多语种（3 轮 · 推荐排查）",
+                    "High Precision (multilingual 3 rounds)",
+                  )}
+                </option>
+                <option value="multilingual-random-v1::standard">
+                  {t(
+                    "多语种自适应（2+1 轮）",
+                    "Multilingual Adaptive (2+1 rounds)",
+                  )}
+                </option>
+              </select>
+            </label>
           </div>
-        </details>
+
+          <ModelDiscoveryPicker
+            targetName={targetName}
+            baseUrl={baseUrl}
+            apiKey={apiKey}
+            protocol={protocol}
+            selectedModels={models}
+            onChange={(next) => setModelText(next.join(", "))}
+          />
+
+          <div className="section-label">
+            <span>{t("选择验真方式", "Detection Mode")}</span>
+          </div>
+          <div className="depth-choice-grid">
+            <button
+              type="button"
+              className={`depth-choice-card ${checkTier === "quick" ? "selected" : ""}`}
+              aria-pressed={checkTier === "quick"}
+              onClick={() => setCheckTier("quick")}
+            >
+              <div className="row-between gap-xs">
+                <strong className="text-md">
+                  {t("快速验真", "Quick Authenticity")}
+                </strong>
+                <span className="pill text-xs">{t("推荐", "Recommended")}</span>
+              </div>
+              <span className="muted text-xs">
+                {t(
+                  "2–3 轮序列指纹比对，极省 Token，快速识别套壳、换模与弱模型顶替。",
+                  "2–3 sequence probes against 90+ models. Low cost, fast swap detection.",
+                )}
+              </span>
+            </button>
+            <button
+              type="button"
+              className={`depth-choice-card ${checkTier === "deep" ? "selected" : ""}`}
+              aria-pressed={checkTier === "deep"}
+              onClick={() => setCheckTier("deep")}
+            >
+              <div className="row-between gap-xs">
+                <strong className="text-md">
+                  {t("7 引擎深度取证", "7-Engine Deep Forensics")}
+                </strong>
+                <span className="pill text-xs">
+                  {t("防高级伪装", "Deep Audit")}
+                </span>
+              </div>
+              <span className="muted text-xs">
+                {t(
+                  "叠加加密思考签名篡改反证、Logprob 分布与量化检测，生成完整存档报告。",
+                  "Adds thinking signature tamper test, logprobs & quantization check, archived to Reports.",
+                )}
+              </span>
+            </button>
+          </div>
+
+          <details className="fold-panel mt-md">
+            <summary>
+              <span>{t("高级参数选项", "Advanced Parameters")}</span>
+              <span className="fold-summary-hint">{advancedSummary}</span>
+            </summary>
+            <div className="fold-panel-body">
+              <div className="field-row">
+                <label className="field">
+                  {t("序列探针协议", "Sequence Protocol")}
+                  <select
+                    value={seqProtocol}
+                    onChange={(e) =>
+                      setSeqProtocol(
+                        e.target.value as SequenceChallengeProtocol,
+                      )
+                    }
+                  >
+                    <option value="adaptive128-v2">
+                      {formatSequenceProtocol("adaptive128-v2", locale)}
+                    </option>
+                    <option value="multilingual-random-v1">
+                      {formatSequenceProtocol("multilingual-random-v1", locale)}
+                    </option>
+                  </select>
+                </label>
+                <label className="field">
+                  {t("并发能力快检", "Quick Ability Check")}
+                  <select
+                    value={includeAbility ? "yes" : "no"}
+                    onChange={(e) =>
+                      setIncludeAbility(e.target.value === "yes")
+                    }
+                  >
+                    <option value="yes">
+                      {t("开启（逻辑排程 + SVG 精度）", "Enabled (CSP + SVG)")}
+                    </option>
+                    <option value="no">
+                      {t("关闭（更快）", "Disabled (faster)")}
+                    </option>
+                  </select>
+                </label>
+              </div>
+              <div className="field-row mb-0">
+                <label className="field">
+                  {t("深度取证档位", "Forensic Depth")}
+                  <select
+                    value={depth}
+                    onChange={(e) =>
+                      setDepth(e.target.value as "standard" | "forensic")
+                    }
+                  >
+                    <option value="standard">
+                      {t("标准深度 (standard)", "standard")}
+                    </option>
+                    <option value="forensic">
+                      {t("深度取证 (forensic)", "forensic")}
+                    </option>
+                  </select>
+                </label>
+                <label className="field">
+                  {t("长上下文档位（深度取证）", "Context Depth (Forensics)")}
+                  <select
+                    value={contextProfile}
+                    onChange={(e) =>
+                      setContextProfile(e.target.value as ContextProfile)
+                    }
+                  >
+                    {ContextProfileSchema.options.map((profile) => (
+                      <option key={profile} value={profile}>
+                        {formatContextProfileLabel(profile, locale)}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+            </div>
+          </details>
+        </fieldset>
+        {field}
+        {models.length > 1 && (
+          <p className="form-hint-inline mt-xs">
+            {checkTier === "quick"
+              ? t(
+                  `${models.length} 个模型分别计费，最多同时验真 ${Math.min(models.length, concurrency)} 个。`,
+                  `Each of the ${models.length} models incurs its own usage. Checking up to ${Math.min(models.length, concurrency)} at once.`,
+                )
+              : t(
+                  `${models.length} 个模型合并为一次取证任务，共享预算，最多同时运行 ${Math.min(models.length,concurrency)} 个用例。`,
+                  `One forensic run for ${models.length} models, sharing the budget with up to ${Math.min(models.length,concurrency)} concurrent cases.`,
+                )}
+          </p>
+        )}
 
         <div className="btn-row">
           <button
             type="button"
             className="btn btn-primary"
             style={{ height: 40, padding: "0 20px" }}
-            disabled={
-              quickDetecting ||
-              Boolean(activeRunId) ||
-              (!targetName.trim() && (!baseUrl.trim() || !apiKey.trim())) ||
-              !apiModel.trim()
-            }
+            disabled={busy || !ready}
             onClick={() =>
               void (checkTier === "quick"
                 ? runQuickSequenceDetect()
@@ -676,7 +624,7 @@ export function ApiDetectTab({
             <span>
               {quickDetecting
                 ? t("序列验真中…", "Detecting…")
-                : activeRunId
+                : activeRunId || launchingForensic
                   ? t("深度取证运行中…", "Deep forensics running…")
                   : checkTier === "quick"
                     ? t("开始快速验真", "Start Quick Authenticity Check")
@@ -685,13 +633,14 @@ export function ApiDetectTab({
                         "Launch 7-Engine Deep Forensics",
                       )}
             </span>
-            {!quickDetecting && !activeRunId && <Icons.ArrowRight size={14} />}
+            {!busy && models.length > 1 && <span>({models.length})</span>}
+            {!busy && <Icons.ArrowRight size={14} />}
           </button>
           {quickDetecting && (
             <button
               type="button"
               className="btn btn-danger"
-              onClick={handleCancelQuickDetect}
+              onClick={() => quickAbortRef.current?.abort()}
             >
               {t("取消检测", "Cancel")}
             </button>
@@ -708,7 +657,7 @@ export function ApiDetectTab({
                 : t("取消", "Cancel")}
             </button>
           )}
-          {finishedRunId && (
+          {checkTier === "deep" && finishedRunId && (
             <button
               type="button"
               className="btn btn-secondary"
@@ -719,10 +668,9 @@ export function ApiDetectTab({
             </button>
           )}
         </div>
-        {((!targetName.trim() && (!baseUrl.trim() || !apiKey.trim())) ||
-          !apiModel.trim()) && (
+        {!ready && (
           <p className="form-hint-inline warn mt-xs mb-0">
-            {!targetName.trim() && (!baseUrl.trim() || !apiKey.trim())
+            {missingEndpoint
               ? t(
                   "请选择已保存中转站，或填写 Base URL 与 API Key 后开始验真。",
                   "Select a saved relay or enter Base URL & API Key to start.",
@@ -733,29 +681,15 @@ export function ApiDetectTab({
                 )}
           </p>
         )}
-
-        {(activeRunId || liveState.feed.length > 0 || apiLogs.length > 0) && (
-          <div className="mt-md">
-            <LiveExecutionPanel
-              compact
-              state={liveState}
-              activeRunId={activeRunId}
-              streamError={forensicStreamError}
-              cancelling={cancellingForensic}
-              onCancel={() => void handleCancelForensicRun()}
-              onOpenReport={onOpenRun}
-              onClear={clearLogs}
-              onDismissError={clearForensicStreamError}
-            />
-          </div>
-        )}
       </section>
 
       <section className="card">
         <div className="card-head">
           <div>
             <h2 className="card-title">
-              {t("真伪分析结论", "Authenticity Verdict")}
+              {checkTier === "deep"
+                ? t("深度取证进度", "Forensic progress")
+                : t("真伪分析结论", "Authenticity Verdict")}
             </h2>
             <p className="card-desc">
               {bankStatus
@@ -767,44 +701,137 @@ export function ApiDetectTab({
             </p>
           </div>
         </div>
-        <SequenceResultPanel
-          analysis={apiSeqAnalysis}
-          loading={quickDetecting}
-          loadingTarget={apiModel.trim()}
-          mode="api"
-          onPreview={
-            apiSeqAnalysis && onPreviewReport
-              ? () => {
-                  const item = buildCurrentReportInput();
-                  if (item) onPreviewReport(item);
+        {checkTier === "deep" ? (
+          activeRunId ||
+          liveState.feed.length ||
+          apiLogs.length ||
+          forensicStreamError ? (
+            <div className="mt-md">
+              <LiveExecutionPanel
+                compact
+                state={liveState}
+                activeRunId={activeRunId}
+                streamError={forensicStreamError}
+                cancelling={cancellingForensic}
+                onCancel={() => void handleCancelForensicRun()}
+                onOpenReport={onOpenRun}
+                onClear={clearLogs}
+                onDismissError={clearForensicStreamError}
+              />
+            </div>
+          ) : (
+            <p className="muted">
+              {t(
+                "启动深度取证后，可在这里查看各模型的进度。",
+                "Start forensics to see the progress of each model.",
+              )}
+            </p>
+          )
+        ) : (
+          <>
+            {quickResults.length > 1 && (
+              <div className="quick-batch-results">
+                <div className="row-between">
+                  <strong className="text-sm">
+                    {t("按模型查看结果", "Results by model")}
+                  </strong>
+                  <span className="muted mono" aria-live="polite">
+                    {quickResults.filter((r) => !isPending(r)).length} /{" "}
+                    {quickResults.length}
+                  </span>
+                </div>
+                <div className="quick-batch-list">
+                  {quickResults.map((row) => {
+                    const verdict =
+                      row.status === "completed"
+                        ? row.report?.analysis.verdict
+                        : undefined;
+                    const top =
+                      row.report?.analysis.primaryCandidates[0]?.modelId;
+                    return (
+                      <button
+                        key={row.model}
+                        type="button"
+                        className="quick-batch-row"
+                        aria-pressed={current === row}
+                        onClick={() => setSelectedModel(row.model)}
+                      >
+                        <span className="stack-xs min-w-0">
+                          <strong className="mono">{row.model}</strong>
+                          {top && (
+                            <span className="muted mono text-xs">
+                              Top 1 · {top}
+                            </span>
+                          )}
+                        </span>
+                        <StatusPill
+                          tone={toneForStatus(verdict ?? row.status)}
+                          label={
+                            verdict
+                              ? formatVerdict(verdict, locale)
+                              : formatStatus(row.status, locale)
+                          }
+                        />
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+            {current &&
+              (current.status === "failed" ||
+                current.status === "cancelled" ||
+                current.status === "pending") && (
+                <div className="stack-sm mb-md quick-batch-message">
+                  <strong className="mono">{current.model}</strong>
+                  <span>
+                    {current.status === "failed" && report
+                      ? current.error ||
+                        t(
+                          "上游没有返回有效回复。",
+                          "The upstream returned no valid replies.",
+                        )
+                      : (current.error ?? formatStatus(current.status, locale))}
+                  </span>
+                  {canRetry && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => void runQuickSequenceDetect(current.model)}
+                    >
+                      {t("仅重试此模型", "Retry this model")}
+                    </button>
+                  )}
+                </div>
+              )}
+            {(!current || report || current.status === "running") && (
+              <SequenceResultPanel
+                analysis={report?.analysis ?? null}
+                loading={current?.status === "running"}
+                loadingTarget={current?.model}
+                mode="api"
+                onPreview={
+                  report && onPreviewReport
+                    ? () => onPreviewReport(report)
+                    : undefined
                 }
-              : undefined
-          }
-          onShareCard={
-            apiSeqAnalysis && onShareCard
-              ? () => {
-                  const item = buildCurrentReportInput();
-                  if (item) onShareCard(item);
+                onShareCard={
+                  report && onShareCard ? () => onShareCard(report) : undefined
                 }
-              : undefined
-          }
-          onExportPdf={
-            apiSeqAnalysis && onExportPdf
-              ? () => {
-                  const item = buildCurrentReportInput();
-                  if (item) onExportPdf(item);
+                onExportPdf={
+                  report && onExportPdf ? () => onExportPdf(report) : undefined
                 }
-              : undefined
-          }
-          onExport={apiSeqAnalysis ? handleExportCurrent : undefined}
-          onRetryPrecision={() =>
-            void runQuickSequenceDetect({
-              seqProtocol: "multilingual-random-v1",
-              detectSpeed: "precision",
-            })
-          }
-          onJumpToEnroll={onJumpToEnroll}
-        />
+                onExport={report ? handleExportCurrent : undefined}
+                onRetryPrecision={
+                  canRetry
+                    ? () => void runQuickSequenceDetect(current.model, true)
+                    : undefined
+                }
+                onJumpToEnroll={onJumpToEnroll}
+              />
+            )}
+          </>
+        )}
       </section>
     </div>
   );

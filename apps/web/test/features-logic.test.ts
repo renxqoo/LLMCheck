@@ -1,3 +1,17 @@
+import {
+  compactPastedSequenceOutput,
+  parsePastedSequence,
+} from "@llmcheck/fingerprint/sequence-input";
+import { renderShareCardCanvas } from "../src/shared/ui/ShareCardModal.tsx";
+import { countCaseMatrixVariants } from "@llmcheck/spec";
+import {
+  staleRunSummaryId,
+  rerunScope,
+} from "../src/shared/utils/runStatus.ts";
+import { HomeView } from "../src/features/home/HomeView.tsx";
+import { RunOutcomePill } from "../src/shared/ui/StatusPill.tsx";
+import { parseCsvModels, toggleItem } from "../src/shared/utils/collections.ts";
+import { effectiveInputTokens } from "@llmcheck/protocols/usage";
 import { describe, expect, test } from "bun:test";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -8,6 +22,8 @@ import {
   ModalityIdSchema,
   PresetIdSchema,
   RunPlanInputSchema,
+  RunRequestSchema,
+  RunStatusSchema,
   SequenceAnalyzeInputSchema,
   TargetCreateInputSchema,
   type MonitorHeatmap,
@@ -19,7 +35,6 @@ import {
 import { ApiError } from "../src/api/client.ts";
 import {
   buildUniqueCandidateLabels,
-  compactPastedSequenceOutput,
   formatFollowupReasons,
   formatForensicEvent,
   verdictAlertVariant,
@@ -32,6 +47,7 @@ import {
   buildRunHtmlReport,
   buildRunMarkdownReport,
 } from "../src/features/runs/runReportRenderer.ts";
+import { RunVisualOverview } from "../src/features/runs/RunVisualOverview.tsx";
 import {
   buildRunDiagnosticHighlights,
   buildRunRecommendation,
@@ -42,7 +58,6 @@ import {
 } from "../src/features/runs/CasesDiagnosticsTab.tsx";
 import {
   computeCaseKvSummary,
-  computeEffectiveInputTokens,
   computeEnrichedRunMetrics,
   extractAgentStepTelemetry,
   resolveCaseWaterfall,
@@ -58,10 +73,7 @@ import {
 } from "../src/shared/i18n/formatters.ts";
 import {
   buildDiscoveryConnection,
-  buildDiscoveryEndpointKey,
   isAutoDiscoverableUrl,
-  parseCsvModels,
-  toggleCsvModel,
 } from "../src/shared/ui/ModelDiscoveryPicker.tsx";
 import { I18nProvider } from "../src/shared/i18n/index.tsx";
 import {
@@ -89,14 +101,12 @@ import {
   sanitizeTargetName,
 } from "../src/features/monitors/CreateMonitorCard.tsx";
 import { buildMonitorTrendBuckets } from "../src/features/monitors/MonitorTrend.tsx";
-import { formatWorkbenchRunEvent } from "../src/features/workbench/LiveTelemetryCard.tsx";
 import {
   CONTEXT_DEPTHS,
   CURSOR_LONG_TASK_TEMPLATES,
   MODALITY_OPTIONS,
   PRESET_OPTIONS,
   STANDARD_LONG_TASK_TEMPLATES,
-  buildEffectiveRunPayload,
   buildRunPayload,
   createInitialWorkbenchState,
   isCursorChainActive,
@@ -108,7 +118,7 @@ import { CheckTaskConfigCard } from "../src/features/channel-checks/CheckTaskCon
 import {
   analyzeTestSetReadiness,
   buildVerdictTierPreviews,
-  countCaseMatrixVariants,
+  createBlankCustomCase,
   createStarterTestSetDraft,
   duplicateCustomCase,
   formatRuleTargetValue,
@@ -135,8 +145,11 @@ import { METRIC_CATALOG } from "@llmcheck/spec";
 function createValidCheckInput(
   overrides: Partial<ChannelCheckValidationInput> = {},
 ): ChannelCheckValidationInput {
+  const saved = overrides.saved ?? [savedChannel("relay-a")];
   return {
-    saved: ["relay-a"],
+    saved,
+    targets: saved,
+    testSets: overrides.testSet ? [overrides.testSet] : [],
     temporary: false,
     url: "",
     key: "",
@@ -148,9 +161,14 @@ function createValidCheckInput(
     tasks: ["cursor-chain"],
     steps: 30,
     rounds: 1,
+    concurrency: 3,
     maxUsd: 1,
     ...overrides,
   };
+}
+
+function savedChannel(name: string) {
+  return { name, id: "tgt_a", updatedAt: "2027-01-01T00:00:00.000Z" };
 }
 
 describe("Workbench buildRunPayload & workbenchReducer", () => {
@@ -163,9 +181,146 @@ describe("Workbench buildRunPayload & workbenchReducer", () => {
     ]).toEqual([...LongTaskTemplateSchema.options]);
   });
 
+  function renderQuickCheck(targets: TargetSummary[]) {
+    return renderToStaticMarkup(
+      React.createElement(HomeView, {
+        targets,
+        runs: [],
+        onNavigateTab: () => {},
+        onOpenRun: () => {},
+        onQuickRunStarted: () => {},
+        onRefreshTargets: () => {},
+      }),
+    );
+  }
+
+  test("direct Quick Check exposes every protocol and keeps key autofill off", () => {
+    const html = renderQuickCheck([]);
+    for (const protocol of ALL_PROTOCOLS) {
+      expect(html).toContain(`value="${protocol}"`);
+    }
+    expect(html.toLowerCase()).toContain('autocomplete="new-password"');
+    expect(html).toContain('type="password"');
+  });
+
+  test("Quick Check submits after direct credentials and stays inline for saved channels", () => {
+    const direct = renderQuickCheck([]);
+    const saved = renderQuickCheck([
+      {
+        ...savedChannel("my relay"),
+        baseUrl: "https://saved.test",
+        protocols: ["openai-chat"],
+        apiKeyPreview: "masked",
+        headers: {},
+        authOverrides: {},
+        queryParams: {},
+        createdAt: "2027-01-01T00:00:00.000Z",
+      },
+    ]);
+    for (const form of [direct, saved]) {
+      expect(form.match(/type="submit"/g)).toHaveLength(1);
+    }
+    expect(direct.indexOf('type="submit"')).toBeGreaterThan(
+      direct.indexOf('type="password"'),
+    );
+    expect(saved).not.toContain('type="password"');
+    const savedBar = saved
+      .split('class="quick-check-bar"')[1]
+      ?.split("</div>")[0];
+    expect(savedBar).toContain('type="submit"');
+  });
+
+  test("a missing or mismatched channel cannot create an unbound run", () => {
+    const state = {
+      ...createInitialWorkbenchState("relay"),
+      baseUrl: "https://old.test",
+      apiKey: "old-key",
+    };
+    for (const channel of [null, savedChannel("other")]) {
+      expect(() => buildRunPayload(state, null, channel)).toThrow(/channel/i);
+    }
+  });
+
+  test("the models shown by the picker exactly match preset and playbook requests", () => {
+    for (const sep of [",", "，", "\n", " , "]) {
+      for (const targetName of ["", "relay"]) {
+        const state = {
+          ...createInitialWorkbenchState(targetName),
+          modelsText: ["a", " a ", "b", ""].join(sep),
+          baseUrl: " https://example.com ",
+          apiKey: " key ",
+        };
+        for (const ts of [null, { name: "custom", id: "ts_a", version: 1 }]) {
+          const request = buildRunPayload(
+            { ...state, testSetName: ts?.name ?? "" },
+            ts,
+            targetName ? savedChannel(targetName) : null,
+          );
+          expect(request.models).toEqual(["a", "b"]);
+          expect(request.apiKey).toBe(targetName ? undefined : "key");
+          expect(request.baseUrl).toBe(
+            targetName ? undefined : "https://example.com",
+          );
+          expect(RunRequestSchema.safeParse(request).success).toBe(true);
+        }
+      }
+    }
+  });
+
+  test("cursor presets and scenario controls are composable in either order", () => {
+    for (const agent of [
+      "pi-agent",
+      "codex-sdk",
+      "claude-agent-sdk",
+    ] as const) {
+      const chain = workbenchReducer(
+        { ...createInitialWorkbenchState("relay"), modelsText: "m" },
+        {
+          type: "SELECT_CURSOR_CHAIN",
+          agents: [agent],
+        },
+      );
+      const combined = workbenchReducer(chain, {
+        type: "TOGGLE_SUITE",
+        suite: "scenario",
+      });
+      for (const state of [
+        combined,
+        workbenchReducer(combined, { type: "APPLY_SCENARIO_OPENAI" }),
+        workbenchReducer(combined, { type: "TOGGLE_SUITE", suite: "scenario" }),
+      ]) {
+        const payload = buildRunPayload(
+          state,
+          null,
+          savedChannel(state.targetName),
+        );
+        expect(payload.drivers).toContain(agent);
+        expect(RunPlanInputSchema.safeParse(payload).success).toBe(true);
+      }
+      for (const state of [
+        workbenchReducer(chain, { type: "CLEAR_CUSTOM_SUITES" }),
+        workbenchReducer(chain, {
+          type: "PATCH",
+          patch: { preset: "standard", customSuites: [] },
+        }),
+      ]) {
+        expect(
+          buildRunPayload(state, null, savedChannel(state.targetName)).drivers,
+        ).toEqual(["raw"]);
+      }
+    }
+  });
+
   test("builds valid default preset payload with saved target and shared CONTEXT_DEPTHS", () => {
-    const state = createInitialWorkbenchState("prod-relay");
-    const payload = buildRunPayload(state);
+    const state = {
+      ...createInitialWorkbenchState("prod-relay"),
+      modelsText: "m",
+    };
+    const payload = buildRunPayload(
+      state,
+      null,
+      savedChannel(state.targetName),
+    );
 
     expect(RunPlanInputSchema.safeParse(payload).success).toBe(true);
     expect(payload.targetName).toBe("prod-relay");
@@ -200,7 +355,7 @@ describe("Workbench buildRunPayload & workbenchReducer", () => {
       },
     });
 
-    const payload = buildRunPayload(state);
+    const payload = buildRunPayload(state, null, null);
     expect(RunPlanInputSchema.safeParse(payload).success).toBe(true);
     expect(payload.targetName).toBeUndefined();
     expect(payload.baseUrl).toBe("https://relay.example.com");
@@ -219,7 +374,10 @@ describe("Workbench buildRunPayload & workbenchReducer", () => {
   });
 
   test("enforces cursor-chain constraints via reducer and adjusts timeouts", () => {
-    let state = createInitialWorkbenchState("prod-relay");
+    let state = {
+      ...createInitialWorkbenchState("prod-relay"),
+      modelsText: "m",
+    };
     state = workbenchReducer(state, {
       type: "SELECT_CURSOR_CHAIN",
       agents: ["codex-sdk", "claude-agent-sdk"],
@@ -254,7 +412,11 @@ describe("Workbench buildRunPayload & workbenchReducer", () => {
     });
     expect(stillOne.selectedDrivers).toEqual(["codex-sdk"]);
 
-    const payload = buildRunPayload(oneAgent);
+    const payload = buildRunPayload(
+      oneAgent,
+      null,
+      savedChannel(oneAgent.targetName),
+    );
     expect(RunPlanInputSchema.safeParse(payload).success).toBe(true);
     expect(payload.budget?.maxUsd).toBe(1);
     expect(payload.budget?.maxTokens).toBeUndefined();
@@ -272,7 +434,10 @@ describe("Workbench buildRunPayload & workbenchReducer", () => {
   });
 
   test("matchesCursorPreset highlights only the exact active Cursor-Chain preset when switching", () => {
-    let state = createInitialWorkbenchState("prod-relay");
+    let state = {
+      ...createInitialWorkbenchState("prod-relay"),
+      modelsText: "m",
+    };
     state = workbenchReducer(state, {
       type: "SELECT_CURSOR_CHAIN",
       agents: ["pi-agent"],
@@ -310,7 +475,10 @@ describe("Workbench buildRunPayload & workbenchReducer", () => {
   });
 
   test("combines scenario suite with cursor-chain and strips cursor drivers if long-task is removed", () => {
-    let state = createInitialWorkbenchState("prod-relay");
+    let state = {
+      ...createInitialWorkbenchState("prod-relay"),
+      modelsText: "m",
+    };
     state = workbenchReducer(state, {
       type: "TOGGLE_SUITE",
       suite: "scenario",
@@ -324,14 +492,18 @@ describe("Workbench buildRunPayload & workbenchReducer", () => {
     expect(state.selectedDrivers).toEqual(["raw", "pi-agent"]);
     expect(state.protocols).toEqual([...ALL_PROTOCOLS]);
 
-    // Removing long-task while cursor template remains drops longTask and filters cursor drivers
+    // Removing long-task drops the cursor template and filters cursor drivers
     const scenarioOnly = workbenchReducer(state, {
       type: "TOGGLE_SUITE",
       suite: "long-task",
     });
     expect(isCursorChainActive(scenarioOnly)).toBe(false);
 
-    const payload = buildRunPayload(scenarioOnly);
+    const payload = buildRunPayload(
+      scenarioOnly,
+      null,
+      savedChannel(scenarioOnly.targetName),
+    );
     expect(payload.longTask).toBeUndefined();
     expect(payload.drivers).toEqual(["raw"]);
     expect(payload.scenarios?.cases).toHaveLength(1);
@@ -362,19 +534,20 @@ describe("Workbench buildRunPayload & workbenchReducer", () => {
       type: "PATCH",
       patch: { scenarioText: "{broken" },
     });
-    expect(() => buildRunPayload(nonScenario)).not.toThrow();
+    const channel = savedChannel(nonScenario.targetName);
+    expect(() => buildRunPayload(nonScenario, null, channel)).not.toThrow();
 
     // Selecting scenario suite triggers readable error during payload build
     const withScenario = workbenchReducer(nonScenario, {
       type: "TOGGLE_SUITE",
       suite: "scenario",
     });
-    expect(() => buildRunPayload(withScenario)).toThrow(
+    expect(() => buildRunPayload(withScenario, null, channel)).toThrow(
       /^Invalid scenario JSON:/,
     );
   });
 
-  test("formatWorkbenchRunEvent supports both Chinese and English SSE log formats", () => {
+  test("formatLiveRunEvent supports both Chinese and English SSE log formats", () => {
     const stepEv: RunEvent = {
       seq: 2,
       runId: "r1",
@@ -386,12 +559,118 @@ describe("Workbench buildRunPayload & workbenchReducer", () => {
       summary: "fetched cursor page 1",
       durationMs: 420,
     };
-    expect(formatWorkbenchRunEvent(stepEv, "zh")).toContain("步骤 1/5");
-    expect(formatWorkbenchRunEvent(stepEv, "en")).toContain("step 1/5");
+    expect(formatLiveRunEvent(stepEv, "zh")).toContain("步骤 1/5");
+    expect(formatLiveRunEvent(stepEv, "en")).toContain("step 1/5");
   });
 });
 
 describe("Channel Checks validation", () => {
+  test("every concurrency choice survives preview and launch without changing the pair count or budget", () => {
+    const set = { name: "custom", id: "ts_a", version: 1 };
+    for (const testSet of [null, set]) {
+      for (let concurrency = 1; concurrency <= 20; concurrency++) {
+        const result = validateChannelCheck(
+          createValidCheckInput({
+            models: ["a", "b", "c", "d"],
+            rounds: 2,
+            maxUsd: 0.4,
+            concurrency,
+            testSet,
+          }),
+        );
+        expect(result.totalRuns).toBe(8);
+        expect(ChannelCheckSchema.parse(result.payload)).toMatchObject({
+          concurrency,
+          rounds: 2,
+          maxUsd: 0.4,
+        });
+      }
+    }
+  });
+
+  test("edited, removed or replaced choices stay blocked until the user reselects them", () => {
+    const original = savedChannel("east");
+    const set = { name: "bar", id: "ts_a", version: 7 };
+    for (const targets of [
+      [],
+      [{ ...original, id: "new" }],
+      [{ ...original, updatedAt: "2027-01-02T00:00:00.000Z" }],
+      [original],
+    ]) {
+      for (const testSets of [
+        [],
+        [{ ...set, id: "new" }],
+        [{ ...set, version: 8 }],
+        [set],
+      ]) {
+        const draft = createValidCheckInput({
+          saved: [original],
+          targets,
+          testSet: set,
+          testSets,
+        });
+        // Workspace refreshes replace object identities even for unchanged records.
+        const result = validateChannelCheck(structuredClone(draft));
+        expect(result.valid).toBe(
+          targets[0] === original && testSets[0] === set,
+        );
+        expect(result.ready).toBe(targets[0] === original);
+        expect(result.payload.testSetName).toBe("bar");
+        expect(result.payload.expectedTestSet).toEqual({
+          id: "ts_a",
+          version: 7,
+        });
+        if (targets[0] && testSets[0]) {
+          const reviewed = validateChannelCheck({
+            ...draft,
+            saved: targets,
+            testSet: testSets[0],
+          });
+          expect(reviewed.valid).toBe(true);
+        }
+      }
+    }
+  });
+
+  test("selection revisions travel with the matching saved channel or playbook, never with temporary credentials", () => {
+    const east = savedChannel("east");
+    const west = {
+      name: "west",
+      id: "tgt_b",
+      updatedAt: "2027-01-02T00:00:00.000Z",
+    };
+    const testSet = { name: "arithmetic", id: "ts_a", version: 12 };
+    for (const saved of [
+      [east, west],
+      [west, east],
+    ]) {
+      const check = validateChannelCheck(
+        createValidCheckInput({
+          saved,
+          testSet,
+          temporary: true,
+          url: "https://temp.example",
+          key: "temp",
+        }),
+      );
+      expect(check.valid).toBe(true);
+      expect(check.payload.connections).toEqual([
+        ...saved.map(({ name, id, updatedAt }) => ({
+          targetName: name,
+          expectedTarget: { id, updatedAt },
+        })),
+        { baseUrl: "https://temp.example", apiKey: "temp" },
+      ]);
+      expect(check.payload).toMatchObject({
+        testSetName: "arithmetic",
+        expectedTestSet: { id: "ts_a", version: 12 },
+        protocols: [],
+        agents: [],
+      });
+      expect(ChannelCheckSchema.parse(check.payload)).toEqual(check.payload);
+    }
+  });
+
   test("parses manual models across ASCII/Chinese commas and whitespace, deduplicating cleanly", () => {
     expect(
       parseManualModels("gpt-5, claude-opus-4-6，gemini-2.5\n o3 "),
@@ -442,9 +721,8 @@ describe("Channel Checks validation", () => {
 
     const tooManyChannels = validateChannelCheck(
       createValidCheckInput({
-        saved: Array.from(
-          { length: MAX_CHECK_CHANNELS + 1 },
-          (_, i) => `ch-${i}`,
+        saved: Array.from({ length: MAX_CHECK_CHANNELS + 1 }, (_, i) =>
+          savedChannel(`ch-${i}`),
         ),
       }),
     );
@@ -503,7 +781,7 @@ describe("Channel Checks validation", () => {
     // Exactly 100 runs (5 channels * 4 models * 5 rounds = 100) is valid
     const atLimit = validateChannelCheck(
       createValidCheckInput({
-        saved: ["c1", "c2", "c3", "c4", "c5"],
+        saved: ["c1", "c2", "c3", "c4", "c5"].map(savedChannel),
         models: ["m1", "m2", "m3", "m4"],
         rounds: 5,
       }),
@@ -514,7 +792,7 @@ describe("Channel Checks validation", () => {
     // 105 runs exceeds MAX_CHECK_RUNS
     const overLimit = validateChannelCheck(
       createValidCheckInput({
-        saved: ["c1", "c2", "c3", "c4", "c5"],
+        saved: ["c1", "c2", "c3", "c4", "c5"].map(savedChannel),
         models: ["m1", "m2", "m3"],
         rounds: 7,
       }),
@@ -693,36 +971,23 @@ describe("Detector v3 helpers & regressions", () => {
     expect(isAutoDiscoverableUrl("ftp://example.com")).toBe(false);
     expect(isAutoDiscoverableUrl("not-a-url")).toBe(false);
 
-    // Endpoint keys deduplicate strictly by target/baseUrl+apiKey (protocol-agnostic)
-    expect(buildDiscoveryEndpointKey({ targetName: "prod-relay" })).toBe(
-      "target:prod-relay",
-    );
-    const k1 = buildDiscoveryEndpointKey({
-      baseUrl: "https://api.vendor.com/v1",
-      apiKey: "sk-1234567890",
-    });
-    const k2 = buildDiscoveryEndpointKey({
-      baseUrl: "https://api.vendor.com/v1",
-      apiKey: "sk-1234567890",
-    });
-    const k3 = buildDiscoveryEndpointKey({
-      baseUrl: "https://api.other.com/v1",
-      apiKey: "sk-1234567890",
-    });
-    expect(k1).toBe(k2);
-    expect(k1).not.toBe(k3);
+    for (const middle of ["", "ax", "1", "中"]) {
+      const key = (variant: string) =>
+        buildDiscoveryConnection({
+          baseUrl: "https://example.com",
+          apiKey: "same" + middle + variant + "tail",
+        });
+      expect(key("A")).not.toEqual(key("B"));
+    }
 
     expect(parseCsvModels("gpt-5, claude-opus-4-6，gpt-5\ngemini-3")).toEqual([
       "gpt-5",
       "claude-opus-4-6",
       "gemini-3",
     ]);
-    expect(toggleCsvModel("gpt-5, claude-opus-4-6", "gemini-3")).toBe(
-      "gpt-5, claude-opus-4-6, gemini-3",
-    );
-    expect(toggleCsvModel("gpt-5, claude-opus-4-6", "gpt-5")).toBe(
-      "claude-opus-4-6",
-    );
+    const chosen = parseCsvModels("gpt-5, claude-opus-4-6");
+    expect(toggleItem(chosen, "gemini-3")).toEqual([...chosen, "gemini-3"]);
+    expect(toggleItem(chosen, "gpt-5")).toEqual(["claude-opus-4-6"]);
   });
 
   test("formatForensicEvent renders meaningful latency, status, and cost lines instead of raw event types", () => {
@@ -914,105 +1179,322 @@ describe("Detector v3 helpers & regressions", () => {
     );
   });
 
-  test("buildRunHtmlReport & buildRunMarkdownReport produce localized A4 print-ready audit reports", () => {
-    const sampleDetail: RunDetail = {
-      id: "run_test_01",
-      targetName: "super-token-gateway",
-      status: "completed",
-      createdAt: "2026-12-28T08:00:00Z",
-      startedAt: "2026-12-28T08:00:00Z",
-      finishedAt: "2026-12-28T08:01:00Z",
-      preset: "standard",
-      rubricId: "relay-production",
-      rubricVersion: "1.0.0",
-      gatePassed: true,
-      gateFailures: [],
+  const sampleDetail: RunDetail = {
+    id: "run_test_01",
+    targetName: "super-token-gateway",
+    status: "completed",
+    createdAt: "2026-12-28T08:00:00Z",
+    startedAt: "2026-12-28T08:00:00Z",
+    finishedAt: "2026-12-28T08:01:00Z",
+    preset: "standard",
+    rubricId: "relay-production",
+    rubricVersion: "1.0.0",
+    gatePassed: true,
+    gateFailures: [],
+    models: ["gpt-5.4"],
+    protocols: ["openai-chat"],
+    suites: ["protocol"],
+    traceMode: "compact",
+    budgetLimitUsd: 5,
+    errorBreakdown: {},
+    totalInputTokens: 1200,
+    totalOutputTokens: 340,
+    estimatedCostUsd: 0.0123,
+    caseTotal: 2,
+    casePassed: 2,
+    caseFailed: 0,
+    caseWarned: 0,
+    caseFlaky: 0,
+    config: {
+      baseUrl: "http://127.0.0.1:8080/v1",
       models: ["gpt-5.4"],
       protocols: ["openai-chat"],
-      suites: ["protocol"],
+      crossProtocolMatrix: false,
+      drivers: ["raw"],
+      preset: "standard",
+      rubric: "relay-production",
       traceMode: "compact",
-      budgetLimitUsd: 5,
-      errorBreakdown: {},
-      totalInputTokens: 1200,
-      totalOutputTokens: 340,
-      estimatedCostUsd: 0.0123,
-      caseTotal: 2,
-      casePassed: 2,
-      caseFailed: 0,
-      caseWarned: 0,
-      caseFlaky: 0,
-      config: {
-        baseUrl: "http://127.0.0.1:8080/v1",
-        models: ["gpt-5.4"],
-        protocols: ["openai-chat"],
-        crossProtocolMatrix: false,
-        drivers: ["raw"],
-        preset: "standard",
-        rubric: "relay-production",
-        traceMode: "compact",
-        concurrency: 2,
+      concurrency: 2,
+    },
+    scorecard: {
+      overall: 94,
+      grade: "A",
+      stability: {
+        score: 96,
+        passedCount: 2,
+        testedCount: 2,
+        highlights: [],
       },
-      scorecard: {
-        overall: 94,
-        grade: "A",
-        stability: {
-          score: 96,
-          passedCount: 2,
-          testedCount: 2,
-          highlights: [],
-        },
-        protocolCompliance: {
-          score: 92,
-          passedCount: 2,
-          testedCount: 2,
-          highlights: [],
-        },
-        billingIntegrity: {
-          score: 0,
-          passedCount: 0,
-          testedCount: 0,
-          highlights: [],
-        },
-        modelAuthenticity: {
-          score: 0,
-          passedCount: 0,
-          testedCount: 0,
-          highlights: [],
-        },
+      protocolCompliance: {
+        score: 92,
+        passedCount: 2,
+        testedCount: 2,
+        highlights: [],
       },
-      cases: [
-        {
-          id: "c1",
-          runId: "run_test_01",
-          seq: 1,
-          caseId: "protocol.openai-chat.basic",
-          suiteId: "protocol",
-          title: "Non-stream connectivity, anti-fake-alive & schema compliance",
-          model: "gpt-5.4",
-          protocol: "openai-chat",
-          driver: "raw",
-          status: "passed",
-          severity: "info",
-          durationMs: 850,
-          attempts: 1,
-          createdAt: "2026-12-28T08:00:05Z",
-          assertions: [
-            {
-              id: "a1",
-              name: "Case execution completed",
-              passed: true,
-              severity: "info",
-              message: "HTTP 200 OK",
-            },
-          ],
-          diagnostics: [],
-          metrics: {},
-          wireIds: [],
-        },
-      ],
-      fingerprintReports: [],
-    };
+      billingIntegrity: {
+        score: 0,
+        passedCount: 0,
+        testedCount: 0,
+        highlights: [],
+      },
+      modelAuthenticity: {
+        score: 0,
+        passedCount: 0,
+        testedCount: 0,
+        highlights: [],
+      },
+    },
+    cases: [
+      {
+        id: "c1",
+        runId: "run_test_01",
+        seq: 1,
+        caseId: "protocol.openai-chat.basic",
+        suiteId: "protocol",
+        title: "Non-stream connectivity, anti-fake-alive & schema compliance",
+        model: "gpt-5.4",
+        protocol: "openai-chat",
+        driver: "raw",
+        status: "passed",
+        severity: "info",
+        durationMs: 850,
+        attempts: 1,
+        createdAt: "2026-12-28T08:00:05Z",
+        assertions: [
+          {
+            id: "a1",
+            name: "Case execution completed",
+            passed: true,
+            severity: "info",
+            message: "HTTP 200 OK",
+          },
+        ],
+        diagnostics: [],
+        metrics: {},
+        wireIds: [],
+      },
+    ],
+    fingerprintReports: [],
+  };
 
+  test("run reports keep decode and E2E measurements separate and distinguish missing cache data from zero", () => {
+    for (const avgDecodeTps of [undefined, 41]) {
+      for (const avgE2eTps of [undefined, 17]) {
+        for (const input of [0, 10]) {
+          const detail: RunDetail = {
+            ...sampleDetail,
+            totalInputTokens: input,
+            economics: {
+              totalEstimatedCostUsd: 0,
+              validOutputTokens: 1,
+              avgDecodeTps,
+              avgE2eTps,
+            },
+            ttftDistribution: { count: 1, p50Ms: 100 },
+          };
+          const overview = renderToStaticMarkup(
+            React.createElement(RunVisualOverview, { detail }),
+          );
+          const label = avgDecodeTps
+            ? "Avg Decode TPS"
+            : avgE2eTps
+              ? "Avg E2E TPS"
+              : "Avg TPS";
+          const speed = avgDecodeTps ?? avgE2eTps;
+          const rate = input ? "0.0%" : "—";
+          expect(overview).toContain(label);
+          expect(overview).toContain(input ? "No cache hit" : "No cache data");
+          const finding = buildRunDiagnosticHighlights(detail, [], "en")[0]!;
+          if (speed)
+            expect(finding.detail).toContain(label + " " + speed + " tok/s");
+          else expect(finding.detail).not.toContain("tok/s");
+          for (const locale of ["zh", "en"] as const) {
+            const html = buildRunHtmlReport(detail, { locale });
+            const md = buildRunMarkdownReport(detail, locale);
+            const cache = locale === "en" ? "KV Cache" : "KV 缓存效率";
+            expect(md).toContain("**" + cache + "**: " + rate);
+            expect(html).toContain(
+              (locale === "en" ? "KV Cache Hit Rate" : "KV 缓存命中率") +
+                '</div><div class="kpi-v">' +
+                rate +
+                "</div>",
+            );
+            for (const [name, value] of [
+              [
+                locale === "en" ? "Avg Decode TPS" : "平均解码速度",
+                avgDecodeTps,
+              ],
+              [locale === "en" ? "Avg E2E TPS" : "平均端到端吞吐", avgE2eTps],
+            ] as const) {
+              expect(md).toContain(
+                name + "=" + (value ? value + " tok/s" : "—"),
+              );
+            }
+          }
+        }
+      }
+    }
+  });
+
+  test("a persisted hit rate without read counts does not imply zero hits", () => {
+    const detail = {
+      ...sampleDetail,
+      cases: [],
+      economics: {
+        totalEstimatedCostUsd: 0,
+        validOutputTokens: 1,
+        cacheHitRatePct: 25,
+      },
+    };
+    for (const report of [
+      renderToStaticMarkup(React.createElement(RunVisualOverview, { detail })),
+      buildRunHtmlReport(detail, { locale: "en" }),
+      buildRunMarkdownReport(detail, "en"),
+    ]) {
+      expect(report).toContain("25.0%");
+      expect(report).not.toMatch(/No cache hit|read 0\b/i);
+    }
+  });
+
+  test("a high grade does not certify untested capabilities or absent streaming", () => {
+    const untested = {
+      score: 0,
+      passedCount: 0,
+      testedCount: 0,
+      highlights: [],
+    };
+    for (const preset of PresetIdSchema.options) {
+      for (const locale of ["zh", "en"] as const) {
+        const detail: RunDetail = {
+          ...sampleDetail,
+          preset,
+          suites: ["protocol"],
+          casePassed: 1,
+          caseTotal: 1,
+          scorecard: { ...sampleDetail.scorecard, stability: untested },
+          cases: [sampleDetail.cases[0]!],
+        };
+        const recommendation = buildRunRecommendation(detail, locale);
+        const findings = buildRunDiagnosticHighlights(detail, [], locale);
+        const report = buildRunHtmlReport(detail, { locale });
+        expect(recommendation.tone).toBe("ok");
+        expect(findings[0]?.id).toBe("all-passed");
+        expect(report).toContain(recommendation.label);
+        for (const text of [
+          recommendation.label,
+          findings[0]!.title,
+          findings[0]!.detail,
+          report,
+        ]) {
+          expect(
+            /主力|建议上线|Recommended Primary|clean streaming|未检出假流式|stability assertions passed/i.test(
+              text,
+            ),
+          ).toBe(false);
+        }
+      }
+    }
+  });
+
+  test("rerun uses recorded failures only and requires an unchanged saved target", () => {
+    const target = { id: "tg1", updatedAt: "2026-12-30T00:00:00Z" };
+    for (const status of [
+      "passed",
+      "warning",
+      "flaky",
+      "skipped",
+      "failed",
+      "error",
+    ] as const) {
+      const detail = {
+        ...sampleDetail,
+        targetId: target.id,
+        caseTotal: 1,
+        config: {
+          ...sampleDetail.config,
+          targetName: sampleDetail.targetName,
+          rerunTargetUpdatedAt: target.updatedAt,
+        },
+        cases: [{ ...sampleDetail.cases[0]!, status }],
+      };
+      expect(rerunScope(detail, [target])).toBe(
+        status === "failed" || status === "error" ? "failed" : "all",
+      );
+      expect(rerunScope(detail, [])).toBeNull();
+      expect(
+        rerunScope({ ...detail, status: "budget_exceeded", caseTotal: 2 }, [
+          target,
+        ]),
+      ).toBeNull();
+      expect(
+        rerunScope(detail, [{ ...target, updatedAt: "2026-12-31T00:00:00Z" }]),
+      ).toBeNull();
+      expect(
+        rerunScope({ ...detail, config: sampleDetail.config }, [target]),
+      ).toBeNull();
+      expect(rerunScope({ ...detail, status: "running" }, [target])).toBeNull();
+    }
+  });
+
+  test("live status, badges and all report templates never promote incomplete or gated audits", () => {
+    for (const status of [
+      "pending",
+      "running",
+      "failed",
+      "cancelled",
+      "budget_exceeded",
+      "aborted_on_restart",
+      "completed",
+    ] as const) {
+      const detail = {
+        ...sampleDetail,
+        status,
+        gatePassed: status !== "completed",
+        casePassed: 0,
+        cases: [{ ...sampleDetail.cases[0]!, status: "warning" as const }],
+      };
+      const pill = renderToStaticMarkup(
+        React.createElement(RunOutcomePill, { run: detail }),
+      );
+      expect(pill).not.toContain("status-dot ok");
+      if (status !== "pending" && status !== "running") {
+        const state = applyRunEventToLiveState(createInitialLiveRunState(), {
+          type: "run.completed",
+          summary: detail,
+          seq: 2,
+          runId: detail.id,
+          timestamp: detail.createdAt,
+        });
+        expect(state.status).toBe(status);
+        expect(state.feed.at(-1)?.tone).not.toBe("ok");
+      }
+      for (const locale of ["zh", "en"] as const) {
+        const recommendation = buildRunRecommendation(detail, locale);
+        expect(recommendation.tone).not.toBe("ok");
+        if (status === "running" || status === "pending") {
+          const finding = buildRunDiagnosticHighlights(detail, [], locale)[0];
+          expect(finding?.id).toBe("running-in-progress");
+          expect(finding?.title).toContain("1/2");
+          expect(buildRunMarkdownReport(detail, locale)).not.toContain(
+            locale === "zh" ? "门禁通过" : "Gate PASS",
+          );
+        }
+        for (const template of [
+          "executive",
+          "clean-print",
+          "forensic",
+        ] as const) {
+          const html = buildRunHtmlReport(detail, { locale, template });
+          expect(html.includes('class="exec-callout ok"')).toBe(false);
+          expect(
+            html.includes(locale === "zh" ? "验收通过" : "Audit Passed"),
+          ).toBe(false);
+        }
+      }
+    }
+  });
+
+  test("buildRunHtmlReport & buildRunMarkdownReport produce localized A4 print-ready audit reports", () => {
     const zhHtml = buildRunHtmlReport(sampleDetail, { locale: "zh" });
     expect(zhHtml).toContain("综合审计报告");
     expect(zhHtml).toContain("执行摘要");
@@ -1037,7 +1519,7 @@ describe("Detector v3 helpers & regressions", () => {
   test("runMetricsHelper computes protocol-aware KV cache hit rates and backfills Agent TTFT/TPS from wires", () => {
     // 1. pi-agent on Responses API (cacheRead > inputTokens -> exclusive accounting)
     expect(
-      computeEffectiveInputTokens(
+      effectiveInputTokens(
         { inputTokens: 6108, cacheReadInputTokens: 35328, outputTokens: 1238 },
         "openai-responses",
       ),
@@ -1045,7 +1527,7 @@ describe("Detector v3 helpers & regressions", () => {
 
     // 2. OpenAI Chat standard inclusive cached_tokens (cacheRead <= inputTokens)
     expect(
-      computeEffectiveInputTokens(
+      effectiveInputTokens(
         { inputTokens: 706, cacheReadInputTokens: 384, outputTokens: 127 },
         "openai-chat",
       ),
@@ -1053,7 +1535,7 @@ describe("Detector v3 helpers & regressions", () => {
 
     // 3. Anthropic Messages exclusive cache accounting
     expect(
-      computeEffectiveInputTokens(
+      effectiveInputTokens(
         {
           inputTokens: 445,
           cacheReadInputTokens: 256,
@@ -1066,7 +1548,7 @@ describe("Detector v3 helpers & regressions", () => {
 
     // 4. OpenAI Responses inclusive cache_write + cache_read (e.g. Codex SDK)
     expect(
-      computeEffectiveInputTokens(
+      effectiveInputTokens(
         {
           inputTokens: 102505,
           cacheReadInputTokens: 93840,
@@ -1079,7 +1561,7 @@ describe("Detector v3 helpers & regressions", () => {
 
     // 5. Gemini thinking + caching (thoughtsTokenCount excluded from candidatesTokenCount, cached included in promptTokenCount)
     expect(
-      computeEffectiveInputTokens(
+      effectiveInputTokens(
         {
           inputTokens: 1000,
           cacheReadInputTokens: 400,
@@ -1093,7 +1575,7 @@ describe("Detector v3 helpers & regressions", () => {
 
     // 6. Non-finite/negative tokens safely clamp to 0
     expect(
-      computeEffectiveInputTokens(
+      effectiveInputTokens(
         {
           inputTokens: Number.NaN,
           cacheReadInputTokens: Number.POSITIVE_INFINITY,
@@ -1323,6 +1805,19 @@ describe("Detector v3 helpers & regressions", () => {
 
     const wf = resolveCaseWaterfall(agentDetail.cases[0]!, wires);
     expect(wf?.ttftMs).toBe(322.5);
+    // Counts alone carry no evidence of output frames, even with a known TTFB.
+    for (const n of [1, 2, 30]) {
+      const noOutput = Array.from({ length: n }, () => ({
+        ...wires[0]!,
+        timings: { ...wires[0]!.timings, ttftMs: undefined },
+      }));
+      const partial = resolveCaseWaterfall(agentDetail.cases[0]!, noOutput);
+      expect(partial?.ttftMs).toBeUndefined();
+      expect(partial?.decodeTps).toBeUndefined();
+      expect(
+        computeEnrichedRunMetrics(agentDetail, noOutput).ttftDistribution,
+      ).toBeUndefined();
+    }
     expect(wf?.e2eTps).toBeGreaterThan(0);
     expect(wf?.prefillTps).toBeGreaterThan(0);
 
@@ -1588,8 +2083,12 @@ describe("Detector v3 helpers & regressions", () => {
     );
     // openai-chat has decodeTps=331 from lookup.stream; answer.json e2eTps=2.32 must NOT dilute it
     expect(chatProto?.tps).toBe(331);
+    expect(chatProto?.avgDecodeTps).toBe(331);
+    expect(chatProto?.avgE2eTps).toBe(4.7);
     // openai-responses has no decodeTps; falls back cleanly to mean(e2eTps)
     expect(respProto?.tps).toBe(25.9);
+    expect(respProto?.avgDecodeTps).toBeUndefined();
+    expect(respProto?.avgE2eTps).toBe(25.9);
 
     const htmlZh = buildRunHtmlReport(detail, { locale: "zh" });
     expect(htmlZh).toContain("非流式");
@@ -1975,67 +2474,77 @@ describe("TestSets UX helpers: localization, type-aware operators, readiness & v
   });
 
   test("CheckTaskConfigCard renders Custom TestSet summary card exactly once", () => {
-    const html = renderToStaticMarkup(
-      React.createElement(
-        I18nProvider,
-        null,
-        React.createElement(CheckTaskConfigCard, {
-          drivers: [],
-          testSets: [
-            {
-              id: "ts_1",
-              name: "my-bar",
-              title: "Unique Production Bar",
-              description: "desc",
-              tags: [],
-              version: 2,
-              probeCount: 2,
-              caseCount: 3,
-              ruleCount: 4,
-              hasAiReview: false,
-              createdAt: "2026-01-01T00:00:00.000Z",
-              updatedAt: "2026-01-01T00:00:00.000Z",
+    const selectedTestSet = {
+      id: "ts_1",
+      name: "my-bar",
+      title: "Unique Production Bar",
+      description: "desc",
+      tags: [],
+      version: 2,
+      defaultConcurrency: 2,
+      probeCount: 2,
+      caseCount: 3,
+      ruleCount: 4,
+      hasAiReview: false,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    };
+    const render = (staleTestSet: boolean) =>
+      renderToStaticMarkup(
+        React.createElement(
+          I18nProvider,
+          null,
+          React.createElement(CheckTaskConfigCard, {
+            drivers: [],
+            testSets: staleTestSet ? [] : [selectedTestSet],
+            selectedTestSet,
+            staleTestSet,
+            level: "quick",
+            levelLabels: {
+              quick: "Quick",
+              standard: "Standard",
+              thorough: "Thorough",
+              agent: "Agent",
             },
-          ],
-          testSetName: "my-bar",
-          level: "quick",
-          levelLabels: {
-            quick: "Quick",
-            standard: "Standard",
-            thorough: "Thorough",
-            agent: "Agent",
-          },
-          protocols: ["openai-chat"],
-          agents: [],
-          tasks: ["cursor-chain"],
-          steps: 10,
-          rounds: 2,
-          maxUsd: 1,
-          includePromptCache: false,
-          totalRuns: 2,
-          valid: true,
-          estimate: "",
-          onSelectTestSet: () => undefined,
-          onSelectLevel: () => undefined,
-          onToggleProtocol: () => undefined,
-          onToggleTask: () => undefined,
-          onToggleAgent: () => undefined,
-          onTogglePromptCache: () => undefined,
-          onStepsChange: () => undefined,
-          onRoundsChange: () => undefined,
-          onMaxUsdChange: () => undefined,
-          onPreviewPlan: () => undefined,
-          onStartCheck: () => undefined,
-        }),
-      ),
-    );
+            protocols: ["openai-chat"],
+            agents: [],
+            tasks: ["cursor-chain"],
+            steps: 10,
+            rounds: 2,
+            concurrencyField: "Parallel pairs",
+            maxUsd: 1,
+            includePromptCache: false,
+            totalRuns: 2,
+            valid: !staleTestSet,
+            estimate: "",
+            onSelectTestSet: () => undefined,
+            onSelectLevel: () => undefined,
+            onToggleProtocol: () => undefined,
+            onToggleTask: () => undefined,
+            onToggleAgent: () => undefined,
+            onTogglePromptCache: () => undefined,
+            onStepsChange: () => undefined,
+            onRoundsChange: () => undefined,
+            onMaxUsdChange: () => undefined,
+            onPreviewPlan: () => undefined,
+            onStartCheck: () => undefined,
+          }),
+        ),
+      );
+    const html = render(false);
+    expect(html).toContain("Parallel pairs");
     const occurrences = html.split("Unique Production Bar").length - 1;
     // Appears once in <option> and once in the summary card (never 3x duplicated!)
     expect(occurrences).toBe(2);
     expect(html.split("inset-tile stack-xs mb-md").length - 1).toBe(1);
+    const removed = render(true);
+    expect(removed).toMatch(/<option[^>]*disabled[^>]*selected[^>]*>my-bar/);
+    expect(removed).not.toContain("Unique Production Bar");
+    expect(removed).not.toContain("Quick");
+    expect(removed.match(/<button[^>]*disabled/g)).toHaveLength(2);
   });
 
-  test("TestSets helpers count defaultMatrix/efforts/variants, format between cleanly, and buildEffectiveRunPayload clears deleted TestSet", () => {
+  test("TestSets helpers count defaultMatrix/efforts/variants, format between cleanly, and require explicit selection after playbook deletion", () => {
     const baseCase = {
       id: "c1",
       tags: [],
@@ -2075,17 +2584,33 @@ describe("TestSets UX helpers: localization, type-aware operators, readiness & v
       testSetName: "deleted-bar",
       modelsText: "gpt-5",
     };
-    const activePayload = buildEffectiveRunPayload(state, {
-      name: "deleted-bar",
-    });
+    const channel = savedChannel(state.targetName);
+    const activePayload = buildRunPayload(
+      state,
+      {
+        name: "deleted-bar",
+        id: "ts_a",
+        version: 1,
+      },
+      channel,
+    );
     expect("testSetName" in activePayload && activePayload.testSetName).toBe(
       "deleted-bar",
     );
     expect("protocols" in activePayload).toBe(false);
 
-    const fallbackPayload = buildEffectiveRunPayload(state, null);
-    expect("testSetName" in fallbackPayload).toBe(false);
-    expect("protocols" in fallbackPayload).toBe(true);
+    for (const missing of [null, { name: "other", id: "ts_b", version: 1 }]) {
+      expect(() => buildRunPayload(state, missing, channel)).toThrow(
+        /playbook/i,
+      );
+    }
+    const preset = buildRunPayload(
+      { ...state, testSetName: "" },
+      null,
+      channel,
+    );
+    expect("testSetName" in preset).toBe(false);
+    expect("protocols" in preset).toBe(true);
   });
 
   test("run diagnostics, reports, and CasesDiagnosticsTab surface early termination reasons and multi-model filters", () => {
@@ -2695,6 +3220,42 @@ describe("TestSets UX helpers: localization, type-aware operators, readiness & v
     expect(computeCaseKvSummary(mixedDetail.cases[1]!).fakeCacheSuspected).toBe(
       true,
     );
+    for (const protocol of ALL_PROTOCOLS) {
+      for (const read of [1, 87, 100]) {
+        const item = {
+          ...mixedDetail.cases[1]!,
+          protocol,
+          usage: {
+            inputTokens: 100,
+            cacheReadInputTokens: read,
+            outputTokens: 20,
+            reasoningTokens: 7,
+          },
+        };
+        const kv = computeCaseKvSummary(item);
+        expect(kv.cacheHitRatePct).toBe(0);
+        expect(kv.cacheSavingsPct).toBe(0);
+        expect(kv.speedupRatio).toBeUndefined();
+        expect(kv.cacheRead).toBe(read);
+        expect(kv.outputTokens).toBe(protocol === "gemini-generate" ? 27 : 20);
+      }
+    }
+    // Rounding a nonzero hit rate down to 0.0% is not evidence of fabrication.
+    for (const inputTokens of [3000, 10000, 50000]) {
+      const lowRate = {
+        ...mixedDetail,
+        cases: [
+          {
+            ...mixedDetail.cases[0]!,
+            usage: { inputTokens, cacheReadInputTokens: 1 },
+            usageAudit: undefined,
+          },
+        ],
+      };
+      expect(
+        buildRunHtmlReport(lowRate, { locale: "zh", wires: [] }),
+      ).not.toContain("疑似伪缓存 · 报读");
+    }
     // Pure-fake run recomputes cacheHitRatePct = 0 even when persisted detail.economics holds stale non-zero hitRate
     const pureFakeDetail: RunDetail = {
       ...mixedDetail,
@@ -2729,6 +3290,7 @@ describe("TestSets UX helpers: localization, type-aware operators, readiness & v
     // AI Judge input tokens in detail.totalInputTokens must not dilute audited cacheSavingsPct
     const judgeRunDetail: RunDetail = {
       ...mixedDetail,
+      totalOutputTokens: 90_000,
       totalInputTokens: 60_000, // 30_000 audited + 30_000 judge
       economics: {
         ...mixedDetail.economics!,
@@ -2740,6 +3302,9 @@ describe("TestSets UX helpers: localization, type-aware operators, readiness & v
       computeEnrichedRunMetrics(judgeRunDetail, mixedWires).cacheSavingsPct,
     ).toBe(24);
 
+    expect(
+      computeEnrichedRunMetrics(judgeRunDetail, mixedWires).totalOutputTokens,
+    ).toBe(300);
     const mixedFindings = buildRunDiagnosticHighlights(
       mixedDetail,
       mixedWires,
@@ -2760,4 +3325,194 @@ describe("TestSets UX helpers: localization, type-aware operators, readiness & v
     // Fake cache pills must render as fail ("疑似伪缓存"), not pass
     expect(mixedHtml).toContain("疑似伪缓存");
   });
+});
+
+test("matrix preview counts only unbound dimensions of each named variant", () => {
+  const item = createBlankCustomCase([]);
+  for (const stream of [undefined, false, true]) {
+    for (const thinkingMode of [
+      undefined,
+      "default",
+      "enabled",
+      "disabled",
+    ] as const) {
+      for (const thinkingEffort of [undefined, "low", "high"] as const) {
+        const n =
+          (stream === undefined ? 2 : 1) *
+          (thinkingMode === undefined ? 3 : 1) *
+          (thinkingEffort === undefined ? 2 : 1);
+        expect(
+          countCaseMatrixVariants(
+            {
+              ...item,
+              matrix: {
+                variants: [
+                  { id: "all" },
+                  { id: "override", stream, thinkingMode, thinkingEffort },
+                ],
+              },
+            },
+            {
+              streams: [true, false],
+              thinkingModes: ["default", "enabled", "disabled"],
+              thinkingEfforts: ["low", "high"],
+            },
+          ),
+        ).toBe(12 + n);
+      }
+    }
+  }
+});
+
+test("fast completion refreshes only a stale active history entry for the same run", () => {
+  for (const status of RunStatusSchema.options) {
+    for (const previous of RunStatusSchema.options) {
+      for (const id of ["current", "other"]) {
+        const stale = previous === "running" || previous === "pending";
+        const done = status !== "running" && status !== "pending";
+        expect(
+          staleRunSummaryId({ id: "current", status }, [
+            { id, status: previous },
+          ]),
+        ).toBe(id === "current" && stale && done ? id : null);
+      }
+    }
+  }
+});
+
+test("share cards retain metric values and units even when the text is wider than a tile", () => {
+  for (const style of ["light", "dark", "poster"] as const) {
+    for (const charWidth of [16, 12, 9]) {
+      const drawn = new Map<string, number>();
+      const ctx = new Proxy(
+        {
+          measureText: (s: string) => ({ width: s.length * charWidth }),
+          fillText: (s: string, _x: number, _y: number, width: number) =>
+            drawn.set(s, width),
+        },
+        { get: (target, key) => Reflect.get(target, key) ?? (() => {}) },
+      );
+      const canvas = {
+        style: {},
+        getContext: () => ctx,
+      } as unknown as HTMLCanvasElement;
+      const values = ["15507.17 tok/s", "0.01 tok/s", "123456789ms", "99.99%"];
+      renderShareCardCanvas(
+        canvas,
+        {
+          kind: "audit",
+          badge: "Report",
+          title: "relay",
+          subtitle: "m",
+          verdictLabel: "Passed",
+          verdictTone: "ok",
+          scoreText: "100",
+          scoreSub: "A",
+          metrics: values.map((value) => ({ label: "Metric", value })),
+          highlights: [],
+          timestamp: "today",
+          filename: "local",
+        },
+        {
+          style,
+          anonymize: false,
+          footerHint: "",
+          dimHeading: "",
+          findingsHeading: "",
+          caseBarLabel: "",
+        },
+      );
+      for (const value of values) {
+        expect(drawn.has(value)).toBe(true);
+        expect(drawn.get(value)).toBeGreaterThan(0);
+      }
+    }
+  }
+});
+
+test("all four pasted formats preserve the same visible sequence and metering after compaction", () => {
+  const text = "[43,55,91]";
+  const hidden = "123 ".repeat(12_000);
+  const usage = { input_tokens: 21, output_tokens: 14 };
+  for (const events of [
+    [
+      { model: "m", choices: [{ delta: { reasoning_content: hidden } }] },
+      {
+        choices: [
+          { index: 1, delta: { content: "301" } },
+          { index: 0, delta: { content: text } },
+        ],
+        usage: { prompt_tokens: 21, completion_tokens: 14 },
+      },
+    ],
+    [
+      { type: "response.reasoning_summary_text.delta", delta: hidden },
+      { type: "response.output_text.delta", delta: text },
+      {
+        type: "response.completed",
+        response: {
+          model: "m",
+          usage,
+          output: [
+            { type: "message", content: [{ type: "output_text", text }] },
+          ],
+        },
+      },
+    ],
+    [
+      {
+        type: "message_start",
+        message: { model: "m", usage: { input_tokens: 21 } },
+      },
+      {
+        type: "content_block_delta",
+        index: 0,
+        delta: { type: "thinking_delta", thinking: hidden },
+      },
+      {
+        type: "content_block_start",
+        index: 1,
+        content_block: { type: "text", text: "" },
+      },
+      {
+        type: "content_block_delta",
+        index: 1,
+        delta: { type: "text_delta", text },
+      },
+      { type: "content_block_stop", index: 1 },
+      { type: "message_delta", usage: { output_tokens: 14 } },
+    ],
+    [
+      {
+        modelVersion: "m",
+        usageMetadata: { promptTokenCount: 21, candidatesTokenCount: 14 },
+        candidates: [
+          {
+            content: { parts: [{ thought: true, text: hidden }, { text }] },
+            finishReason: "STOP",
+          },
+        ],
+      },
+    ],
+  ]) {
+    for (const eol of ["\r", "\n", "\r\n"]) {
+      const raw = events
+        .map((e) => "data: " + JSON.stringify(e))
+        .join(eol + eol);
+      const compact = compactPastedSequenceOutput(raw);
+      expect(compact.length).toBeLessThan(2000);
+      expect(compactPastedSequenceOutput(compact)).toBe(compact);
+      for (const source of [raw, compact]) {
+        const { parsed, unwrapped } = parsePastedSequence(source);
+        expect(parsed.numbers).toEqual([43, 55, 91]);
+        expect(unwrapped).toMatchObject({
+          format: "sse",
+          text,
+          echoedModel: "m",
+          inputTokens: 21,
+          outputTokens: 14,
+        });
+      }
+    }
+  }
 });

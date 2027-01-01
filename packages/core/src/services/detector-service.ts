@@ -26,17 +26,18 @@ import type {
   BlindTestSubmit,
   CalibrateInput,
   DetectorBankStatus,
+  DetectorCheckRequest,
   DetectorEnrollInput,
   DetectorSyncInput,
   LocalShellCommandInput,
   LocalShellCommandOutput,
   ModelFingerprintProfile,
   ProfileBundle,
-  ProtocolId,
   SequenceAnalyzeInput,
   SequenceChallengeRequest,
   SequenceChallengeSet,
   SequenceDetectorAnalysis,
+  TargetConnection,
 } from "@llmcheck/spec";
 import { redactUnknownValue, validateOutboundUrl } from "@llmcheck/wire-proxy";
 import type { RelayStore } from "../storage/interfaces.ts";
@@ -45,24 +46,25 @@ import {
   type CalibrationJobRecord,
   type CalibrationJobStreamEvent,
 } from "./calibration-job-manager.ts";
+import { getSavedTarget } from "./connection-resolver.ts";
 import type { ProxySessionManager } from "./proxy-session.ts";
 
-export interface DetectorCheckParams {
-  readonly targetName?: string;
-  readonly baseUrl?: string;
-  readonly apiKey?: string;
-  readonly protocol: ProtocolId;
-  readonly claimedModel: string;
-  readonly sequenceProtocol?: "adaptive128-v2" | "multilingual-random-v1";
-  readonly mode?: "standard" | "precision";
-  readonly includeAbilityQuickCheck?: boolean;
-  readonly seed?: number;
+function detectorConnection({
+  targetName,
+  expectedTarget,
+  baseUrl,
+  apiKey,
+}: TargetConnection): TargetConnection {
+  return { targetName, expectedTarget, baseUrl, apiKey };
 }
 
 export interface DetectorServiceOptions {
   readonly store: Pick<
     RelayStore,
-    "dataDir" | "saveFingerprintProfile" | "saveFingerprintProfilesBatch"
+    | "dataDir"
+    | "getTargetByName"
+    | "saveFingerprintProfile"
+    | "saveFingerprintProfilesBatch"
   >;
   readonly fingerprintRegistry: FingerprintProfileRegistry;
   readonly proxySession: ProxySessionManager;
@@ -135,11 +137,7 @@ export class DetectorService {
         runIdPrefix: "cal",
         caseId: "fingerprint.calibrate",
         protocol: input.protocol,
-        connection: {
-          targetName: input.targetName,
-          baseUrl: input.baseUrl,
-          apiKey: input.apiKey,
-        },
+        connection: detectorConnection(input),
         resolveOptions: {
           allowEnvRefs: opts?.allowEnvRefs ?? this.allowEnvRefs,
           allowAnonymousFallback: false,
@@ -180,6 +178,11 @@ export class DetectorService {
     input: CalibrateInput,
     opts?: { allowEnvRefs?: boolean },
   ): CalibrationJobRecord {
+    // Reject stale selections before returning 202. The worker checks again
+    // when it resolves the connection, in case the channel changed in between.
+    if (input.targetName && input.expectedTarget) {
+      getSavedTarget(this.store, input.targetName, input.expectedTarget);
+    }
     // Reserve concurrency slot synchronously so callers get immediate HTTP 429
     // instead of 202 Accepted followed by an asynchronous slot-exhaustion failure.
     this.proxySession.tryReserveSlot();
@@ -267,7 +270,7 @@ export class DetectorService {
   }
 
   async runDetectorCheck(
-    params: DetectorCheckParams,
+    params: DetectorCheckRequest,
     opts?: { allowEnvRefs?: boolean; signal?: AbortSignal },
   ): Promise<SequenceDetectorAnalysis> {
     return this.proxySession.withEphemeralRoute(
@@ -275,11 +278,7 @@ export class DetectorService {
         runIdPrefix: "det",
         caseId: "detector.check",
         protocol: params.protocol,
-        connection: {
-          targetName: params.targetName,
-          baseUrl: params.baseUrl,
-          apiKey: params.apiKey,
-        },
+        connection: detectorConnection(params),
         resolveOptions: {
           allowEnvRefs: opts?.allowEnvRefs ?? this.allowEnvRefs,
         },
@@ -317,11 +316,7 @@ export class DetectorService {
         runIdPrefix: "enr",
         caseId: "detector.enroll",
         protocol: input.protocol,
-        connection: {
-          targetName: input.targetName,
-          baseUrl: input.baseUrl,
-          apiKey: input.apiKey,
-        },
+        connection: detectorConnection(input),
         resolveOptions: {
           allowEnvRefs: opts?.allowEnvRefs ?? this.allowEnvRefs,
         },

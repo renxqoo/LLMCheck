@@ -15,7 +15,7 @@ import {
   streamRunToCompletion,
   type RelayAuditEngine,
 } from "@llmcheck/core";
-import { loadRunPlanWithMeta } from "./config-file.ts";
+import { loadRunPlanFromFile } from "./config-file.ts";
 import { version as CLI_VERSION } from "../package.json";
 import {
   formatBaselineListHuman,
@@ -38,27 +38,20 @@ export interface LLMCheckCliOptions {
   readonly streamLiveEvents?: boolean;
 }
 
-export function deriveCiExitCode(summary: RunSummary): number {
+export function deriveCiExitCode({
+  status,
+  gatePassed,
+  gateFailureCodes,
+}: Pick<RunSummary, "status" | "gatePassed" | "gateFailureCodes">): number {
   if (
-    summary.status === "budget_exceeded" ||
-    summary.status === "failed" ||
-    summary.status === "aborted_on_restart"
+    status === "budget_exceeded" ||
+    status === "failed" ||
+    status === "aborted_on_restart" ||
+    gateFailureCodes?.includes("TAMPERED_MODEL")
   ) {
     return 3;
   }
-  if (summary.gateFailureCodes?.includes("TAMPERED_MODEL")) {
-    return 3;
-  }
-  if (
-    (!summary.gateFailureCodes || summary.gateFailureCodes.length === 0) &&
-    summary.gateFailures.some((f) => f.toLowerCase().includes("tampering"))
-  ) {
-    return 3;
-  }
-  if (!summary.gatePassed) {
-    return 1;
-  }
-  return 0;
+  return status === "completed" && gatePassed ? 0 : 1;
 }
 
 export function createLLMCheckCli(options: LLMCheckCliOptions): ConfiguredCli {
@@ -102,17 +95,16 @@ export function createLLMCheckCli(options: LLMCheckCliOptions): ConfiguredCli {
     }),
     positionalArgs: ["file"] as const,
     dryRunPreview: async (_ctx, input) => {
-      const { plan, explicitKeys } = loadRunPlanWithMeta(input.file);
+      const plan = loadRunPlanFromFile(input.file);
       return {
-        data: await engine.plan(plan, { explicitKeys }),
+        data: await engine.plan(plan),
         meta: { dryRun: true },
       };
     },
     run: async (ctx, input) => {
-      const { plan: planInput, explicitKeys } = loadRunPlanWithMeta(input.file);
+      const planInput = loadRunPlanFromFile(input.file);
       const { summary } = await streamRunToCompletion(engine, planInput, {
         allowEnvRefs: true,
-        explicitKeys,
         signal: ctx.signal,
         onEvent: onRunEvent ? (ev) => onRunEvent(ev) : undefined,
         onComplete: recordRunSummary,

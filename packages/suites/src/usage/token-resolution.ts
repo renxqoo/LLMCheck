@@ -6,6 +6,7 @@ import {
   estimateRequestFramingTokens,
   type LocalTokenizerConfidence,
 } from "@llmcheck/protocols";
+import { probeSignal } from "../helpers/raw-client.ts";
 import type { SuiteExecutionContext } from "../types.ts";
 
 export interface ReferenceTokenResolution {
@@ -28,7 +29,13 @@ export interface ReferenceTokenResolution {
 export async function resolveReferenceTokenCount(
   ctx: Pick<
     SuiteExecutionContext,
-    "proxyBaseUrl" | "apiKey" | "protocol" | "model" | "authScheme" | "signal"
+    | "proxyBaseUrl"
+    | "apiKey"
+    | "protocol"
+    | "model"
+    | "authScheme"
+    | "signal"
+    | "timeoutMs"
   >,
   text: string,
   opts?: {
@@ -52,7 +59,7 @@ export async function resolveReferenceTokenCount(
       model: ctx.model,
       authScheme: ctx.authScheme,
       text,
-      signal: ctx.signal,
+      signal: probeSignal(ctx),
     }).catch(() => undefined);
     if (nativeRes?.ok && nativeRes.inputTokens && nativeRes.inputTokens > 0) {
       nativeCountTokens = nativeRes.inputTokens;

@@ -17,10 +17,8 @@ export {
 } from "./client.ts";
 export {
   parseSseErrorData,
-  parseSseFrameBlock,
   subscribeRunEvents,
   type SseErrorPayload,
-  type SseFrame,
   type SubscribeRunEventsOptions,
 } from "./sse.ts";
 export {
@@ -34,7 +32,6 @@ export { testSetsApi, type TestSetValidationResponse } from "./testSets.ts";
 export { runsApi } from "./runs.ts";
 export {
   detectorApi,
-  type DetectorCheckRequest,
   type DetectorEnrollResponse,
   type DetectorSyncRequest,
   type DetectorSyncResponse,

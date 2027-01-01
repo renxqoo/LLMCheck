@@ -209,6 +209,18 @@ function extractLastJsonObject(raw: string): Record<string, unknown> | null {
 
   for (let i = 0; i < trimmed.length; i++) {
     const ch = trimmed[i]!;
+    // A code fence starts a new region. A literal newline cannot be inside a
+    // JSON string, so recover from unmatched quotes in prose there as well.
+    if (
+      (inString && (ch === "\n" || ch === "\r")) ||
+      (!inString && ch === "`" && trimmed.startsWith("```", i))
+    ) {
+      depth = 0;
+      startIdx = -1;
+      inString = false;
+      escaped = false;
+      continue;
+    }
     if (inString) {
       if (escaped) {
         escaped = false;
@@ -238,17 +250,7 @@ function extractLastJsonObject(raw: string): Record<string, unknown> | null {
       }
     }
   }
-  if (lastValid) return lastValid;
-
-  // Fallback for prose containing an unclosed `{` before a fenced JSON block
-  let lastFenced: Record<string, unknown> | null = null;
-  for (const match of trimmed.matchAll(/```(?:json)?\s*\n?([\s\S]*?)```/gi)) {
-    const body = match[1]?.trim();
-    if (!body) continue;
-    const candidate = parseJsonObjectSafe(body);
-    if (candidate) lastFenced = candidate;
-  }
-  return lastFenced;
+  return lastValid;
 }
 
 export function gradeCspScheduleAnswer(
@@ -275,14 +277,20 @@ export function gradeCspScheduleAnswer(
   const assign: Record<string, number> = {};
   const seenSlots = new Set<number>();
   for (const t of problem.tasks) {
-    const v = Number(parsed[t]);
-    if (!Number.isInteger(v) || v < 1 || v > 5 || seenSlots.has(v)) {
+    const v = parsed[t];
+    if (
+      typeof v !== "number" ||
+      !Number.isInteger(v) ||
+      v < 1 ||
+      v > 5 ||
+      seenSlots.has(v)
+    ) {
       return {
         passed: false,
         score: 0,
         satisfied: 0,
         total: problem.constraints.length,
-        summary: `Invalid or duplicate slot assignment for ${t}: ${String(parsed[t])}`,
+        summary: `Invalid or duplicate slot assignment for ${t}: ${JSON.stringify(v)}`,
       };
     }
     assign[t] = v;

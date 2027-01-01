@@ -39,11 +39,25 @@ function makeTempDir(prefix: string): string {
 }
 
 describe("@llmcheck/core security, redaction & service regressions", () => {
-  test("B1: redacts opaque secrets in FingerprintReport, catch CaseResult, DetectorService response, and withEphemeralRoute errors", async () => {
+  test.each([
+    [
+      "opaque-b1-secret-99887766",
+      "opaque-url-pass-55443322",
+      "opaque-qtok-11223344",
+    ],
+    ["tenant+token.48/3==", "pass@word:with/slash", "q+value&extra=1"],
+    ["literal.[x]$*?", "escaped%value", "opaque#part?key"],
+  ] as const)(
+    "B1: fingerprint evidence, case errors, detector and ephemeral route redact %s",
+    verifyRedaction,
+  );
+
+  async function verifyRedaction(
+    opaqueKey: string,
+    opaqueUrlPass: string,
+    opaqueQuerySecret: string,
+  ) {
     const dir = makeTempDir("rp-t7b-b1-");
-    const opaqueKey = "opaque-b1-secret-99887766";
-    const opaqueUrlPass = "opaque-url-pass-55443322";
-    const opaqueQuerySecret = "opaque-qtok-11223344";
 
     const leakingServer = Bun.serve({
       hostname: "127.0.0.1",
@@ -225,7 +239,7 @@ describe("@llmcheck/core security, redaction & service regressions", () => {
               caseId: "test.plain-err",
               protocol: "openai-chat",
               connection: {
-                baseUrl: `http://user:${opaqueUrlPass}@127.0.0.1:${leakingServer.port}/v1?api_key=${opaqueQuerySecret}`,
+                baseUrl: `http://user:${encodeURIComponent(opaqueUrlPass)}@127.0.0.1:${leakingServer.port}/v1?api_key=${encodeURIComponent(opaqueQuerySecret)}`,
                 apiKey: opaqueKey,
               },
             },
@@ -299,13 +313,19 @@ describe("@llmcheck/core security, redaction & service regressions", () => {
       await leakingServer.stop(true);
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }
 
-  test("B2: RunOrchestrator aborts & awaits sibling workers on fatal worker error, guards finalizeAndEmit single-emit, and hashes effectiveAllowEnvRefs", async () => {
+  test.each([2, 3, 5])(
+    "B2: a fatal insert drains %i workers, finalizes once and isolates idempotency by environment permissions",
+    verifyWorkerCleanup,
+  );
+
+  async function verifyWorkerCleanup(workers: number) {
     const dir = makeTempDir("rp-t7b-b2-");
     let slowRequestStarted = Promise.withResolvers<void>();
     let slowRequestAborted = false;
     let slowRequestFinished = false;
+    let abortedSiblings = 0;
     let requestCounter = 0;
 
     const server = Bun.serve({
@@ -314,7 +334,7 @@ describe("@llmcheck/core security, redaction & service regressions", () => {
       async fetch(req) {
         const idx = ++requestCounter;
         if (idx === 1) {
-          // Wait until sibling worker has actually issued request #2 before
+          // Wait until every sibling has issued its request before the
           // fast request completes and triggers fatal insertCaseResult error.
           await slowRequestStarted.promise;
           return Response.json({
@@ -333,8 +353,7 @@ describe("@llmcheck/core security, redaction & service regressions", () => {
             },
           });
         }
-        // Second concurrent request: holds open until aborted
-        slowRequestStarted.resolve();
+        if (idx === workers) slowRequestStarted.resolve();
         await new Promise<void>((resolve) => {
           if (req.signal.aborted) {
             slowRequestAborted = true;
@@ -352,6 +371,7 @@ describe("@llmcheck/core security, redaction & service regressions", () => {
             { once: true },
           );
         });
+        if (req.signal.aborted) abortedSiblings++;
         // Give the sibling worker a tiny tick before completing response so we verify
         // orchestrator actually awaited sibling completion before finalizing.
         await Bun.sleep(20);
@@ -390,7 +410,7 @@ describe("@llmcheck/core security, redaction & service regressions", () => {
         protocols: ["openai-chat"],
         preset: "smoke",
         suites: ["scenario"],
-        concurrency: 2,
+        concurrency: workers,
         scenarios: {
           cases: [
             {
@@ -400,13 +420,13 @@ describe("@llmcheck/core security, redaction & service regressions", () => {
               prompt: "47+19?",
               expectedText: "66",
             },
-            {
-              id: "slow-sibling",
+            ...Array.from({ length: workers - 1 }, (_, i) => ({
+              id: "slow-sibling-" + i,
               useTools: false,
               streams: [false],
               prompt: "47+19?",
               expectedText: "66",
-            },
+            })),
           ],
         },
       });
@@ -431,6 +451,7 @@ describe("@llmcheck/core security, redaction & service regressions", () => {
       );
       expect(slowRequestAborted).toBe(true);
       expect(slowRequestFinished).toBe(true);
+      expect(abortedSiblings).toBe(workers - 1);
       expect(unhandledRejections).toEqual([]);
       expect(events.filter((e) => e.type === "run.completed").length).toBe(1);
 
@@ -531,12 +552,13 @@ describe("@llmcheck/core security, redaction & service regressions", () => {
         },
         idempotencyKey: "idem-env-flag-check",
       });
-      const h3 = await engine.startRun(idemPlan, { allowEnvRefs: false });
+      const allowEnvRefs = workers % 2 === 1;
+      const h3 = await engine.startRun(idemPlan, { allowEnvRefs });
       await h3.done;
 
       let envConflict: unknown;
       try {
-        await engine.startRun(idemPlan, { allowEnvRefs: true });
+        await engine.startRun(idemPlan, { allowEnvRefs: !allowEnvRefs });
       } catch (err) {
         envConflict = err;
       }
@@ -549,9 +571,21 @@ describe("@llmcheck/core security, redaction & service regressions", () => {
       await server.stop(true);
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }
 
-  test("B3: engine.dispose() coordinates with in-flight runMonitorTick without DB crash or false outage tick, aborts retry backoff cleanly, and alerts.ts handles NaN maxConcurrency + isolates failures", async () => {
+  test.each([
+    [500, Number.NaN],
+    [429, 0],
+    [503, Number.POSITIVE_INFINITY],
+  ] as const)(
+    "B3: disposal suppresses outage ticks, interrupts HTTP %i retries and isolates webhook failures at concurrency %s",
+    verifyMonitorShutdown,
+  );
+
+  async function verifyMonitorShutdown(
+    webhookStatus: number,
+    maxConcurrency: number,
+  ) {
     const dir = makeTempDir("rp-t7b-b3-");
     const dbPath = join(dir, "state.db");
     const requestReceived = Promise.withResolvers<void>();
@@ -645,7 +679,7 @@ describe("@llmcheck/core security, redaction & service regressions", () => {
       fetch() {
         webhookHits += 1;
         firstAttemptHit.resolve();
-        return new Response("upstream error", { status: 500 });
+        return new Response("upstream error", { status: webhookStatus });
       },
     });
     const engine2 = new RelayAuditEngine({
@@ -683,7 +717,7 @@ describe("@llmcheck/core security, redaction & service regressions", () => {
         engine2.startRun = origStartRun;
       }
 
-      // Wait until attempt #1 fails with HTTP 500 and enters 1000ms/4000ms/16000ms retry backoff
+      // Wait for the failed first attempt to enter retry backoff.
       await firstAttemptHit.promise;
       await Bun.sleep(25);
 
@@ -742,7 +776,7 @@ describe("@llmcheck/core security, redaction & service regressions", () => {
       disposedStore.close();
     }
 
-    // B3d. alerts.ts NaN maxConcurrency & per-webhook error isolation
+    // B3d. Invalid concurrency limits must still isolate per-webhook errors.
     const recordedUrls: string[] = [];
     let callCount = 0;
     await dispatchMonitorAlerts({
@@ -785,15 +819,20 @@ describe("@llmcheck/core security, redaction & service regressions", () => {
       consecutiveFailures: 1,
       blockPrivateNetwork: false,
       retryDelaysMs: [0],
-      maxConcurrency: Number.NaN,
+      maxConcurrency,
       fetcher: (async () =>
         new Response("ok", { status: 200 })) as unknown as typeof fetch,
     });
     expect(callCount).toBe(2);
     expect(recordedUrls.length).toBe(1);
-  });
+  }
 
-  test("B4: ChannelCheckService closes cleanly against in-flight start(), awaits batch.done on concurrent cancel(), and formats dynamic concurrency errors", async () => {
+  test.each([1, 3])(
+    "B4: channel checks enforce a %i-batch cap and drain overlapping cancel and close requests",
+    verifyChannelShutdown,
+  );
+
+  async function verifyChannelShutdown(maxConcurrentBatches: number) {
     const planGate = Promise.withResolvers<void>();
     const planEntered = Promise.withResolvers<void>();
     let startRunCalls = 0;
@@ -826,6 +865,7 @@ describe("@llmcheck/core security, redaction & service regressions", () => {
     const svc1 = new ChannelCheckService(
       {
         listTargets: () => [fakeTarget],
+        getTestSet: () => null,
         listDrivers: async () => [],
         plan: async () => {
           planEntered.resolve();
@@ -885,6 +925,7 @@ describe("@llmcheck/core security, redaction & service regressions", () => {
     const svc2 = new ChannelCheckService(
       {
         listTargets: () => [fakeTarget],
+        getTestSet: () => null,
         listDrivers: async () => [],
         plan: async () => ({
           targetLabel: "chan-a",
@@ -951,10 +992,11 @@ describe("@llmcheck/core security, redaction & service regressions", () => {
         },
         getRun: () => null,
       },
-      { maxConcurrentBatches: 1 },
+      { maxConcurrentBatches },
     );
 
     const launched = await svc2.start(checkBody);
+    for (let i = 1; i < maxConcurrentBatches; i++) await svc2.start(checkBody);
     await runStarted.promise;
 
     // B4c. Dynamic error message when maxConcurrentBatches !== 2
@@ -967,17 +1009,18 @@ describe("@llmcheck/core security, redaction & service regressions", () => {
     expect(capErr).toBeInstanceOf(LLMCheckError);
     expect((capErr as LLMCheckError).code).toBe("RATE_LIMITED");
     expect((capErr as LLMCheckError).message).toBe(
-      "Maximum concurrent checks (1) reached",
+      `Maximum concurrent checks (${maxConcurrentBatches}) reached`,
     );
 
     // Concurrent cancel #1, cancel #2, and close() must ALL wait until runFinishGate resolves
     let secondCancelResolvedEarly = false;
+    const closeFirst = maxConcurrentBatches > 1 ? svc2.close() : undefined;
     const c1 = svc2.cancel(launched.id);
     const c2 = svc2.cancel(launched.id).then((rep) => {
       if (!batchFinished) secondCancelResolvedEarly = true;
       return rep;
     });
-    const cl = svc2.close();
+    const cl = closeFirst ?? svc2.close();
 
     await Bun.sleep(40);
     expect(secondCancelResolvedEarly).toBe(false);
@@ -989,16 +1032,27 @@ describe("@llmcheck/core security, redaction & service regressions", () => {
     expect(secondCancelResolvedEarly).toBe(false);
     expect(rep1.status).toBe("cancelled");
     expect(rep2.status).toBe("cancelled");
-  });
+  }
 
-  test("B5: migrateSqliteDatabase uses BEGIN IMMEDIATE to avoid SQLITE_BUSY deadlock, deleteTarget deletes corrupted targets, tryCollectTargetSecrets handles broken targets & URL secrets, and HTML viewer escapes metrics", async () => {
+  test.each([
+    ["WAL", "headers_json"],
+    ["DELETE", "query_params_json"],
+  ] as const)(
+    "B5: concurrent %s migrations, deletion with unreadable %s, URL secret collection and HTML escaping",
+    verifyMigration,
+  );
+
+  async function verifyMigration(
+    journal: "WAL" | "DELETE",
+    column: "headers_json" | "query_params_json",
+  ) {
     const dir = makeTempDir("rp-t7b-b5-");
     const dbPath = join(dir, "concurrent-migrate.db");
 
     try {
-      // Pre-initialize WAL file at user_version = 0
+      // Pre-initialize file at user_version = 0.
       const initDb = new Database(dbPath, { create: true });
-      initDb.exec("PRAGMA journal_mode = WAL;");
+      initDb.exec(`PRAGMA journal_mode = ${journal};`);
       initDb.close();
 
       // Spawn a real second Bun process holding BEGIN IMMEDIATE write lock for 250ms
@@ -1027,6 +1081,7 @@ describe("@llmcheck/core security, redaction & service regressions", () => {
         buf += new TextDecoder().decode(chunk.value);
       }
       reader.releaseLock();
+      expect(buf).toContain("LOCKED");
 
       const mainDb = new Database(dbPath);
       try {
@@ -1054,6 +1109,7 @@ describe("@llmcheck/core security, redaction & service regressions", () => {
           apiKeyRef: "opaque-target-key-123456",
           protocols: ["openai-chat"],
           headers: { "x-secret": "hdr-secret-112233" },
+          queryParams: { token: "query-secret-445566" },
         });
 
         // Verify tryCollectTargetSecrets extracts URL password & sensitive query param
@@ -1067,11 +1123,11 @@ describe("@llmcheck/core security, redaction & service regressions", () => {
         expect(collected).toContain("qsecret-887766");
         expect(collected).toContain("opaque-target-key-123456");
 
-        // Corrupt the encrypted headers_json directly in SQLite so getTargetByName() throws
+        // Corrupt one persisted field so getTargetByName() throws.
         const rawDb = new Database(storeDbPath);
         try {
           rawDb
-            .query("UPDATE targets SET headers_json = ? WHERE id = ?")
+            .query(`UPDATE targets SET ${column} = ? WHERE id = ?`)
             .run("enc:v1:corrupted:ciphertext:data", created.id);
         } finally {
           rawDb.close();
@@ -1084,7 +1140,11 @@ describe("@llmcheck/core security, redaction & service regressions", () => {
         );
 
         // deleteTarget must still succeed without decrypting!
-        expect(store.deleteTarget("corrupted-target")).toBe(true);
+        expect(
+          store.deleteTarget(
+            column === "headers_json" ? "corrupted-target" : created.id,
+          ),
+        ).toBe(true);
         expect(store.deleteTarget(created.id)).toBe(false);
       } finally {
         store.close();
@@ -1114,7 +1174,7 @@ describe("@llmcheck/core security, redaction & service regressions", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }
 });
 
 describe("@llmcheck/core streamRunToCompletion lifecycle regressions", () => {
@@ -1126,10 +1186,19 @@ describe("@llmcheck/core streamRunToCompletion lifecycle regressions", () => {
     preset: "smoke",
   });
 
-  test("B3a: rejects immediately with CANCELLED and zero startRun calls when AbortSignal is already aborted", async () => {
+  test.each([
+    [new Error("pre-aborted"), "Pre-cancelled by caller"],
+    ["reason from scheduler", undefined],
+    [undefined, "已取消"],
+  ] as const)(
+    "B3a: a pre-aborted signal (%s) rejects immediately and starts no run",
+    verifyPreAbort,
+  );
+
+  async function verifyPreAbort(reason: unknown, cancelReason?: string) {
     let startRunCalls = 0;
     const ac = new AbortController();
-    ac.abort(new Error("pre-aborted"));
+    ac.abort(reason);
 
     let caught: unknown;
     try {
@@ -1143,7 +1212,7 @@ describe("@llmcheck/core streamRunToCompletion lifecycle regressions", () => {
         sampleInput,
         {
           signal: ac.signal,
-          cancelReason: "Pre-cancelled by caller",
+          cancelReason,
         },
       );
     } catch (err) {
@@ -1153,10 +1222,17 @@ describe("@llmcheck/core streamRunToCompletion lifecycle regressions", () => {
     expect(startRunCalls).toBe(0);
     expect(caught).toBeInstanceOf(LLMCheckError);
     expect((caught as LLMCheckError).code).toBe("CANCELLED");
-    expect((caught as LLMCheckError).message).toBe("Pre-cancelled by caller");
-  });
+    expect((caught as LLMCheckError).message).toBe(
+      cancelReason ?? "Aborted by caller",
+    );
+  }
 
-  test("B3b: cancels in-flight run and awaits handle.done when onEvent throws, and swallows onAbort cancel rejections", async () => {
+  test.each([1, 2, 7])(
+    "B3b: a consumer failure on event %i drains the run and preserves the first error even if cancellation rejects",
+    verifyConsumerFailure,
+  );
+
+  async function verifyConsumerFailure(failAt: number) {
     let cancelReasonReceived: string | undefined;
     let doneResolved = false;
     const doneGate = Promise.withResolvers<RunSummary>();
@@ -1191,11 +1267,10 @@ describe("@llmcheck/core streamRunToCompletion lifecycle regressions", () => {
 
     const events: AsyncIterable<RunEvent> = {
       [Symbol.asyncIterator]() {
-        let emitted = false;
+        let emitted = 0;
         return {
           async next() {
-            if (!emitted) {
-              emitted = true;
+            if (++emitted === 1) {
               return {
                 done: false as const,
                 value: {
@@ -1208,6 +1283,19 @@ describe("@llmcheck/core streamRunToCompletion lifecycle regressions", () => {
                 },
               };
             }
+            if (emitted <= failAt + 1)
+              return {
+                done: false as const,
+                value: {
+                  type: "budget.updated",
+                  seq: emitted,
+                  runId: dummySummary.id,
+                  timestamp: new Date().toISOString(),
+                  estimatedCostUsd: 0,
+                  budgetLimitUsd: 1,
+                  totalTokens: emitted,
+                },
+              };
             return { done: true as const, value: undefined };
           },
         };
@@ -1215,6 +1303,7 @@ describe("@llmcheck/core streamRunToCompletion lifecycle regressions", () => {
     };
 
     let onCompleteCalled = false;
+    let seen = 0;
     const runPromise = streamRunToCompletion(
       {
         startRun: async () => ({
@@ -1229,13 +1318,14 @@ describe("@llmcheck/core streamRunToCompletion lifecycle regressions", () => {
             cancelReasonReceived = reason;
             // Delay done slightly to verify streamRunToCompletion awaits handle.done
             setTimeout(() => doneGate.resolve(dummySummary), 25);
+            if (failAt > 1) throw new Error("Cancellation failed");
           },
         }),
       },
       sampleInput,
       {
         onEvent: () => {
-          throw new Error("Consumer callback exploded");
+          if (++seen === failAt) throw new Error("Consumer callback exploded");
         },
         onComplete: () => {
           onCompleteCalled = true;
@@ -1251,6 +1341,7 @@ describe("@llmcheck/core streamRunToCompletion lifecycle regressions", () => {
     }
 
     expect(thrown).toBeInstanceOf(Error);
+    expect(seen).toBe(failAt);
     expect((thrown as Error).message).toBe("Consumer callback exploded");
     expect(cancelReasonReceived).toBe("Event consumer failed");
     expect(doneResolved).toBe(true);
@@ -1262,6 +1353,7 @@ describe("@llmcheck/core streamRunToCompletion lifecycle regressions", () => {
     process.on("unhandledRejection", onUnhandled);
     try {
       const abortAc = new AbortController();
+      let abortCalls = 0;
       const abortGate = Promise.withResolvers<void>();
       const abortEvents: AsyncIterable<RunEvent> = {
         [Symbol.asyncIterator]() {
@@ -1281,6 +1373,7 @@ describe("@llmcheck/core streamRunToCompletion lifecycle regressions", () => {
             done: abortGate.promise.then(() => dummySummary),
             subscribeFrom: () => abortEvents,
             cancel: async () => {
+              abortCalls++;
               abortGate.resolve();
               throw new Error("Transient cancel rejection");
             },
@@ -1289,13 +1382,80 @@ describe("@llmcheck/core streamRunToCompletion lifecycle regressions", () => {
         sampleInput,
         { signal: abortAc.signal },
       );
-      await Bun.sleep(10);
+      // Exercise both abort before startRun resolves and abort during stream drain.
+      if (failAt === 1) await Bun.sleep(10);
       abortAc.abort();
       await abortRun;
+      expect(abortCalls).toBe(1);
       await Bun.sleep(20);
       expect(unhandled).toEqual([]);
     } finally {
       process.off("unhandledRejection", onUnhandled);
     }
-  });
+  }
+});
+
+test("INV-13c: slow subscribers receive the complete persisted suffix even across multiple evictions", async () => {
+  for (const capacity of [1, 2, 5]) {
+    for (const after of [0, 1, 4]) {
+      for (const firstBatch of [after + 1, after + capacity + 2]) {
+        const log: RunEvent[] = [];
+        const channel = new RunEventChannel((seq) => log.slice(seq), capacity);
+        const append = (count: number) => {
+          for (let n = 0; n < count; n++) {
+            const event: RunEvent = {
+              seq: channel.nextSeq(),
+              runId: "slow",
+              timestamp: "2026-12-01",
+              type: "budget.updated",
+              totalTokens: log.length,
+              estimatedCostUsd: 0,
+              budgetLimitUsd: 1,
+            };
+            log.push(event);
+            channel.emit(event);
+          }
+        };
+        append(firstBatch);
+        const stream = channel.subscribe(after)[Symbol.asyncIterator]();
+        const received = [(await stream.next()).value];
+        append(capacity + 1);
+        channel.close();
+        for (
+          let next = await stream.next();
+          !next.done;
+          next = await stream.next()
+        ) {
+          received.push(next.value);
+        }
+        expect(received).toEqual(log.slice(after));
+      }
+    }
+  }
+});
+
+test("an event emitted while the iterator is paused needs no further wake-up", async () => {
+  const channel = new RunEventChannel();
+  const ac = new AbortController();
+  const events = channel.subscribe(0, ac.signal)[Symbol.asyncIterator]();
+  for (let i = 1; i <= 3; i++) {
+    const event: RunEvent = {
+      seq: channel.nextSeq(),
+      runId: "live",
+      timestamp: "2026-12-01",
+      type: "budget.updated",
+      totalTokens: i,
+      estimatedCostUsd: 0,
+      budgetLimitUsd: 1,
+    };
+    channel.emit(event);
+    // Cancel at the next turn so a lost wake-up fails deterministically.
+    const cancel = setTimeout(() => ac.abort(), 0);
+    const next = await events.next();
+    clearTimeout(cancel);
+    expect(next.value).toEqual(event);
+  }
+  const pending = events.next();
+  ac.abort();
+  expect((await pending).done).toBe(true);
 });

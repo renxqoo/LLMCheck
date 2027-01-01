@@ -12,6 +12,8 @@ export interface TargetEndpointFieldsProps {
   apiKey: string;
   onApiKeyChange: (next: string) => void;
   rightSlot?: React.ReactNode;
+  rowClassName?: string;
+  directSlot?: React.ReactNode;
   targetLabel?: string;
   directOptionLabel?: string;
   baseUrlLabel?: string;
@@ -56,6 +58,8 @@ export function TargetEndpointFields({
   apiKey,
   onApiKeyChange,
   rightSlot,
+  rowClassName = "field-row",
+  directSlot,
   targetLabel,
   directOptionLabel,
   baseUrlLabel,
@@ -76,6 +80,7 @@ export function TargetEndpointFields({
       return;
     }
     if (targetName && !effectiveTargetName) {
+      userChoseDirectRef.current = true;
       onTargetNameChange("");
       return;
     }
@@ -110,6 +115,7 @@ export function TargetEndpointFields({
           const next = e.target.value;
           userChoseDirectRef.current = next === "";
           onTargetNameChange(next);
+          setShowKey(false);
           if (next) {
             onApiKeyChange("");
           }
@@ -130,7 +136,7 @@ export function TargetEndpointFields({
   return (
     <>
       {rightSlot ? (
-        <div className="field-row">
+        <div className={rowClassName}>
           {targetSelect}
           {rightSlot}
         </div>
@@ -139,7 +145,8 @@ export function TargetEndpointFields({
       )}
 
       {!effectiveTargetName && (
-        <div className="field-row">
+        <div className={directSlot ? "field-row-3 mt-md" : "field-row"}>
+          {directSlot}
           <label className="field">
             {baseUrlLabel ?? t("中转站 Base URL", "Relay Base URL")}
             <input

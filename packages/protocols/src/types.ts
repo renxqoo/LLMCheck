@@ -151,6 +151,8 @@ export interface NormalizedResponse {
   echoedModel?: string;
   systemFingerprint?: string;
   text: string;
+  /** Explicit model refusal, kept separate from answer text. */
+  refusal?: string;
   thinkingText?: string;
   thinkingSignature?: string;
   geminiParts?: Record<string, unknown>[];

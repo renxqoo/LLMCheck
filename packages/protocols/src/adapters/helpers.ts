@@ -1,3 +1,4 @@
+import { joinRelayUrl, mergeQueryParams } from "@llmcheck/wire-proxy/url";
 import type { AuthScheme, ProtocolId, UsageMetrics } from "@llmcheck/spec";
 import type { NormalizedResponse, StreamValidationSummary } from "../types.ts";
 import type {
@@ -22,6 +23,28 @@ export function asRecord(value: unknown): Record<string, unknown> | undefined {
     return value as Record<string, unknown>;
   }
   return undefined;
+}
+
+export function withQueryKey(
+  url: string,
+  apiKey: string,
+  scheme?: AuthScheme,
+): string {
+  return scheme === "query-key"
+    ? mergeQueryParams(url, { key: apiKey }, true)
+    : url;
+}
+
+export function probeUrl(
+  params: { baseUrl: string; apiKey: string; authScheme?: AuthScheme },
+  path: string,
+  search = "",
+): string {
+  return withQueryKey(
+    joinRelayUrl(params.baseUrl, path, search),
+    params.apiKey,
+    params.authScheme,
+  );
 }
 
 /**
@@ -76,7 +99,7 @@ export function buildErrorResponse(params: {
     errorBody: params.errorBody,
     rawBodyText: params.rawBodyText,
     headers: params.headers,
-    ttftMs: params.timings.ttftMs,
+    ttftMs: undefined,
     totalMs: params.timings.totalMs,
     aborted: false,
   };
@@ -127,10 +150,23 @@ export function finalizeSseViolations(params: {
   };
 }
 
+export function isHttpSuccess(status: number): boolean {
+  return status >= 200 && status < 300;
+}
+
+/** NormalizedResponse represents candidate zero, including when frames interleave. */
+export function primaryCandidate(values: unknown) {
+  if (!Array.isArray(values)) return undefined;
+  return asRecord(
+    values.find((value, position) => (value?.index ?? position) === 0),
+  );
+}
+
 export function hasAnyUsageField(usage: UsageMetrics): boolean {
   return (
     usage.inputTokens !== undefined ||
     usage.outputTokens !== undefined ||
+    usage.toolInputTokens !== undefined ||
     usage.reasoningTokens !== undefined ||
     usage.cacheCreationInputTokens !== undefined ||
     usage.cacheReadInputTokens !== undefined ||

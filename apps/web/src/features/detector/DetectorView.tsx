@@ -53,6 +53,7 @@ interface StatusBannerState {
 
 export interface DetectorViewProps {
   targets: TargetSummary[];
+  onRefreshTargets: () => void;
   profiles: ModelFingerprintProfile[];
   runs?: RunSummary[];
   active?: boolean;
@@ -66,6 +67,7 @@ export interface DetectorViewProps {
 
 export function DetectorView({
   targets,
+  onRefreshTargets,
   profiles,
   runs = [],
   active = true,
@@ -92,6 +94,7 @@ export function DetectorView({
   const [history, setHistory] = useState<DetectorHistoryItem[]>(() =>
     loadDetectorHistory(),
   );
+  const [showAllHistory, setShowAllHistory] = useState(false);
   const [selectedHistory, setSelectedHistory] =
     useState<DetectorHistoryItem | null>(null);
   const [previewItem, setPreviewItem] = useState<DetectorReportInput | null>(
@@ -165,8 +168,13 @@ export function DetectorView({
   );
 
   const handleInspectHistory = (item: DetectorHistoryItem) => {
+    // A saved report can be opened while the current batch is still running.
+    if (item.mode === "api") {
+      handleOpenPreview(item);
+      return;
+    }
     setSelectedHistory(item);
-    selectMode(item.mode === "manual" ? "sequence" : "api");
+    selectMode("sequence");
     window.scrollTo({ top: 0, behavior: "smooth" });
   };
 
@@ -312,6 +320,7 @@ export function DetectorView({
   const handleClearHistory = () => {
     saveDetectorHistory([]);
     setHistory([]);
+    setShowAllHistory(false);
     setSelectedHistory(null);
   };
 
@@ -408,12 +417,12 @@ export function DetectorView({
         <div className="tab-panel" hidden={mode !== "api"}>
           <ApiDetectTab
             targets={targets}
+            onRefreshTargets={onRefreshTargets}
             bankStatus={bankStatus}
             runs={runs}
             active={active && mode === "api"}
             onRunStarted={onRunStarted}
             onRunsChanged={onRunsChanged}
-            selectedHistory={selectedHistory}
             onOpenRun={onOpenRun}
             onError={setError}
             onStatus={handleStatus}
@@ -445,6 +454,7 @@ export function DetectorView({
       {visitedModes.has("bundles") && (
         <div className="tab-panel" hidden={mode !== "bundles"}>
           <BankAndBundlesTab
+            onRefreshTargets={onRefreshTargets}
             targets={targets}
             profiles={profiles}
             bankStatus={bankStatus}
@@ -486,7 +496,7 @@ export function DetectorView({
             </button>
           </div>
           <div className="detector-history-list">
-            {history.slice(0, 8).map((item) => {
+            {(showAllHistory ? history : history.slice(0, 8)).map((item) => {
               const top1 = item.analysis.primaryCandidates[0]?.modelId ?? "—";
               const topPct = item.analysis.primaryCandidates[0]
                 ? `${((item.analysis.primaryCandidates[0].probability ?? item.analysis.primaryCandidates[0].similarity) * 100).toFixed(0)}%`
@@ -522,7 +532,9 @@ export function DetectorView({
                       className="btn btn-secondary btn-sm"
                       onClick={() => handleInspectHistory(item)}
                     >
-                      {t("载入", "Open")}
+                      {item.mode === "api"
+                        ? t("查看", "View")
+                        : t("载入", "Open")}
                     </button>
                     <button
                       type="button"
@@ -588,6 +600,21 @@ export function DetectorView({
               );
             })}
           </div>
+          {history.length > 8 && (
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm mt-md"
+              aria-expanded={showAllHistory}
+              onClick={() => setShowAllHistory(!showAllHistory)}
+            >
+              {showAllHistory
+                ? t("收起记录", "Show less")
+                : t(
+                    `查看全部 ${history.length} 条记录`,
+                    `Show all ${history.length} checks`,
+                  )}
+            </button>
+          )}
         </section>
       )}
 

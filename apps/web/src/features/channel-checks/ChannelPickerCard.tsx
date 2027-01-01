@@ -5,7 +5,7 @@ import {
   type TargetSummary,
 } from "@llmcheck/spec";
 import { formatProtocolLabel, useI18n } from "../../shared/i18n/index.tsx";
-import { Icons, InsetTile } from "../../shared/ui/index.ts";
+import { Icons, InsetTile, ModelCatalog } from "../../shared/ui/index.ts";
 import { MAX_CHECK_CHANNELS, MAX_CHECK_MODELS } from "./validation.ts";
 
 interface ChannelPickerCardProps {
@@ -16,23 +16,18 @@ interface ChannelPickerCardProps {
   apiKey: string;
   catalogProtocol: ProtocolId;
   catalogs: string[][];
-  query: string;
   models: string[];
   manual: string;
   connectionCount: number;
-  selectedModelCount: number;
   ready: boolean;
   discovering?: boolean;
-  onToggleSaved: (targetName: string) => void;
+  onToggleSaved: (target: TargetSummary) => void;
   onToggleTemporary: () => void;
   onUrlChange: (value: string) => void;
   onApiKeyChange: (value: string) => void;
   onCatalogProtocolChange: (protocol: ProtocolId) => void;
   onDiscover: () => void;
-  onQueryChange: (value: string) => void;
-  onSelectSharedModels: (shared: string[]) => void;
-  onClearModels: () => void;
-  onToggleModel: (model: string) => void;
+  onModelsChange: (models: string[]) => void;
   onManualChange: (value: string) => void;
 }
 
@@ -44,11 +39,9 @@ export function ChannelPickerCard({
   apiKey,
   catalogProtocol,
   catalogs,
-  query,
   models,
   manual,
   connectionCount,
-  selectedModelCount,
   ready,
   discovering = false,
   onToggleSaved,
@@ -57,10 +50,7 @@ export function ChannelPickerCard({
   onApiKeyChange,
   onCatalogProtocolChange,
   onDiscover,
-  onQueryChange,
-  onSelectSharedModels,
-  onClearModels,
-  onToggleModel,
+  onModelsChange,
   onManualChange,
 }: ChannelPickerCardProps) {
   const { locale, t } = useI18n();
@@ -73,17 +63,12 @@ export function ChannelPickerCard({
   const catalogCounts = useMemo(() => {
     const counts = new Map<string, number>();
     for (const list of catalogs) {
-      for (const model of list) {
+      for (const model of new Set(list)) {
         counts.set(model, (counts.get(model) ?? 0) + 1);
       }
     }
     return counts;
   }, [catalogs]);
-
-  const filtered = useMemo(() => {
-    const q = query.toLowerCase();
-    return [...catalogCounts.keys()].filter((m) => m.toLowerCase().includes(q));
-  }, [catalogCounts, query]);
 
   return (
     <section className="card">
@@ -99,8 +84,8 @@ export function ChannelPickerCard({
         </div>
         <span className="pill">
           {t(
-            `${effectiveReadyChannels} 渠道就绪 · ${selectedModelCount} 模型`,
-            `${effectiveReadyChannels} ready · ${selectedModelCount} models`,
+            `${effectiveReadyChannels} 渠道就绪 · ${models.length} 模型`,
+            `${effectiveReadyChannels} ready · ${models.length} models`,
           )}
         </span>
       </div>
@@ -115,7 +100,7 @@ export function ChannelPickerCard({
               className={`channel-select-card ${isSelected ? "selected" : ""}`}
               aria-pressed={isSelected}
               title={target.baseUrl}
-              onClick={() => onToggleSaved(target.name)}
+              onClick={() => onToggleSaved(target)}
             >
               <span className="channel-check-box" aria-hidden="true">
                 {isSelected && <Icons.Check size={11} />}
@@ -223,117 +208,15 @@ export function ChannelPickerCard({
         </button>
       </div>
 
-      {catalogCounts.size > 0 && (
-        <div className="model-discovery-box compact mt-md">
-          <div className="model-discovery-head">
-            <div className="row row-wrap gap-xs">
-              <span className="model-discovery-label">
-                {t("在线模型目录", "Model Catalog")}
-              </span>
-              <button
-                type="button"
-                className="model-picker-trigger"
-                aria-expanded={catalogExpanded}
-                onClick={() => setCatalogExpanded((v) => !v)}
-              >
-                <span>
-                  {catalogExpanded
-                    ? t(
-                        `收起列表 (${catalogCounts.size})`,
-                        `Hide (${catalogCounts.size})`,
-                      )
-                    : t(
-                        `从 ${catalogCounts.size} 个模型中挑选`,
-                        `Browse ${catalogCounts.size} models`,
-                      )}
-                </span>
-                <Icons.ChevronDown
-                  size={13}
-                  className={catalogExpanded ? "rotate-180" : undefined}
-                />
-              </button>
-            </div>
-            <div className="row gap-xs">
-              <button
-                type="button"
-                className="btn-link-muted"
-                onClick={() =>
-                  onSelectSharedModels(
-                    filtered.filter(
-                      (m) => catalogCounts.get(m) === connectionCount,
-                    ),
-                  )
-                }
-              >
-                {t("选共有模型", "Shared")}
-              </button>
-              {models.length > 0 && (
-                <button
-                  type="button"
-                  className="btn-link-muted"
-                  onClick={onClearModels}
-                >
-                  {t("清空", "Clear")}
-                </button>
-              )}
-            </div>
-          </div>
-
-          {models.length > 0 && (
-            <div className="model-selected-tags">
-              {models.slice(0, 6).map((m) => (
-                <span key={m} className="model-tag-chip mono">
-                  <span>{m}</span>
-                  <button
-                    type="button"
-                    className="model-tag-remove"
-                    aria-label={t(`移除 ${m}`, `Remove ${m}`)}
-                    onClick={() => onToggleModel(m)}
-                  >
-                    <Icons.X size={11} />
-                  </button>
-                </span>
-              ))}
-              {models.length > 6 && (
-                <span className="pill text-xs">+{models.length - 6}</span>
-              )}
-            </div>
-          )}
-
-          {catalogExpanded && (
-            <div className="model-discovery-drawer">
-              <div className="input-search-wrap mb-sm">
-                <input
-                  type="text"
-                  placeholder={t(
-                    `搜索 ${catalogCounts.size} 个模型 ID…`,
-                    `Search ${catalogCounts.size} models…`,
-                  )}
-                  value={query}
-                  onChange={(e) => onQueryChange(e.target.value)}
-                />
-                <span className="input-search-icon">
-                  <Icons.Search size={14} />
-                </span>
-              </div>
-              <div className="model-list">
-                {filtered.map((m) => (
-                  <label key={m} className="model-list-item">
-                    <input
-                      type="checkbox"
-                      checked={models.includes(m)}
-                      onChange={() => onToggleModel(m)}
-                    />
-                    <span>{m}</span>
-                    <small>
-                      {catalogCounts.get(m)}/{connectionCount}
-                    </small>
-                  </label>
-                ))}
-              </div>
-            </div>
-          )}
-        </div>
+      {(catalogCounts.size > 0 || models.length > 0) && (
+        <ModelCatalog
+          models={[...catalogCounts.keys()]}
+          expanded={catalogExpanded}
+          onExpand={setCatalogExpanded}
+          selectedModels={models}
+          onChange={onModelsChange}
+          availability={{ counts: catalogCounts, channels: connectionCount }}
+        />
       )}
 
       <label className="field mt-md">
@@ -371,7 +254,7 @@ export function ChannelPickerCard({
         />
         <InsetTile
           label={t("已选模型", "Models")}
-          value={selectedModelCount}
+          value={models.length}
           sub={t("每渠道全量运行", "Run on every channel")}
         />
       </div>

@@ -1,4 +1,5 @@
-import type { RunDetail, RunSummary, WireExchange } from "@llmcheck/spec";
+import { isRunActive } from "@llmcheck/spec";
+import type { RunDetail, WireExchange } from "@llmcheck/spec";
 import {
   formatDurationCompact,
   formatProtocolCompact,
@@ -9,6 +10,7 @@ import type { StatusTone } from "../../shared/ui/index.ts";
 import {
   classifyCaseStreamMode,
   computeEnrichedRunMetrics,
+  formatRunMeasurements,
   resolveCaseWaterfall,
 } from "./runMetricsHelper.ts";
 
@@ -19,34 +21,11 @@ export interface DiagnosticFinding {
   detail: string;
 }
 
-export type ExclusiveRunBucket = "passed" | "issue" | "cancelled";
-
-export function classifyRunFilterBucket(run: {
-  status: RunSummary["status"];
-  caseFailed: number;
-  scorecard: { grade: RunSummary["scorecard"]["grade"] };
-  evaluation?: RunSummary["evaluation"];
-}): ExclusiveRunBucket {
-  if (run.status === "cancelled" || run.status === "aborted_on_restart") {
-    return "cancelled";
-  }
-  if (
-    run.status === "failed" ||
-    run.status === "budget_exceeded" ||
-    run.scorecard.grade === "F" ||
-    run.caseFailed > 0 ||
-    run.evaluation?.verdict === "fail"
-  ) {
-    return "issue";
-  }
-  return "passed";
-}
-
 export function buildRunRecommendation(
   detail: RunDetail,
   locale: Locale,
 ): { label: string; tone: StatusTone } {
-  if (detail.status === "running") {
+  if (isRunActive(detail.status)) {
     return {
       label: locale === "zh" ? "体检执行中" : "Audit Running",
       tone: "warn",
@@ -70,6 +49,12 @@ export function buildRunRecommendation(
       tone: "err",
     };
   }
+  if (!detail.gatePassed && detail.evaluation?.verdict !== "fail") {
+    return {
+      label: locale === "zh" ? "门禁未通过" : "Quality gate failed",
+      tone: "err",
+    };
+  }
   if (detail.evaluation) {
     return {
       label: detail.evaluation.verdictLabel,
@@ -87,20 +72,24 @@ export function buildRunRecommendation(
       tone: "neutral",
     };
   }
-  if (detail.scorecard.overall >= 85 && detail.caseFailed === 0) {
+  if (
+    detail.scorecard.overall >= 85 &&
+    detail.casePassed > 0 &&
+    detail.casePassed === detail.caseTotal
+  ) {
     return {
-      label: locale === "zh" ? "建议主力上线" : "Recommended Primary",
+      label: locale === "zh" ? "本次检查通过" : "Selected checks passed",
       tone: "ok",
     };
   }
   if (detail.scorecard.overall >= 65) {
     return {
-      label: locale === "zh" ? "备选 · 需关注告警" : "Backup · Review Warnings",
+      label: locale === "zh" ? "请复核用例结果" : "Review case results",
       tone: "warn",
     };
   }
   return {
-    label: locale === "zh" ? "不建议直接上线" : "Not Recommended",
+    label: locale === "zh" ? "本次检查存在风险" : "Issues detected",
     tone: "err",
   };
 }
@@ -111,10 +100,9 @@ export function buildRunDiagnosticHighlights(
   locale: Locale,
 ): DiagnosticFinding[] {
   const findings: DiagnosticFinding[] = [];
-  const metrics = computeEnrichedRunMetrics(detail, wires);
 
-  if (detail.status === "running") {
-    const doneCount = detail.casePassed + detail.caseFailed;
+  if (isRunActive(detail.status)) {
+    const doneCount = detail.cases.length;
     return [
       {
         id: "running-in-progress",
@@ -125,12 +113,13 @@ export function buildRunDiagnosticHighlights(
             : `Audit in progress (${doneCount}/${detail.caseTotal} cases finished)`,
         detail:
           locale === "zh"
-            ? "可在下方「轨迹时间线」或「报文抓包」实时查看每一步请求，完成后将自动生成最终诊断结论。"
-            : "Inspect live steps and captured wires below; the final diagnostic verdict appears once complete.",
+            ? "可在实时执行面板查看当前进度。完成后将自动生成诊断结论。"
+            : "Track progress in the live panel. A final assessment follows completion.",
       },
     ];
   }
 
+  const metrics = computeEnrichedRunMetrics(detail, wires);
   // 0. Early termination / explicit run-level error (timeout, budget cap, cancellation, fatal error)
   const unexecutedCount = Math.max(0, detail.caseTotal - detail.cases.length);
   if (
@@ -249,7 +238,7 @@ export function buildRunDiagnosticHighlights(
   if (detail.caseFailed > 0) {
     const timeoutCases = detail.cases.filter(
       (c) =>
-        c.status === "failed" &&
+        (c.status === "failed" || c.status === "error") &&
         (c.error?.message?.toLowerCase().includes("timed out") ||
           c.assertions.some((a) =>
             a.message.toLowerCase().includes("timed out"),
@@ -338,27 +327,35 @@ export function buildRunDiagnosticHighlights(
 
   if (
     detail.status === "completed" &&
+    detail.gatePassed &&
+    detail.evaluation?.verdict !== "fail" &&
+    !metrics.fakeCacheSuspected &&
     !detail.errorMessage &&
     detail.caseFailed === 0 &&
     detail.casePassed > 0 &&
     detail.casePassed === detail.caseTotal &&
     fakeStreamCases === 0
   ) {
+    const { primary } = formatRunMeasurements(metrics, locale);
+    const speed =
+      metrics.avgDecodeTps !== undefined || metrics.avgE2eTps !== undefined
+        ? `${primary.label} ${primary.value}`
+        : undefined;
     findings.unshift({
       id: "all-passed",
       tone: "ok",
       title:
         locale === "zh"
-          ? `全部 ${detail.casePassed}/${detail.caseTotal} 项检查通过，未检出假流式`
-          : `All ${detail.casePassed}/${detail.caseTotal} checks passed with clean streaming`,
+          ? `${detail.casePassed}/${detail.caseTotal} 项检查通过`
+          : `All ${detail.casePassed}/${detail.caseTotal} selected checks passed`,
       detail:
         ttftP50 !== undefined
           ? locale === "zh"
-            ? `首字延迟 P50 ${formatDurationCompact(ttftP50)}，解码速度 ${metrics.avgDecodeTps ?? metrics.avgE2eTps ?? "—"} tok/s。`
-            : `TTFT P50 ${formatDurationCompact(ttftP50)}, decode speed ${metrics.avgDecodeTps ?? metrics.avgE2eTps ?? "—"} tok/s.`
+            ? `首字延迟 P50 ${formatDurationCompact(ttftP50)}${speed ? "，" + speed : ""}。`
+            : `TTFT P50 ${formatDurationCompact(ttftP50)}${speed ? ", " + speed : ""}.`
           : locale === "zh"
-            ? "各项协议与稳定性校验均正常，可作为主力候选渠道。"
-            : "Protocol and stability assertions passed cleanly.",
+            ? "本次结论仅覆盖已执行的检查，未测维度不计入评分。"
+            : "This result covers only the checks performed. Untested dimensions are excluded.",
     });
   }
 

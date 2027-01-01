@@ -89,6 +89,9 @@ export function TargetsView({
 
       {(showForm || editingTarget) && (
         <AddTargetCard
+          key={
+            editingTarget && `${editingTarget.id}:${editingTarget.updatedAt}`
+          }
           editingTarget={editingTarget}
           onSaved={(msg) => {
             setError(null);

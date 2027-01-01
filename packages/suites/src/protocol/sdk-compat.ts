@@ -1,7 +1,12 @@
 import type { AssertionResult, DriverId, ProtocolId } from "@llmcheck/spec";
-import { parseJsonObject } from "@llmcheck/protocols";
-import { waitForWireWithTimeout } from "../helpers/assertions.ts";
-import { stripMarkdownFence } from "../helpers/json-extract.ts";
+import type { NormalizedRequest } from "@llmcheck/protocols";
+import {
+  describeRefusal,
+  streamWireFailure,
+  structuredOutputFailure,
+  waitForWireWithTimeout,
+} from "../helpers/assertions.ts";
+import { validateJsonSchemaSubset } from "../rules/rule-evaluator.ts";
 import { createUsageTracker } from "../helpers/raw-client.ts";
 import {
   deriveStatusFromAssertions,
@@ -41,58 +46,62 @@ export function buildSdkDeepCompatCase(params: {
         signal: ctx.signal,
       };
 
-      // 1. Official SDK streaming text + wire SSE validation
-      const wiresBeforeStream = ctx.getWireExchanges().length;
-      const streamResp = await execDriver.executePrompt(baseCtx, {
-        protocol: ctx.protocol,
-        model: ctx.model,
-        authScheme: ctx.authScheme,
-        messages: [
-          {
-            role: "user",
-            content: "请用中文简短回复并包含“中转接口流式测试通过🚀”。",
-          },
-        ],
-        maxTokens: ctx.plan.modelParams?.maxTokens ?? 256,
+      async function sendStream(
+        content: string,
+        options: Pick<NormalizedRequest, "temperature" | "tools">,
+      ) {
+        const before = ctx.getWireExchanges().length;
+        const response = await execDriver.executePrompt(baseCtx, {
+          protocol: ctx.protocol,
+          model: ctx.model,
+          authScheme: ctx.authScheme,
+          messages: [{ role: "user", content }],
+          maxTokens: ctx.plan.modelParams?.maxTokens ?? 256,
+          stream: true,
+          ...options,
+          ...(ctx.timeoutMs !== undefined ? { timeoutMs: ctx.timeoutMs } : {}),
+        });
+        tracker.record(response.usage);
+        const wireFailure = response.ok
+          ? streamWireFailure(
+              ctx.protocol,
+              await waitForWireWithTimeout(ctx, before),
+            )
+          : `HTTP ${response.statusCode}`;
+        const failure = wireFailure ?? describeRefusal(response);
+        return { response, failure, wireValid: !wireFailure };
+      }
+
+      const {
+        response: streamResp,
+        failure: streamFailure,
+        wireValid: streamWireValid,
+      } = await sendStream("请用中文简短回复并包含“中转接口流式测试通过🚀”。", {
         temperature: ctx.plan.modelParams?.temperature,
-        stream: true,
-        ...(ctx.timeoutMs !== undefined ? { timeoutMs: ctx.timeoutMs } : {}),
       });
-      const streamWire = streamResp.ok
-        ? await waitForWireWithTimeout(ctx, wiresBeforeStream, 1500)
-        : ctx.getWireExchanges().slice(wiresBeforeStream).at(-1);
-      tracker.record(streamResp.usage);
-      const streamWireValid = Boolean(
-        streamWire &&
-        streamWire.sseStats?.isEventStream &&
-        streamWire.sseStats.utf8ReplacementCount === 0 &&
-        streamWire.sseStats.invalidJsonFrames === 0 &&
-        (ctx.protocol !== "openai-chat" || streamWire.sseStats.hasDoneSentinel),
-      );
+      const streamOk = !streamFailure && streamResp.text.trim().length > 0;
 
-      // 2. Official SDK streaming tool call
-      const toolResp = await execDriver.executePrompt(baseCtx, {
-        protocol: ctx.protocol,
-        model: ctx.model,
-        authScheme: ctx.authScheme,
-        messages: [
-          {
-            role: "user",
-            content: "Call get_weather(city='Tokyo') right now.",
-          },
-        ],
+      const {
+        response: toolResp,
+        failure: toolFailure,
+        wireValid: toolWireValid,
+      } = await sendStream("Call get_weather(city='Tokyo') right now.", {
         tools: [WEATHER_TOOL],
-        maxTokens: ctx.plan.modelParams?.maxTokens ?? 256,
-        stream: true,
-        ...(ctx.timeoutMs !== undefined ? { timeoutMs: ctx.timeoutMs } : {}),
       });
-      tracker.record(toolResp.usage);
       const toolOk =
-        toolResp.ok &&
+        !toolFailure &&
         toolResp.toolCalls.length >= 1 &&
-        toolResp.toolCalls.every((tc) => tc.jsonValid);
+        toolResp.toolCalls.every(
+          (tc) =>
+            tc.name === WEATHER_TOOL.name &&
+            tc.jsonValid &&
+            validateJsonSchemaSubset(
+              tc.argumentsParsed,
+              WEATHER_TOOL.parameters,
+            ).length === 0,
+        );
 
-      // 3. Official SDK structured JSON Schema output
+      // Official SDK structured JSON Schema output
       const schemaResp = await execDriver.executePrompt(baseCtx, {
         protocol: ctx.protocol,
         model: ctx.model,
@@ -110,33 +119,24 @@ export function buildSdkDeepCompatCase(params: {
         ...(ctx.timeoutMs !== undefined ? { timeoutMs: ctx.timeoutMs } : {}),
       });
       tracker.record(schemaResp.usage);
-      const parsed = parseJsonObject(stripMarkdownFence(schemaResp.text));
-      const schemaOk = Boolean(
-        schemaResp.ok &&
-        parsed &&
-        typeof parsed.status === "string" &&
-        typeof parsed.score === "number" &&
-        Array.isArray(parsed.tags),
+      const schemaFailure = structuredOutputFailure(
+        schemaResp,
+        AUDIT_PAYLOAD_SCHEMA.schema,
       );
+      const schemaOk = !schemaFailure;
 
       const assertions: AssertionResult[] = [
         {
           id: "sdk_stream_ok",
           ruleId: "LC-PROTO-008",
           name: `${driver} streaming SSE response succeeds cleanly`,
-          passed:
-            streamResp.ok &&
-            streamResp.text.trim().length > 0 &&
-            streamWireValid,
+          passed: streamOk,
           severity: "error",
           expected: "HTTP 2xx SSE stream with valid text and UTF-8",
           actual: `ok=${streamResp.ok}, status=${streamResp.statusCode}, textLen=${streamResp.text.length}, wireValid=${streamWireValid}`,
-          message:
-            streamResp.ok &&
-            streamResp.text.trim().length > 0 &&
-            streamWireValid
-              ? `${driver} streamed ${streamResp.text.length} chars cleanly`
-              : `${driver} streaming failed (HTTP ${streamResp.statusCode})`,
+          message: streamOk
+            ? `${driver} streamed ${streamResp.text.length} chars cleanly`
+            : `${driver} streaming failed (${streamFailure ?? "empty text"})`,
         },
         {
           id: "sdk_stream_tools_ok",
@@ -144,11 +144,12 @@ export function buildSdkDeepCompatCase(params: {
           name: `${driver} streaming tool calls assemble into valid JSON`,
           passed: toolOk,
           severity: "error",
-          expected: ">=1 valid tool call via official SDK stream",
-          actual: `ok=${toolResp.ok}, calls=${toolResp.toolCalls.length}`,
+          expected:
+            ">=1 get_weather call with valid arguments via official SDK stream",
+          actual: `ok=${toolResp.ok}, calls=${toolResp.toolCalls.length}, wireValid=${toolWireValid}`,
           message: toolOk
             ? `${driver} received ${toolResp.toolCalls.length} valid tool call(s)`
-            : `${driver} streaming tool call failed (HTTP ${toolResp.statusCode}, calls=${toolResp.toolCalls.length})`,
+            : `${driver} streaming tool call failed (${toolFailure ?? "missing or invalid tool call"}, calls=${toolResp.toolCalls.length})`,
         },
         {
           id: "sdk_structured_output_ok",
@@ -158,11 +159,12 @@ export function buildSdkDeepCompatCase(params: {
           severity: "error",
           expected: "valid JSON object matching status/score/tags schema",
           actual: schemaResp.ok
-            ? schemaResp.text.slice(0, 100)
+            ? (schemaResp.refusal ?? schemaFailure ?? schemaResp.text).slice(
+                0,
+                100,
+              )
             : `HTTP ${schemaResp.statusCode}`,
-          message: schemaOk
-            ? `${driver} returned schema-compliant JSON`
-            : `${driver} structured output failed (HTTP ${schemaResp.statusCode})`,
+          message: schemaFailure ?? `${driver} returned schema-compliant JSON`,
         },
       ];
 

@@ -17,7 +17,7 @@ Instead of shallow "send `Hello` and check HTTP 200" health checks, LLMCheck per
 - **3-Tier Execution Drivers**:
   - Strict Raw HTTP / SSE / WebSocket driver
   - Official Core SDKs: `openai`, `@anthropic-ai/sdk`, `@google/genai`
-  - Optional Coding Agent SDKs (lazy-loaded in isolated temp sandboxes): Pi (`@earendil-works/pi-coding-agent` / `@mariozechner/pi-ai`), Claude Agent SDK (`@anthropic-ai/claude-agent-sdk`), OpenAI Codex SDK (`@openai/codex-sdk`), and CodeBuddy/WorkBuddy (`@tencent-ai/agent-sdk`, plus legacy `@tencent-ai/codebuddy-code`).
+  - Optional Coding Agent SDKs (lazy-loaded in isolated temp sandboxes): Pi (`@earendil-works/pi-coding-agent` / `@mariozechner/pi-ai`), Claude Agent SDK (`@anthropic-ai/claude-agent-sdk`), OpenAI Codex SDK (`@openai/codex-sdk`), and CodeBuddy/WorkBuddy (`@tencent-ai/agent-sdk`).
 - **Multi-Layer Model Authenticity Forensics**:
   - Cryptographic reasoning signature presence + **1-byte tampered replay counter-proof** (`thinking.signature`, `thoughtSignature`, `encrypted_content`)
   - Exact tokenizer reconciliation & OLS linear billing audit (`usage`)
@@ -92,6 +92,22 @@ bun run start
 ```
 
 Open `http://127.0.0.1:4318` to access the Workbench, Channel Acceptance comparison, Model Authenticity Detector, Runs & Forensics inspector, Monitors, Targets, and Standards catalog.
+
+Choose multiple models in the catalog or enter comma-separated IDs. Select all applies to the filtered list. Quick Authenticity checks up to three models at once, with separate results and retries. Home, Workbench and Deep Forensics each submit the selected models as one run with a shared budget.
+
+Monitors create a separate schedule per model. Calibration runs up to three jobs at once. Keep the page open until the queue has been submitted. Enrollment processes one model at a time because each update retrains the same bank.
+
+When editing a saved channel, leave the key blank to keep it. Changing the base URL requires a new key and clears the previous headers and query parameters. If another editor has saved changes, reopen the channel before saving.
+
+Quick re-audit reuses a complete recorded plan and the same saved channel version. When a run contains failed or errored cases, the shortcut selects only those cases. Incomplete runs, temporary connections, redacted plans that require new input and external AI judges go through Workbench. Custom TestSets accept at most 24 variants per case and 1,000 total expanded cases.
+
+Remote detector sync accepts the current shared detector bundle. Retired remote manifests and synced JSON or gzip banks are ignored. Local custom enrollments remain available. See the [review, counterexamples and verification limits](docs/invariants.md) (Chinese).
+
+### Run requests and calibration
+
+Pass a raw request or the result of `RunRequestSchema.parse` to `engine.plan` and `engine.startRun`. Use `RunPlanInputSchema` for standalone or resolved plans. A saved or inline TestSet supplies missing fields. For example, `budget: { maxUsd: 1 }` keeps the TestSet timeout and token limit. Set `timeoutMs` explicitly to change it. A request cannot mix inline definitions with saved references.
+
+Channel acceptance checks the selected channel and TestSet versions again after planning. If either changed, refresh and reselect after HTTP 409. For live calibration, create a job with `POST /api/fingerprints/calibrations` and subscribe to `GET /api/fingerprints/calibrations/:id/events`. Reconnecting returns a fresh snapshot. The former `POST /api/fingerprints/calibrate/stream` route has been removed. One-shot requests still use `POST /api/fingerprints/calibrate`.
 
 ### Docker (Self-Hosting)
 

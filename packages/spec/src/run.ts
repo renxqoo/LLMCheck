@@ -1,3 +1,4 @@
+import {ConcurrencySchema, DEFAULT_CONCURRENCY} from "./concurrency.ts";
 import { ScenarioOptionsSchema } from "./scenarios.ts";
 import { z } from "zod";
 import { CaseResultSchema, ScorecardSchema } from "./audit.ts";
@@ -12,13 +13,16 @@ import {
   driverSupportsProtocol,
   isCursorTemplate,
   isCursorDriver,
+  isScenarioDriver,
+  type ProtocolId,
   DriverIdSchema,
   DriverKindSchema,
-  HttpUrlSchema,
   PresetIdSchema,
   ProtocolIdSchema,
   RubricProfileIdSchema,
   SuiteIdSchema,
+  RESPONSES_MIN_OUTPUT_TOKENS,
+  supportsForcedMessagesTool,
   usesAdaptiveThinking,
   TraceModeSchema,
 } from "./protocols.ts";
@@ -36,7 +40,10 @@ import {
   StabilityOptionsSchema,
   ThinkingTestOptionsSchema,
 } from "./run-options.ts";
+import { TargetConnectionSchema, validateTargetReference } from "./target.ts";
 import {
+  caseMatrixAxes,
+  optionPatch,
   EvaluationReportSchema,
   TestSetDefinitionSchema,
   TestSetSnapshotSchema,
@@ -74,14 +81,18 @@ export {
 } from "./run-options.ts";
 
 const RunPlanFields = z.object({
+  expectedTestSet: z
+    .strictObject({
+      id: z.string().min(1),
+      version: z.number().int().positive(),
+    })
+    .optional(),
   testSetId: z.string().trim().min(1).max(64).optional(),
   testSetName: z.string().trim().min(1).max(64).optional(),
   testSet: TestSetDefinitionSchema.optional(),
   testSetSnapshot: TestSetSnapshotSchema.optional(),
   scenarios: ScenarioOptionsSchema.optional(),
-  targetName: z.string().min(1).optional(),
-  baseUrl: HttpUrlSchema.optional(),
-  apiKey: z.string().min(1).optional(),
+  ...TargetConnectionSchema.shape,
   headers: z.record(z.string(), z.string()).optional(),
   queryParams: z.record(z.string(), z.string()).optional(),
   models: z.array(z.string().min(1)).min(1),
@@ -95,7 +106,7 @@ const RunPlanFields = z.object({
   traceMode: TraceModeSchema.optional(),
   flakeRetries: z.number().int().min(0).max(3).optional(),
   embeddingModel: z.string().min(1).optional(),
-  concurrency: z.number().int().min(1).max(20).default(3),
+  concurrency: ConcurrencySchema.default(DEFAULT_CONCURRENCY),
   budget: RunBudgetSchema.optional(),
   modelParams: ModelParamsSchema.optional(),
   protocolOptions: ProtocolOptionsSchema.optional(),
@@ -110,7 +121,72 @@ const RunPlanFields = z.object({
   qualityGate: QualityGateSchema.optional(),
   idempotencyKey: z.string().min(1).max(128).optional(),
 });
-export const RunPlanInputSchema = RunPlanFields.superRefine((plan, ctx) => {
+
+// Keep inheritable fields absent until the referenced TestSet has been loaded.
+// In particular a partial budget must not materialize maxUsd = 1 before merging.
+const RequestFields = RunPlanFields.extend({
+  protocols: RunPlanFields.shape.protocols.removeDefault().optional(),
+  crossProtocolMatrix: z.boolean().optional(),
+  drivers: RunPlanFields.shape.drivers.removeDefault().optional(),
+  concurrency: RunPlanFields.shape.concurrency.removeDefault().optional(),
+  budget: optionPatch(RunBudgetSchema).optional(),
+  thinking: optionPatch(ThinkingTestOptionsSchema).optional(),
+});
+
+function validateReferences(
+  plan: z.output<typeof RequestFields>,
+  ctx: z.RefinementCtx,
+) {
+  const snapshot = plan.testSetSnapshot;
+  const saved = plan.testSetName || plan.testSetId;
+  if (
+    (plan.testSet && (saved || snapshot)) ||
+    (snapshot &&
+      ((plan.testSetId && plan.testSetId !== snapshot.id) ||
+        (plan.testSetName && plan.testSetName !== snapshot.name)))
+  ) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["testSet"],
+      message: "Choose one TestSet definition and matching references",
+    });
+  }
+  if (plan.scenarios && (saved || plan.testSet || snapshot)) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["scenarios"],
+      message: "Choose either inline scenarios or a TestSet for this run",
+    });
+  }
+  validateTargetReference(plan, ctx);
+  if (plan.expectedTestSet && (!saved || snapshot || plan.testSet)) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["expectedTestSet"],
+      message: "A playbook revision requires a saved test set",
+    });
+  }
+}
+
+export const RunRequestSchema = RequestFields.superRefine(validateReferences);
+export type RunRequest = z.input<typeof RunRequestSchema>;
+export type ParsedRunRequest = z.output<typeof RunRequestSchema>;
+
+/** A standalone plan or a resolved TestSet snapshot. Use RunRequestSchema for incoming requests. */
+export const RunPlanInputSchema = RunPlanFields.superRefine(
+  validateReferences,
+).superRefine((plan, ctx) => {
+  if (
+    plan.testSet ||
+    ((plan.testSetId || plan.testSetName) && !plan.testSetSnapshot)
+  ) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["testSet"],
+      message: "Use RunRequestSchema for unresolved TestSet requests",
+    });
+    return;
+  }
   function invalid(message: string) {
     ctx.addIssue({ code: "custom", path: ["scenarios"], message });
   }
@@ -166,11 +242,62 @@ export const RunPlanInputSchema = RunPlanFields.superRefine((plan, ctx) => {
       });
     }
   }
-  const hasTestSet = Boolean(
-    plan.testSetId || plan.testSetName || plan.testSet || plan.testSetSnapshot,
-  );
+  // Validate the effective axes after TestSet defaults and run overrides have merged.
+  const definition = plan.testSetSnapshot?.definition;
+  for (const c of definition?.cases ?? plan.scenarios?.cases ?? []) {
+    const selected = (p: ProtocolId) =>
+      (!c.protocols || c.protocols.includes(p)) &&
+      (plan.crossProtocolMatrix || plan.protocols.includes(p)) &&
+      plan.drivers.some(
+        (d) => isScenarioDriver(d) && driverSupportsProtocol(d, p),
+      );
+    const messages = selected("anthropic-messages");
+    const responses = selected("openai-responses");
+    for (const axes of caseMatrixAxes(c, definition?.defaults.matrix)) {
+      const thinking = axes.thinkingModes.includes("enabled");
+      const fallback =
+        axes.variant?.modelParams?.maxTokens ??
+        c.modelParams?.maxTokens ??
+        plan.modelParams?.maxTokens;
+      if (
+        axes.variant?.modelParams?.extraBody ||
+        c.modelParams?.extraBody ||
+        plan.modelParams?.extraBody ||
+        definition?.defaults.modelParams?.extraBody
+      )
+        invalid("Scenario requests cannot use extraBody overrides");
+      const minCap = axes.maxTokens.reduce<number>(
+        (min, t) => Math.min(min, t ?? fallback ?? Infinity),
+        Infinity,
+      );
+      if (responses && minCap < RESPONSES_MIN_OUTPUT_TOKENS)
+        invalid(
+          `Responses requires an output limit of at least ${RESPONSES_MIN_OUTPUT_TOKENS} tokens`,
+        );
+      if (
+        messages &&
+        c.calls.length &&
+        (c.toolChoice === "named" || c.toolChoice === "required") &&
+        plan.models.some(
+          (model) => !supportsForcedMessagesTool(model, thinking),
+        )
+      )
+        invalid(
+          "Messages cannot force tool use with the selected model and thinking mode",
+        );
+      if (!thinking) continue;
+      if (axes.efforts.some((e) => (e ?? plan.thinking?.highEffort) === "none"))
+        invalid("Enabled reasoning requires an effort above none");
+      if (
+        messages &&
+        plan.models.some((model) => !usesAdaptiveThinking(model)) &&
+        minCap <= Math.max(1024, plan.thinking?.budgetTokens ?? 1024)
+      )
+        invalid("Messages output limit must exceed the thinking budget");
+    }
+  }
   if (!plan.scenarios) {
-    if (plan.suites?.includes("scenario") && !hasTestSet)
+    if (plan.suites?.includes("scenario") && !definition)
       invalid("The scenario suite requires scenarios.cases");
     return;
   }
@@ -179,13 +306,7 @@ export const RunPlanInputSchema = RunPlanFields.superRefine((plan, ctx) => {
   if (plan.crossProtocolMatrix)
     invalid("Specify scenario protocols explicitly");
   const drivers = plan.drivers.filter((d) => !cursor || !isCursorDriver(d));
-  const coreScenarioDrivers = new Set([
-    "raw",
-    "openai-sdk",
-    "anthropic-sdk",
-    "gemini-sdk",
-  ]);
-  if (!drivers.length || drivers.some((d) => !coreScenarioDrivers.has(d)))
+  if (!drivers.length || !drivers.every(isScenarioDriver))
     invalid(
       "Scenarios require raw or Core SDK drivers (openai-sdk, anthropic-sdk, gemini-sdk)",
     );
@@ -201,19 +322,6 @@ export const RunPlanInputSchema = RunPlanFields.superRefine((plan, ctx) => {
     const protocols = c.protocols ?? plan.protocols;
     if (protocols.some((p) => !plan.protocols.includes(p)))
       invalid("Case protocols must be selected by the plan");
-    if (c.thinkingModes.includes("enabled")) {
-      if (protocols.includes("anthropic-messages") && c.toolChoice === "named")
-        invalid("Messages with thinking requires automatic tool choice");
-      if (plan.thinking?.highEffort === "none")
-        invalid("Enabled reasoning requires an effort above none");
-      if (
-        protocols.includes("anthropic-messages") &&
-        plan.models.some((model) => !usesAdaptiveThinking(model)) &&
-        (plan.modelParams?.maxTokens ?? Infinity) <=
-          Math.max(1024, plan.thinking?.budgetTokens ?? 1024)
-      )
-        invalid("Messages output limit must exceed the thinking budget");
-    }
   }
   if (
     new Set(plan.drivers).size !== plan.drivers.length ||
@@ -221,8 +329,6 @@ export const RunPlanInputSchema = RunPlanFields.superRefine((plan, ctx) => {
     new Set(plan.models).size !== plan.models.length
   )
     invalid("Duplicate scenario matrix entry");
-  if (plan.modelParams?.extraBody && !hasTestSet)
-    invalid("Scenario requests cannot use extraBody overrides");
 });
 export type RunPlanInput = z.infer<typeof RunPlanInputSchema>;
 
@@ -303,13 +409,70 @@ export const RunSummarySchema = z.object({
 });
 export type RunSummary = z.infer<typeof RunSummarySchema>;
 
+export function isRunActive(status: RunStatus): boolean {
+  return status === "pending" || status === "running";
+}
+
+export type RunOutcome = "active" | "passed" | "issue" | "cancelled";
+
+export function classifyRunOutcome(run: {
+  status: RunStatus;
+  caseFailed: number;
+  gatePassed: boolean;
+  scorecard: { grade: RunSummary["scorecard"]["grade"] };
+  evaluation?: RunSummary["evaluation"];
+}): RunOutcome {
+  if (isRunActive(run.status)) return "active";
+  if (run.status === "cancelled" || run.status === "aborted_on_restart") {
+    return "cancelled";
+  }
+  if (
+    run.status !== "completed" ||
+    !run.gatePassed ||
+    run.scorecard.grade === "F" ||
+    (run.scorecard.grade === "N/A" && !run.evaluation) ||
+    run.caseFailed > 0 ||
+    run.evaluation?.verdict === "fail"
+  ) {
+    return "issue";
+  }
+  return "passed";
+}
+
 export const RunDetailSchema = RunSummarySchema.extend({
-  config: RunPlanFields.omit({ apiKey: true }),
+  config: RunPlanFields.omit({
+    apiKey: true,
+    expectedTarget: true,
+    expectedTestSet: true,
+  }).extend({
+    // Set by the engine only when the saved target and snapshot can be reused.
+    rerunTargetUpdatedAt: z.string().optional(),
+    // Keep the complete plan for stable case IDs. Report only the selected scope.
+    rerunScope: RunSummarySchema.pick({
+      models: true,
+      protocols: true,
+      suites: true,
+    }).optional(),
+  }),
   rubricApplied: StandardRubricSchema.optional(),
   cases: z.array(CaseResultSchema),
   fingerprintReports: z.array(FingerprintReportSchema).default([]),
 });
 export type RunDetail = z.infer<typeof RunDetailSchema>;
+
+export function hasReplayablePlan(run: RunDetail): run is RunDetail & {
+  targetId: string;
+  config: { rerunTargetUpdatedAt: string };
+} {
+  return (
+    !isRunActive(run.status) &&
+    run.caseTotal > 0 &&
+    run.cases.length === run.caseTotal &&
+    Boolean(
+      run.targetId && run.config.targetName && run.config.rerunTargetUpdatedAt,
+    )
+  );
+}
 
 export const RunDiffItemSchema = z.object({
   key: z.string(),
@@ -460,6 +623,7 @@ export const HealthResponseSchema = z.object({
   bunVersion: z.string(),
   authRequired: z.boolean().optional(),
   customSandboxEnabled: z.boolean().optional(),
+  maxConcurrentRuns: z.number().int().positive(),
   targets: z.number().int().nonnegative(),
   monitors: z.number().int().nonnegative(),
   testSets: z.number().int().nonnegative().optional(),

@@ -13,17 +13,94 @@ import {
   BUILTIN_FINGERPRINT_PROFILES,
   FingerprintProfileRegistry,
   averageCellJsd,
+  bootstrapJsdCi,
   calibrateModelProfile,
   countsToDistribution,
   formatTokenizerProbePrompt,
   fuseFingerprintVerdict,
+  generateUniqueCspScheduleProblem,
+  gradeCspScheduleAnswer,
   jensenShannonDivergence,
   jsdToSimilarity,
+  logprobsToDistribution,
   matchesClaimedModelName,
+  permutationTestJsd,
   runFingerprintForensics,
 } from "../src/index.ts";
 
 describe("@llmcheck/fingerprint property & invariant tests", () => {
+  test("P0-1: relabeling tokens preserves mass, bootstrap uncertainty and permutation results", () => {
+    const measure = (token: string) => {
+      const first = [token, token, token, "b"];
+      const second = [token, "b", "b", "b"];
+      const ref = { [token]: 1, b: 3 };
+      const lp = logprobsToDistribution({
+        token,
+        logprob: Math.log(0.5),
+        topLogprobs: [token, "b"].map((t) => ({
+          token: t,
+          logprob: Math.log(0.5),
+        })),
+      });
+      return {
+        mass: countsToDistribution(ref)[token],
+        entropy: lp.entropy,
+        bootstrap: bootstrapJsdCi([...first, ...second], ref, { seed: 12345 }),
+        permutation: permutationTestJsd(first, second, { seed: 12345 }),
+      };
+    };
+    const expected = measure("a");
+    expect(expected.mass).toBe(0.25);
+    expect(expected.entropy).toBe(1);
+    expect(expected.bootstrap.ciHigh).toBeGreaterThan(expected.bootstrap.ciLow);
+    expect(expected.permutation.observedJsd).toBe(0.1887);
+    for (const token of ["42", "蓝", "constructor", "__proto__"]) {
+      expect(measure(token), token).toEqual(expected);
+    }
+  });
+
+  test("P0-3: the final schedule supersedes a conflicting draft even after unfinished prose", () => {
+    const fence = (json: string) => ["```json", json, "```"].join("\n");
+    for (const seed of [0, 1, 20261227]) {
+      const problem = generateUniqueCspScheduleProblem(seed);
+      const solution = JSON.stringify(problem.uniqueSolution);
+      const partial = '{"Alpha":1}';
+      for (const passed of [true, false]) {
+        const draft = passed ? partial : solution;
+        const final = passed ? solution : partial;
+        for (const parts of [
+          [draft, 'ignore "{"', final],
+          [draft, 'unclosed "', fence(final)],
+          [draft, "ignore {", fence(final)],
+          ["ignore {", fence(draft), final],
+        ]) {
+          const raw = parts.join("\n");
+          expect(gradeCspScheduleAnswer(problem, raw), raw).toMatchObject({
+            passed,
+            score: passed ? 1 : 0,
+            satisfied: passed ? problem.constraints.length : 0,
+          });
+        }
+      }
+    }
+  });
+
+  test("CSP slots must be JSON integers even when other values coerce to the correct slot", () => {
+    const problem = generateUniqueCspScheduleProblem();
+    for (const [task, slot] of Object.entries(problem.uniqueSolution)) {
+      for (const value of [true, [slot], String(slot), { toString: null }]) {
+        const raw = JSON.stringify({
+          ...problem.uniqueSolution,
+          [task]: value,
+        });
+        expect(gradeCspScheduleAnswer(problem, raw), raw).toMatchObject({
+          passed: false,
+          score: 0,
+        });
+      }
+    }
+  });
+
   test("INV-08a: JSD satisfies metric axioms (bounds [0,1], identity, symmetry, sqrt(JSD) triangle inequality, negative/NaN sanitization)", () => {
     const tokens = ["42", "73", "37", "blue", "teal", "fox", "owl"];
 

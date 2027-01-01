@@ -3,8 +3,13 @@ import { EventEmitter, once } from "node:events";
 import type { DriverRegistry } from "@llmcheck/drivers";
 import type { FingerprintProfileRegistry } from "@llmcheck/fingerprint";
 import {
+  computeLatencyWaterfall,
+  successfulWires,
+  isSuccessfulWire,
+  synthesizeWaterfallFromWires,
   diagnoseResponseIssue,
   effectiveInputTokens,
+  effectiveOutputTokens,
   estimateCostUsd,
   extractUsageFromWires,
   getProtocolAdapter,
@@ -69,11 +74,12 @@ function buildWireCapturedEvent(params: {
   caseId: string;
   exchange: WireExchange;
   labelSuffix?: string;
+  usage: UsageMetrics;
 }): Extract<RunEvent, { type: "wire.captured" }> {
-  const { exchange } = params;
-  const usage = extractUsageFromWires([exchange]);
+  const { exchange, usage } = params;
   const hasIn =
     usage.inputTokens !== undefined ||
+    usage.toolInputTokens !== undefined ||
     usage.cacheReadInputTokens !== undefined ||
     usage.cacheCreationInputTokens !== undefined;
   const effIn = hasIn
@@ -85,6 +91,7 @@ function buildWireCapturedEvent(params: {
     : rawPath;
   const errMsg =
     exchange.error ??
+    (exchange.hasProtocolError ? "Upstream model error" : undefined) ??
     (exchange.statusCode !== undefined && exchange.statusCode >= 400
       ? `HTTP ${exchange.statusCode}`
       : undefined);
@@ -104,8 +111,8 @@ function buildWireCapturedEvent(params: {
     ttftMs: exchange.timings.ttftMs,
     totalMs: exchange.timings.totalMs,
     ...(effIn !== undefined ? { inputTokens: effIn } : {}),
-    ...(usage.outputTokens !== undefined
-      ? { outputTokens: usage.outputTokens }
+    ...(usage.outputTokens !== undefined || usage.reasoningTokens !== undefined
+      ? { outputTokens: effectiveOutputTokens(usage, exchange.protocol) }
       : {}),
     ...(usage.reasoningTokens !== undefined && usage.reasoningTokens > 0
       ? { reasoningTokens: usage.reasoningTokens }
@@ -122,20 +129,12 @@ function hasUsageData(usage: UsageMetrics | undefined): boolean {
   if (!usage) return false;
   return (
     (usage.inputTokens ?? 0) > 0 ||
+    (usage.toolInputTokens ?? 0) > 0 ||
     (usage.outputTokens ?? 0) > 0 ||
     (usage.reasoningTokens ?? 0) > 0 ||
     (usage.cacheReadInputTokens ?? 0) > 0 ||
     (usage.cacheCreationInputTokens ?? 0) > 0 ||
     (usage.totalTokens ?? 0) > 0
-  );
-}
-
-function successfulWires(wires: readonly WireExchange[]): WireExchange[] {
-  return wires.filter(
-    (wire) =>
-      wire.statusCode !== undefined &&
-      wire.statusCode >= 200 &&
-      wire.statusCode < 300,
   );
 }
 
@@ -160,8 +159,21 @@ function resolveCaseUsage(
   ) {
     return reported;
   }
+  // Some Pi versions expose only the combined Gemini output count.
+  // Split it when the wire confirms the exact same candidate + thought sum.
+  const splitGeminiOutput =
+    (reported.reasoningTokens ?? 0) === 0 &&
+    (wireUsage.reasoningTokens ?? 0) > 0 &&
+    reported.outputTokens ===
+      effectiveOutputTokens(wireUsage, "gemini-generate") &&
+    wires.every((wire) => wire.protocol === "gemini-generate");
   return {
     ...reported,
+    ...(splitGeminiOutput ? { outputTokens: wireUsage.outputTokens } : {}),
+    ...((reported.toolInputTokens ?? 0) === 0 &&
+    (wireUsage.toolInputTokens ?? 0) > 0
+      ? { toolInputTokens: wireUsage.toolInputTokens }
+      : {}),
     ...((reported.cacheReadInputTokens ?? 0) === 0 &&
     (wireUsage.cacheReadInputTokens ?? 0) > 0
       ? { cacheReadInputTokens: wireUsage.cacheReadInputTokens }
@@ -233,164 +245,6 @@ function backfillStepUsagesFromWires(
   return {
     ...base,
     steps: updatedSteps,
-  };
-}
-
-function round2(n: number): number {
-  return Math.round(n * 100) / 100;
-}
-
-function avgDefined(
-  values: readonly (number | undefined)[],
-): number | undefined {
-  const valid = values.filter(
-    (v): v is number => v !== undefined && Number.isFinite(v) && v >= 0,
-  );
-  if (valid.length === 0) return undefined;
-  return round2(valid.reduce((a, b) => a + b, 0) / valid.length);
-}
-
-function maxDefined(
-  values: readonly (number | undefined)[],
-): number | undefined {
-  const valid = values.filter(
-    (v): v is number => v !== undefined && Number.isFinite(v) && v >= 0,
-  );
-  if (valid.length === 0) return undefined;
-  return round2(Math.max(...valid));
-}
-
-function p95Defined(
-  values: readonly (number | undefined)[],
-): number | undefined {
-  const valid = values
-    .filter((v): v is number => v !== undefined && Number.isFinite(v) && v >= 0)
-    .sort((a, b) => a - b);
-  if (valid.length === 0) return undefined;
-  const idx = Math.min(
-    valid.length - 1,
-    Math.max(0, Math.ceil(0.95 * valid.length) - 1),
-  );
-  return round2(valid[idx]!);
-}
-
-function extractCompleteWireItlSamples(
-  wires: readonly WireExchange[],
-): number[] | undefined {
-  const samples: number[] = [];
-  for (const w of wires) {
-    const frames = w.sseFrames ?? [];
-    if (w.sseStats && w.sseStats.frameCount > frames.length) {
-      // Compact 500-frame truncation dropped later frames; preserve exact uncapped timings.p95ItlMs
-      return undefined;
-    }
-    let seenFirst = false;
-    for (const fr of frames) {
-      if (fr.isComment) continue;
-      if (!seenFirst) {
-        seenFirst = true;
-        continue;
-      }
-      if (Number.isFinite(fr.deltaMs) && fr.deltaMs >= 0) {
-        samples.push(fr.deltaMs);
-      }
-    }
-  }
-  return samples;
-}
-
-/**
- * Synthesizes an aggregated LatencyWaterfall from captured HTTP 2xx wire exchanges
- * for multi-request suites (e.g. `long-task`, `fingerprint`) that do not return a
- * single-turn waterfall from their driver.
- */
-function synthesizeWaterfallFromWires(
-  wires: readonly WireExchange[],
-  durationMs: number,
-  usage: UsageMetrics | undefined,
-  protocol: ProtocolId,
-): LatencyWaterfall | undefined {
-  const okWires = wires.filter(
-    (w) =>
-      w.statusCode !== undefined && w.statusCode >= 200 && w.statusCode < 300,
-  );
-  if (okWires.length === 0) return undefined;
-
-  const ttfbMs = avgDefined(okWires.map((w) => w.timings.ttfbMs));
-  const ttftMs = avgDefined(
-    okWires.map((w) => w.timings.ttftMs ?? w.timings.ttfbMs),
-  );
-  const maxItlMs = maxDefined(okWires.map((w) => w.timings.maxItlMs));
-  const itlAvgMs = avgDefined(okWires.map((w) => w.timings.avgItlMs));
-  const itlP50Ms = avgDefined(okWires.map((w) => w.timings.p50ItlMs));
-  const singleWireP95 =
-    okWires.length === 1 ? okWires[0]!.timings.p95ItlMs : undefined;
-  const wireItlSamples =
-    singleWireP95 === undefined
-      ? extractCompleteWireItlSamples(okWires)
-      : undefined;
-  const itlP95Ms =
-    singleWireP95 !== undefined
-      ? round2(singleWireP95)
-      : wireItlSamples && wireItlSamples.length > 0
-        ? p95Defined(wireItlSamples)
-        : p95Defined(okWires.map((w) => w.timings.p95ItlMs));
-  const stallCount = okWires.reduce(
-    (sum, w) => sum + (w.sseStats?.stallCount ?? 0),
-    0,
-  );
-  const totalStallMs = round2(
-    okWires.reduce((sum, w) => sum + (w.sseStats?.totalStallMs ?? 0), 0),
-  );
-  const frameCount = okWires.reduce(
-    (sum, w) => sum + (w.sseStats?.frameCount ?? 0),
-    0,
-  );
-
-  const sumWireMs = okWires.reduce(
-    (sum, w) => sum + Math.max(0, w.timings.totalMs),
-    0,
-  );
-  const sumTtftMs = okWires.reduce(
-    (sum, w) => sum + Math.max(0, w.timings.ttftMs ?? w.timings.ttfbMs ?? 0),
-    0,
-  );
-  const totalMs = round2(Math.max(durationMs, sumWireMs));
-  const outTokens = usage?.outputTokens ?? 0;
-  const effIn = usage ? effectiveInputTokens(usage, protocol) : 0;
-  const e2eTps =
-    outTokens > 0 && sumWireMs > 0
-      ? round2(outTokens / (sumWireMs / 1000))
-      : undefined;
-  const prefillTps =
-    effIn > 0 && sumTtftMs > 0 ? round2(effIn / (sumTtftMs / 1000)) : undefined;
-  const decodeMs = Math.max(0, sumWireMs - sumTtftMs);
-  const decodeTps =
-    outTokens > 0 && decodeMs >= 10 && frameCount >= 2
-      ? round2(outTokens / (decodeMs / 1000))
-      : undefined;
-  const tpotMs =
-    outTokens > 1 && decodeMs >= 10 && frameCount >= 2
-      ? round2(decodeMs / (outTokens - 1))
-      : undefined;
-
-  return {
-    ttfbMs,
-    ttftMs,
-    decodeDurationMs: decodeMs > 0 ? round2(decodeMs) : undefined,
-    totalMs,
-    decodeTps,
-    e2eTps,
-    prefillTps,
-    tpotMs,
-    itlAvgMs,
-    itlP50Ms,
-    itlP95Ms,
-    maxItlMs,
-    stallCount,
-    totalStallMs,
-    frameCount,
-    fakeStreamingDetected: false,
   };
 }
 
@@ -537,14 +391,51 @@ export async function executeSingleCase(
     "safety",
   ]);
   const effectiveMaxOutputTokens =
-    def.maxOutputTokens === null
+    def.maxOutputTokens ??
+    (UNCLAMPED_PROBE_SUITES.has(def.suiteId)
       ? undefined
-      : def.maxOutputTokens !== undefined
-        ? def.maxOutputTokens
-        : UNCLAMPED_PROBE_SUITES.has(def.suiteId)
-          ? undefined
-          : input.modelParams?.maxTokens;
-  let meterExchange: ((wire: WireExchange) => void) | undefined;
+      : input.modelParams?.maxTokens);
+  let meterExchange: ((usage: UsageMetrics) => void) | undefined;
+  const measured = new Map<string, LatencyWaterfall>();
+  function capture(exchange: WireExchange, judge = false) {
+    const usage = extractUsageFromWires([exchange]);
+    const { timings } = exchange;
+    const ok = isSuccessfulWire(exchange);
+    if (ok && exchange.sseStats?.isEventStream && exchange.protocol) {
+      const timing = computeLatencyWaterfall({
+        protocol: exchange.protocol,
+        frames: exchange.sseFrames,
+        usage,
+        ttfbMs: timings.ttfbMs,
+        totalMs: timings.totalMs,
+        outputTextLength: 0,
+      });
+      timings.ttftMs = timing.ttftMs;
+      if (timing.ttftMs !== undefined)
+        timings.firstTokenAtMs = timings.startedAtMs + timing.ttftMs;
+      if (!judge) measured.set(exchange.id, timing);
+    } else if (!ok) {
+      delete timings.ttftMs;
+      delete timings.firstTokenAtMs;
+    }
+    caseWireIds.push(exchange.id);
+    store.saveWireExchange(exchange);
+    if (!judge) {
+      caseWires.push(exchange);
+      captured.emit("wire");
+      meterExchange?.(usage);
+    }
+    emitEvent(
+      buildWireCapturedEvent({
+        seq: channel.nextSeq(),
+        runId,
+        caseId: def.caseId,
+        exchange,
+        usage,
+        labelSuffix: judge ? "AI judge" : undefined,
+      }),
+    );
+  }
   const { routeId, proxyBaseUrl } = proxySession.registerRoute({
     signal: abortController.signal,
     maxOutputTokens: effectiveMaxOutputTokens,
@@ -559,21 +450,7 @@ export async function executeSingleCase(
     stripHeaders: agentAuth?.stripHeaders,
     blockPrivateNetwork: proxySession.blockPrivateNetwork,
     traceMode,
-    onExchange: (exchange) => {
-      caseWires.push(exchange);
-      caseWireIds.push(exchange.id);
-      captured.emit("wire");
-      store.saveWireExchange(exchange);
-      meterExchange?.(exchange);
-      emitEvent(
-        buildWireCapturedEvent({
-          seq: channel.nextSeq(),
-          runId,
-          caseId: def.caseId,
-          exchange,
-        }),
-      );
-    },
+    onExchange: capture,
   });
 
   const started = performance.now();
@@ -587,64 +464,28 @@ export async function executeSingleCase(
   const resolveJudgeEndpoint = async (
     ref: AiJudgeRef,
   ): Promise<ResolvedJudgeEndpoint> => {
-    const mode = ref.mode ?? (ref.targetName ? "target" : "self");
-    if (mode === "self") {
-      // Dedicated ::judge route isolates candidate wires, diagnostics, usage, and maxOutputTokens!
-      const judgeProto: ProtocolId = ref.protocol ?? def.protocol;
-      const judgeReg = proxySession.registerRoute({
-        signal: abortController.signal,
-        runId,
-        caseId: `${def.caseId}::judge`,
-        protocol: judgeProto,
-        upstreamBaseUrl: conn.baseUrl,
-        knownSecrets: dynamicKnownSecrets,
-        extraHeaders: conn.headers,
-        extraQueryParams: conn.queryParams,
-        blockPrivateNetwork: proxySession.blockPrivateNetwork,
-        traceMode,
-        onExchange: (exchange) => {
-          caseWireIds.push(exchange.id);
-          store.saveWireExchange(exchange);
-          emitEvent(
-            buildWireCapturedEvent({
-              seq: channel.nextSeq(),
-              runId,
-              caseId: def.caseId,
-              exchange,
-              labelSuffix: "AI judge",
-            }),
-          );
-        },
-      });
-      judgeRouteIds.push(judgeReg.routeId);
-      return {
-        proxyBaseUrl: judgeReg.proxyBaseUrl,
-        apiKey: conn.apiKey,
-        protocol: judgeProto,
-        authScheme: conn.authOverrides[judgeProto],
-        model: ref.model ?? def.model,
-        targetName: conn.targetName,
-      };
-    }
-    if (!connectionResolver || !ref.targetName) {
-      throw new LLMCheckError(
-        "VALIDATION_ERROR",
-        `Cannot resolve AI judge target "${ref.targetName ?? ""}"`,
+    let judgeConn = conn;
+    let judgeProto = ref.protocol ?? def.protocol;
+    let judgeModel = ref.model ?? def.model;
+    if (ref.mode !== "self" && ref.targetName) {
+      if (!connectionResolver)
+        throw new LLMCheckError(
+          "VALIDATION_ERROR",
+          `Cannot resolve AI judge target "${ref.targetName}"`,
+        );
+      const saved = store.getTargetByName(ref.targetName);
+      judgeProto = ref.protocol ?? saved?.protocols[0] ?? "openai-chat";
+      judgeModel = ref.model ?? saved?.defaultModel ?? def.model;
+      judgeConn = connectionResolver.resolve(
+        { targetName: ref.targetName },
+        { allowEnvRefs: allowEnvRefs ?? false },
       );
+      dynamicKnownSecrets.push(...collectConnectionSecrets(judgeConn));
+      await validateOutboundUrl(judgeConn.baseUrl, {
+        blockPrivateNetwork: proxySession.blockPrivateNetwork,
+      });
     }
-    const savedJudgeTarget = store.getTargetByName(ref.targetName);
-    const judgeProto: ProtocolId =
-      ref.protocol ?? savedJudgeTarget?.protocols[0] ?? "openai-chat";
-    const judgeModel = ref.model ?? savedJudgeTarget?.defaultModel ?? def.model;
-    const judgeConn = connectionResolver.resolve(
-      { targetName: ref.targetName },
-      { allowEnvRefs: allowEnvRefs ?? false },
-    );
-    const judgeSecrets = collectConnectionSecrets(judgeConn);
-    for (const s of judgeSecrets) dynamicKnownSecrets.push(s);
-    await validateOutboundUrl(judgeConn.baseUrl, {
-      blockPrivateNetwork: proxySession.blockPrivateNetwork,
-    });
+    // Keep judge usage and diagnostics separate even with a shared connection.
     const judgeReg = proxySession.registerRoute({
       signal: abortController.signal,
       runId,
@@ -656,19 +497,7 @@ export async function executeSingleCase(
       extraQueryParams: judgeConn.queryParams,
       blockPrivateNetwork: proxySession.blockPrivateNetwork,
       traceMode,
-      onExchange: (exchange) => {
-        caseWireIds.push(exchange.id);
-        store.saveWireExchange(exchange);
-        emitEvent(
-          buildWireCapturedEvent({
-            seq: channel.nextSeq(),
-            runId,
-            caseId: def.caseId,
-            exchange,
-            labelSuffix: "AI judge",
-          }),
-        );
-      },
+      onExchange: (exchange) => capture(exchange, true),
     });
     judgeRouteIds.push(judgeReg.routeId);
     return {
@@ -697,8 +526,8 @@ export async function executeSingleCase(
         (def.driver === "codex-sdk" || def.driver === "claude-agent-sdk")
       ) {
         let cumulative: UsageMetrics = {};
-        meterExchange = (wire) => {
-          cumulative = mergeUsage(cumulative, extractUsageFromWires([wire]));
+        meterExchange = (usage) => {
+          cumulative = mergeUsage(cumulative, usage);
           charge.reconcile(cumulative);
         };
       }
@@ -905,6 +734,7 @@ export async function executeSingleCase(
         finalAttemptDurationMs || durationMs,
         resolvedUsage,
         def.protocol,
+        measured,
       );
 
     return redactUnknownValue(
@@ -953,10 +783,7 @@ export async function executeSingleCase(
         ? err.code
         : "CASE_EXECUTION_ERROR";
     const isHealthyCompletedWire = (w: WireExchange): boolean =>
-      !w.error &&
-      w.statusCode !== undefined &&
-      w.statusCode >= 200 &&
-      w.statusCode < 300 &&
+      isSuccessfulWire(w) &&
       !w.sseStats?.abortedByClient &&
       !w.sseStats?.abortedMidStream &&
       (!w.sseStats?.isEventStream || w.sseStats.hasDoneSentinel);
@@ -1006,6 +833,7 @@ export async function executeSingleCase(
             failingWire.timings.totalMs,
             extractUsageFromWires([failingWire]),
             def.protocol,
+            measured,
           )
         : undefined;
 

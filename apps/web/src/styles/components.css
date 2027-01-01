@@ -341,7 +341,8 @@
   margin-bottom: 8px;
 }
 
-label.field {
+label.field,
+div.field {
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -2252,6 +2253,7 @@ textarea:disabled {
 }
 
 .alert-banner-body {
+  overflow-wrap: anywhere;
   flex: 1;
   min-width: 0;
 }
@@ -2416,39 +2418,46 @@ textarea:disabled {
   font-variant-numeric: tabular-nums;
 }
 
-.model-list-btn {
-  width: 100%;
-  border: none;
-  background: transparent;
-  text-align: left;
+.model-list-item:has(input:checked) {
+  background: var(--surface);
+  box-shadow: inset 0 0 0 1px var(--border-strong);
   color: var(--ink);
-  font-family: inherit;
+}
+.model-list-item:has(input:checked) span {
+  font-weight: 600;
+}
+.model-list-item:focus-within {
+  outline: 2px solid var(--ink);
+  outline-offset: -2px;
 }
 
-.model-list-btn.active {
-  background: var(--ink);
-  color: var(--surface);
+.concurrency-field {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  margin: 12px 0;
 }
-
-.model-list-btn.active:hover {
-  background: var(--ink);
+.concurrency-field label {
+  display: inline-flex;
+  gap: 10px;
+  align-items: center;
+  font-weight: 600;
+  font-size: 12.5px;
 }
-
-.model-list-btn.active .model-picked-tag {
-  color: rgba(255, 255, 255, 0.8);
+.concurrency-field select {
+  width: auto;
+  height: 32px;
+  padding-block: 0;
+  font-variant-numeric: tabular-nums;
 }
 
 .model-discovery-box {
-  margin-top: 12px;
-  padding: 12px 14px;
+  margin-top: 8px;
+  padding: 10px 12px;
   border-radius: var(--radius-tile);
   border: 1px solid var(--border);
   background: var(--surface-hover);
-}
-
-.model-discovery-box.compact {
-  margin-top: 8px;
-  padding: 10px 12px;
 }
 
 .model-discovery-head {
@@ -2474,12 +2483,48 @@ textarea:disabled {
 
 .model-discovery-controls .flex-1 {
   flex: 1;
-  min-width: 180px;
+  min-width: min(180px, 100%);
 }
 
 .model-discovery-list {
   max-height: 180px;
   margin: 8px 0 0;
+}
+
+.quick-batch-message {
+  overflow-wrap: anywhere;
+}
+.quick-batch-results {
+  margin-bottom: 16px;
+}
+.quick-batch-list {
+  display: grid;
+  gap: 6px;
+  max-height: 320px;
+  overflow: auto;
+  margin-top: 8px;
+}
+.quick-batch-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--ink);
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.quick-batch-row:hover {
+  background: var(--surface-hover);
+}
+.quick-batch-row[aria-pressed="true"] {
+  background: var(--inset);
+  border-color: var(--ink);
 }
 
 .model-discovery-error {
@@ -2970,6 +3015,7 @@ details.fold-panel[open] summary::after {
 }
 
 .detector-history-row {
+  overflow-wrap: anywhere;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -3026,11 +3072,21 @@ details.fold-panel[open] summary::after {
   flex-shrink: 0;
 }
 
-.report-modal-title-group {
+.report-modal-title-group,
+.report-modal-head {
   display: flex;
   align-items: center;
   gap: 10px;
   min-width: 0;
+}
+
+.report-modal-head {
+  flex: 1 1 220px;
+}
+
+.report-modal-head :is(.report-modal-title, .report-modal-sub) {
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .report-modal-icon {
@@ -3137,6 +3193,7 @@ details.fold-panel[open] summary::after {
 }
 
 .model-tag-chip {
+  max-width: 100%;
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -3149,7 +3206,15 @@ details.fold-panel[open] summary::after {
   color: var(--ink);
 }
 
+.model-tag-chip > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .model-tag-remove {
+  flex-shrink: 0;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -3257,8 +3322,23 @@ details.fold-panel[open] summary::after {
 }
 
 .metric-term-trigger:hover .metric-term-popover,
-.metric-term-trigger:focus-visible .metric-term-popover {
+.metric-term-trigger:focus .metric-term-popover {
   opacity: 1;
+}
+
+@media (min-width: 981px) {
+  .page-header .metric-term-popover {
+    top: calc(100% + 8px);
+    bottom: auto;
+  }
+}
+
+@media (max-width: 980px) {
+  .metric-term-popover {
+    position: fixed;
+    bottom: calc(16px + env(safe-area-inset-bottom));
+    width: min(340px, calc(100vw - 32px));
+  }
 }
 
 /* Action Dropdown */
@@ -3748,11 +3828,13 @@ details.fold-panel[open] summary::after {
 /* Relay Asset Cards */
 .relay-asset-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(340px, 100%), 1fr));
   gap: 14px;
 }
 
 .relay-asset-card {
+  min-width: 0;
+  overflow-wrap: anywhere;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 16px;
@@ -3763,9 +3845,13 @@ details.fold-panel[open] summary::after {
   gap: 12px;
 }
 
+.relay-asset-card .chip-group .pill {
+  white-space: normal;
+}
+
 .relay-asset-metrics {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr)) minmax(94px, 1fr);
   gap: 8px;
 }
 
@@ -3997,7 +4083,13 @@ details.fold-panel[open] summary::after {
   border-bottom: 1px solid var(--divider);
 }
 
+.exec-score-col .pill {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .exec-score-col {
+  min-width: 0;
   padding: 20px 22px;
   display: flex;
   align-items: center;
@@ -4156,10 +4248,18 @@ details.fold-panel[open] summary::after {
   overflow-wrap: anywhere;
 }
 
+@media (min-width: 1181px) {
+  .exec-metric-cell:last-child .metric-term-popover {
+    left: auto;
+    right: 0;
+    transform: none;
+  }
+}
+
 @media (max-width: 1180px) {
   .exec-band-top,
   .exec-band-mid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .exec-score-col,
   .exec-mid-col:first-child {
@@ -4459,6 +4559,19 @@ details.fold-panel[open] summary::after {
   }
   .card-head {
     flex-wrap: wrap;
+  }
+  .card-head > :first-child {
+    flex-basis: 12rem;
+  }
+  .card-head > .row-wrap {
+    max-width: 100%;
+  }
+  .field input[type="file"] {
+    max-width: 100%;
+  }
+  .card-head > .search-wide {
+    width: 100%;
+    min-width: 0;
   }
   .card-head > select {
     width: 100%;

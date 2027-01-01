@@ -7,7 +7,7 @@ import {
   formatProtocolCompact,
   useI18n,
 } from "../../shared/i18n/index.tsx";
-import { EmptyState, Icons, StatusPill } from "../../shared/ui/index.ts";
+import { EmptyState, Icons, RunOutcomePill } from "../../shared/ui/index.ts";
 import { toErrorMessage } from "../../shared/utils/errors.ts";
 
 interface PingResult {
@@ -122,14 +122,6 @@ export function SavedTargetsCard({
         const stats = statsByTarget.get(target.name);
         const lastRun = stats?.latest;
         const ping = pings[target.id];
-        const gradeTone = !lastRun
-          ? "neutral"
-          : lastRun.scorecard.grade === "A" || lastRun.scorecard.grade === "B"
-            ? "ok"
-            : lastRun.scorecard.grade === "F" || lastRun.caseFailed > 0
-              ? "err"
-              : "warn";
-
         return (
           <section key={target.id} className="relay-asset-card">
             <div className="row-between gap-sm">
@@ -139,11 +131,7 @@ export function SavedTargetsCard({
                     {target.name}
                   </strong>
                   {lastRun ? (
-                    <StatusPill
-                      label={`${lastRun.scorecard.grade} · ${lastRun.scorecard.overall}`}
-                      tone={gradeTone}
-                      mono
-                    />
+                    <RunOutcomePill run={lastRun} />
                   ) : (
                     <span className="pill text-xs">
                       {t("尚未体检", "Unchecked")}
@@ -203,7 +191,7 @@ export function SavedTargetsCard({
                   style={{ fontSize: 12, fontWeight: 500 }}
                 >
                   {lastRun
-                    ? formatDateTime(lastRun.createdAt, locale).split(" ")[0]
+                    ? formatDateTime(lastRun.createdAt, locale, "date")
                     : "—"}
                 </div>
               </div>

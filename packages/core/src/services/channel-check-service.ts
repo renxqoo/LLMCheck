@@ -2,7 +2,9 @@ import { randomUUID } from "node:crypto";
 import type { DriverAvailability } from "@llmcheck/drivers";
 import {
   ChannelCheckSchema,
+  forEachConcurrent,
   LLMCheckError,
+  MAX_CONCURRENCY,
   type ChannelCheckInput,
   type ChannelCheckLevel,
   type ChannelReport,
@@ -10,8 +12,9 @@ import {
   type CheckSample,
   type PlannedRun,
   type RunDetail,
-  type RunPlanInput,
+  type RunRequest,
   type TargetSummary,
+  type TestSetRecord,
 } from "@llmcheck/spec";
 import {
   channelPlan,
@@ -23,15 +26,14 @@ import type { RunHandle } from "./run-orchestrator.ts";
 export { channelPlan, rankChannels, recordCheck };
 
 export interface ChannelCheckEnginePort {
+  getRuntimeInfo?(): { maxConcurrentRuns: number };
   listTargets(): TargetSummary[];
   listDrivers(): Promise<DriverAvailability[]>;
-  plan(
-    input: RunPlanInput,
-    opts?: { explicitKeys?: ReadonlySet<string> },
-  ): Promise<PlannedRun>;
+  getTestSet(idOrName: string): Pick<TestSetRecord, "id" | "version"> | null;
+  plan(input: RunRequest): Promise<PlannedRun>;
   startRun(
-    input: RunPlanInput,
-    opts?: { allowEnvRefs?: boolean; explicitKeys?: ReadonlySet<string> },
+    input: RunRequest,
+    opts?: { allowEnvRefs?: boolean },
   ): Promise<RunHandle>;
   getRun(runId: string): RunDetail | null;
 }
@@ -59,12 +61,12 @@ export interface ChannelCheckServiceOptions {
 interface ActiveChannelBatch {
   readonly report: ChannelReport;
   readonly handles: Set<RunHandle>;
+  readonly cancelled: ReturnType<typeof Promise.withResolvers<void>>;
   done: Promise<void>;
 }
 
 const DEFAULT_MAX_CONCURRENT_BATCHES = 2;
 const DEFAULT_MAX_RETAINED_BATCHES = 32;
-const DEFAULT_PER_WAVE_CONCURRENCY = 2;
 
 async function watchProgress(
   handle: RunHandle,
@@ -97,6 +99,8 @@ export class ChannelCheckService {
   private readonly allowEnvRefs: boolean;
   private readonly maxConcurrentBatches: number;
   private readonly maxRetainedBatches: number;
+  private readonly maxConcurrentRuns: number;
+  private readonly runningJobs = new Set<Promise<void>>();
   private activeBatchSlots = 0;
   private closed = false;
 
@@ -109,15 +113,20 @@ export class ChannelCheckService {
       options.maxConcurrentBatches ?? DEFAULT_MAX_CONCURRENT_BATCHES;
     this.maxRetainedBatches =
       options.maxRetainedBatches ?? DEFAULT_MAX_RETAINED_BATCHES;
+    this.maxConcurrentRuns =
+      engine.getRuntimeInfo?.().maxConcurrentRuns ?? MAX_CONCURRENCY;
   }
 
   async plan(body: unknown): Promise<ChannelCheckPlanPreview> {
     const input = ChannelCheckSchema.parse(body);
-    const { perRun } = await this.validateAndPlan(input);
-    const runs = input.connections.length * input.rounds * input.models.length;
+    this.bindSelections(input);
+    const counts = await this.planModels(input);
+    this.bindSelections(input);
+    const repetitions = input.connections.length * input.rounds;
+    const runs = repetitions * input.models.length;
     return {
       runs,
-      cases: runs * perRun.caseCount,
+      cases: repetitions * [...counts.values()].reduce((sum, n) => sum + n, 0),
       budget: input.maxUsd * runs,
     };
   }
@@ -130,7 +139,7 @@ export class ChannelCheckService {
       throw new LLMCheckError("CANCELLED", "Channel check service is closed");
     }
     const input = ChannelCheckSchema.parse(body);
-    const saved = this.validateTargetsSync(input);
+    this.bindSelections(input);
 
     // Reserve concurrency slot synchronously BEFORE any `await` to eliminate
     // race windows where concurrent requests slip past `maxConcurrentBatches`.
@@ -144,13 +153,13 @@ export class ChannelCheckService {
     }
     this.activeBatchSlots += 1;
 
-    let perRun: PlannedRun;
+    let counts: Map<string, number>;
     try {
-      const validated = await this.validateAndPlan(input, saved);
+      counts = await this.planModels(input);
       if (this.closed) {
         throw new LLMCheckError("CANCELLED", "Channel check service is closed");
       }
-      perRun = validated.perRun;
+      this.bindSelections(input);
     } catch (err) {
       this.activeBatchSlots = Math.max(0, this.activeBatchSlots - 1);
       throw err;
@@ -173,14 +182,17 @@ export class ChannelCheckService {
         rankings: [],
       },
       handles: new Set(),
+      cancelled: Promise.withResolvers<void>(),
       done: Promise.resolve(),
     };
     this.batches.set(id, batch);
 
     const allowEnvRefs = opts?.allowEnvRefs ?? this.allowEnvRefs;
-    const jobs: Array<() => Promise<void>> = [];
+    const rounds: Array<Array<() => Promise<void>>> = [];
 
     for (let round = 1; round <= input.rounds; round++) {
+      const jobs: Array<() => Promise<void>> = [];
+      rounds.push(jobs);
       for (const model of input.models) {
         for (const c of input.connections) {
           const sample: CheckSample = {
@@ -189,7 +201,7 @@ export class ChannelCheckService {
             round,
             state: "pending",
             passed: 0,
-            total: perRun.caseCount,
+            total: counts.get(model)!,
             failures: 0,
             warnings: 0,
             agents: [],
@@ -198,41 +210,12 @@ export class ChannelCheckService {
           samples.push(sample);
           const isBatchCancelled = () => batch.report.status === "cancelled";
           jobs.push(async () => {
-            if (isBatchCancelled()) {
-              sample.state = "cancelled";
-              return;
-            }
             let handle: RunHandle | undefined;
             try {
-              if ("targetName" in c) {
-                const initial = saved.find((t) => t.name === c.targetName)!;
-                const current = this.engine
-                  .listTargets()
-                  .find((t) => t.name === c.targetName);
-                if (
-                  current?.id !== initial.id ||
-                  current.updatedAt !== initial.updatedAt ||
-                  current.baseUrl !== initial.baseUrl
-                ) {
-                  throw new LLMCheckError(
-                    "TARGET_CONFLICT",
-                    "Channel changed during acceptance",
-                  );
-                }
-              }
               sample.state = "running";
-              const explicitKeys =
-                input.testSetId || input.testSetName
-                  ? new Set([
-                      "models",
-                      "budget",
-                      ...(input.protocols.length > 0 ? ["protocols"] : []),
-                      ...(input.agents.length > 0 ? ["drivers"] : []),
-                    ])
-                  : undefined;
               handle = await this.engine.startRun(
                 channelPlan(input, c, model),
-                { allowEnvRefs, explicitKeys },
+                { allowEnvRefs },
               );
               batch.handles.add(handle);
               sample.runId = handle.runId;
@@ -261,13 +244,12 @@ export class ChannelCheckService {
 
     batch.done = (async () => {
       try {
-        for (let i = 0; i < jobs.length && batch.report.status === "running";) {
-          const size = Math.min(
-            DEFAULT_PER_WAVE_CONCURRENCY,
-            input.connections.length - (i % input.connections.length),
+        const concurrency = Math.min(input.concurrency, this.maxConcurrentRuns);
+        for (const jobs of rounds) {
+          if (batch.report.status === "cancelled") break;
+          await forEachConcurrent(jobs, concurrency, (job) =>
+            this.dispatch(batch, job),
           );
-          await Promise.all(jobs.slice(i, i + size).map((job) => job()));
-          i += size;
         }
         if (batch.report.status === "running") {
           batch.report.status = "completed";
@@ -278,6 +260,24 @@ export class ChannelCheckService {
     })();
 
     return this.report(id);
+  }
+
+  // Two batches can fill the same engine. Wait for a free slot without
+  // tying cancellation to the completion of an unrelated batch.
+  private async dispatch(batch: ActiveChannelBatch, job: () => Promise<void>) {
+    while (batch.report.status === "running") {
+      if (this.runningJobs.size < this.maxConcurrentRuns) {
+        const running = job();
+        this.runningJobs.add(running);
+        try {
+          await running;
+        } finally {
+          this.runningJobs.delete(running);
+        }
+        return;
+      }
+      await Promise.race([...this.runningJobs, batch.cancelled.promise]);
+    }
   }
 
   report(id: string): ChannelReport {
@@ -314,6 +314,7 @@ export class ChannelCheckService {
   private async cancelBatch(batch: ActiveChannelBatch): Promise<void> {
     if (batch.report.status === "running") {
       batch.report.status = "cancelled";
+      batch.cancelled.resolve();
       for (const s of batch.report.samples) {
         if (s.state === "pending") s.state = "cancelled";
       }
@@ -334,24 +335,53 @@ export class ChannelCheckService {
     return batch;
   }
 
-  private validateTargetsSync(input: ChannelCheckInput): TargetSummary[] {
+  // Pin missing revisions before planning. Recheck the entire selection
+  // synchronously after the caller's last await, before preview or dispatch.
+  // Later rounds also verify their own revisions in the run engine.
+  private bindSelections(input: ChannelCheckInput): void {
     const saved = this.engine.listTargets();
     for (const c of input.connections) {
-      if ("targetName" in c && !saved.some((t) => t.name === c.targetName)) {
+      if (!("targetName" in c)) continue;
+      const target = saved.find((t) => t.name === c.targetName);
+      const expected = c.expectedTarget;
+      if (
+        expected &&
+        (target?.id !== expected.id || target.updatedAt !== expected.updatedAt)
+      ) {
+        throw new LLMCheckError(
+          "RUN_CONFLICT",
+          `Channel "${c.targetName}" changed. Review the selection.`,
+        );
+      }
+      if (!target) {
         throw new LLMCheckError(
           "TARGET_NOT_FOUND",
           `Unknown target ${c.targetName}`,
         );
       }
+      c.expectedTarget ??= { id: target.id, updatedAt: target.updatedAt };
     }
-    return saved;
+    const ref = input.testSetId ?? input.testSetName;
+    if (ref) {
+      const set = this.engine.getTestSet(ref);
+      const expected = input.expectedTestSet;
+      if (
+        expected &&
+        (set?.id !== expected.id || set.version !== expected.version)
+      ) {
+        throw new LLMCheckError(
+          "RUN_CONFLICT",
+          `Test set "${ref}" changed. Review the selection.`,
+        );
+      }
+      if (!set) throw new LLMCheckError("NOT_FOUND", `Unknown test set ${ref}`);
+      input.expectedTestSet ??= { id: set.id, version: set.version };
+    }
   }
 
-  private async validateAndPlan(
+  private async planModels(
     input: ChannelCheckInput,
-    preloadedTargets?: TargetSummary[],
-  ): Promise<{ saved: TargetSummary[]; perRun: PlannedRun }> {
-    const saved = preloadedTargets ?? this.validateTargetsSync(input);
+  ): Promise<Map<string, number>> {
     if (input.agents.length) {
       const available = await this.engine.listDrivers();
       for (const agent of input.agents) {
@@ -360,23 +390,15 @@ export class ChannelCheckService {
         }
       }
     }
-    const explicitKeys =
-      input.testSetId || input.testSetName
-        ? new Set([
-            "models",
-            "budget",
-            ...(input.protocols.length > 0 ? ["protocols"] : []),
-            ...(input.agents.length > 0 ? ["drivers"] : []),
-          ])
-        : undefined;
-    const perRun = await this.engine.plan(
-      channelPlan(input, input.connections[0]!, input.models[0]!),
-      { explicitKeys },
-    );
-    if (!perRun.caseCount) {
-      throw new LLMCheckError("VALIDATION_ERROR", "No cases selected");
+    // Model-dependent constraints must pass before the first paid job.
+    const counts = new Map<string, number>();
+    for (const model of input.models) {
+      const plan = await this.engine.plan(
+        channelPlan(input, input.connections[0]!, model),
+      );
+      counts.set(model, plan.caseCount);
     }
-    return { saved, perRun };
+    return counts;
   }
 
   private evictFinishedBatches(): void {

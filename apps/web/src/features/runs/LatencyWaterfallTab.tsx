@@ -102,10 +102,7 @@ export function LatencyWaterfallTab({
                 />
               </th>
               <th className="wf-col-num">
-                <MetricTerm
-                  term="TPS"
-                  label={t("输出 / 预填充", "Decode / Prefill")}
-                />
+                {t("吞吐 / 预填充", "Throughput / Prefill")}
               </th>
               <th className="wf-col-num">
                 <MetricTerm term="ITL" label={t("抖动 / TPOT", "ITL / TPOT")} />
@@ -129,9 +126,9 @@ export function LatencyWaterfallTab({
               const tpsPrimary = wf?.decodeTps ?? c.tps;
               const tpsDisplay =
                 tpsPrimary !== undefined
-                  ? `${tpsPrimary} tok/s`
+                  ? `${t("解码", "Decode")} ${tpsPrimary} tok/s`
                   : wf?.e2eTps !== undefined
-                    ? `${wf.e2eTps} E2E`
+                    ? `E2E ${wf.e2eTps} tok/s`
                     : "—";
 
               const latencySubParts: string[] = [];
@@ -220,7 +217,8 @@ export function LatencyWaterfallTab({
                     <div className="wf-val-primary">{tpsDisplay}</div>
                     {wf?.prefillTps !== undefined && (
                       <div className="wf-val-sub">
-                        {t("预填充", "Prefill")} {Math.round(wf.prefillTps)}
+                        {t("预填充", "Prefill")} {Math.round(wf.prefillTps)}{" "}
+                        tok/s
                       </div>
                     )}
                   </td>
@@ -234,7 +232,7 @@ export function LatencyWaterfallTab({
                       (wf?.stallCount ?? 0) > 0) && (
                       <div className="wf-val-sub">
                         {wf?.tpotMs !== undefined
-                          ? `TPOT ${Math.round(wf.tpotMs)}ms`
+                          ? `TPOT ${Math.round(wf.tpotMs)}ms/tok`
                           : ""}
                         {wf?.tpotMs !== undefined && (wf?.stallCount ?? 0) > 0
                           ? " · "

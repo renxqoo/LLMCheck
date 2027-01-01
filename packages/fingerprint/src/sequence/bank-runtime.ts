@@ -1,4 +1,3 @@
-import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type {
   AbilityQuickCheckSummary,
@@ -14,7 +13,7 @@ import {
 import {
   LMFPD_CACHE_FILENAME,
   loadCustomEnrollmentDatasets,
-  readLegacyBankFile,
+  readCompiledCustomBank,
   readSharedV2Cache,
   resolveDetectorBankDir,
 } from "./bank-store.ts";
@@ -30,7 +29,6 @@ export interface ActiveDetectorRuntime {
   readonly bankDir: string;
   readonly sharedV2: LoadedSharedDetectorV2 | null;
   readonly customBank: SequenceDetectorBank | null;
-  readonly legacySyncedBank: SequenceDetectorBank | null;
   readonly starterBank: SequenceDetectorBank;
 }
 
@@ -38,31 +36,16 @@ export interface ActiveDetectorRuntime {
  * Loads the unified Detector v3 runtime combining:
  * 1. Real 90+ model `shared-detector-v2` cache (`lmfpd-shared-v2.cache`, MIT `lmfpd-data@latest`)
  * 2. Local custom-enrolled models (`compiled-custom-bank.json`)
- * 3. Legacy `llmcheck-seq-bank-v1` synced JSON/gzip bank
- * 4. Offline `builtin-starter` fallback (clearly labeled uncalibrated demo)
+ * 3. Offline `builtin-starter` fallback (clearly labeled uncalibrated demo)
  */
 export function loadActiveDetectorRuntime(
   dataDir?: string,
 ): ActiveDetectorRuntime {
   const bankDir = resolveDetectorBankDir(dataDir);
-  const sharedV2 = readSharedV2Cache(join(bankDir, LMFPD_CACHE_FILENAME));
-  const customBankRaw = readLegacyBankFile(
-    join(bankDir, "compiled-custom-bank.json"),
-  );
-  const customBank =
-    customBankRaw &&
-    customBankRaw.models.some((m) => m.source === "custom-enrolled")
-      ? customBankRaw
-      : null;
-  const legacySyncedBank =
-    readLegacyBankFile(join(bankDir, "synced-bank.json")) ??
-    readLegacyBankFile(join(bankDir, "synced-bank.json.gz"));
-
   return {
     bankDir,
-    sharedV2,
-    customBank,
-    legacySyncedBank,
+    sharedV2: readSharedV2Cache(join(bankDir, LMFPD_CACHE_FILENAME)),
+    customBank: readCompiledCustomBank(bankDir),
     starterBank: getBuiltinStarterBank(),
   };
 }
@@ -109,18 +92,6 @@ export function resolveClaimedModelInRuntime(
     }
     return { enrolled: false, isReal: false, source: "none" };
   }
-  if (runtime.legacySyncedBank) {
-    const hit = resolveBankModelEntry(runtime.legacySyncedBank, claimedModel);
-    if (hit) {
-      return {
-        enrolled: true,
-        isReal: hit.source !== "builtin-starter",
-        canonicalId: hit.modelId,
-        source: hit.source,
-      };
-    }
-    return { enrolled: false, isReal: false, source: "none" };
-  }
   const starterHit = resolveBankModelEntry(runtime.starterBank, claimedModel);
   if (starterHit) {
     return {
@@ -136,7 +107,7 @@ export function resolveClaimedModelInRuntime(
 /**
  * Unified scoring entry point: routes custom-enrolled claimed models to the custom bank,
  * real official/public models to the 90-model `shared-detector-v2` bank when synced,
- * and falls back honestly to legacy/starter banks when offline.
+ * and uses local custom or starter references when offline.
  */
 export function analyzeWithActiveRuntime(
   input: SequenceAnalyzeInput,
@@ -155,50 +126,11 @@ export function analyzeWithActiveRuntime(
   if (runtime.sharedV2) {
     return analyzeSharedDetectorV2Outputs(input, runtime.sharedV2, extras);
   }
-  if (runtime.customBank) {
-    return analyzeSequenceOutputs(input, runtime.customBank, extras);
-  }
-  if (runtime.legacySyncedBank) {
-    return analyzeSequenceOutputs(input, runtime.legacySyncedBank, extras);
-  }
-  return analyzeSequenceOutputs(input, runtime.starterBank, extras);
-}
-
-/**
- * Legacy helper returning a `SequenceDetectorBank` (`llmcheck-seq-bank-v1`) for callers
- * that directly consume v1 bank objects (tests, retraining, custom enrollment).
- */
-export function loadActiveSequenceBank(dataDir?: string): SequenceDetectorBank {
-  const bankDir = resolveDetectorBankDir(dataDir);
-  const customPath = join(bankDir, "compiled-custom-bank.json");
-  const syncedJsonPath = join(bankDir, "synced-bank.json");
-  const syncedGzPath = join(bankDir, "synced-bank.json.gz");
-
-  const customBank = readLegacyBankFile(customPath);
-  const syncedPath = existsSync(syncedJsonPath)
-    ? syncedJsonPath
-    : existsSync(syncedGzPath)
-      ? syncedGzPath
-      : null;
-  const syncedBank = syncedPath ? readLegacyBankFile(syncedPath) : null;
-
-  if (customBank && syncedBank && syncedPath) {
-    const hasCustom = customBank.models.some(
-      (m) => m.source === "custom-enrolled",
-    );
-    if (!hasCustom) return syncedBank;
-    const customRealCount = customBank.models.filter(
-      (m) => m.source === "custom-enrolled",
-    ).length;
-    const syncedMtime = statSync(syncedPath).mtimeMs;
-    const customMtime = statSync(customPath).mtimeMs;
-    if (syncedMtime > customMtime && customRealCount < 2) {
-      return syncedBank;
-    }
-    return customBank;
-  }
-
-  return customBank ?? syncedBank ?? getBuiltinStarterBank();
+  return analyzeSequenceOutputs(
+    input,
+    runtime.customBank ?? runtime.starterBank,
+    extras,
+  );
 }
 
 export function getDetectorBankStatus(dataDir?: string): DetectorBankStatus {
@@ -240,7 +172,7 @@ export function getDetectorBankStatus(dataDir?: string): DetectorBankStatus {
     };
   }
 
-  const bank = loadActiveSequenceBank(dataDir);
+  const bank = runtime.customBank ?? runtime.starterBank;
   return {
     source: bank.bankSource,
     version: bank.version,

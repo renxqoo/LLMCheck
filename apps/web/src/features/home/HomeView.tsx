@@ -1,24 +1,31 @@
+import {useConcurrency} from "../../shared/ui/ConcurrencyField.tsx";
 import React, { useEffect, useMemo, useState } from "react";
-import type {
-  PresetId,
-  ProtocolId,
-  RunSummary,
-  TargetSummary,
+import {
+  ALL_PROTOCOLS,
+  type PresetId,
+  type ProtocolId,
+  type RunSummary,
+  type TargetSummary,
 } from "@llmcheck/spec";
 import { api } from "../../api/index.ts";
 import {
   formatDateTime,
   formatProtocolCompact,
+  formatProtocolLabel,
   useI18n,
 } from "../../shared/i18n/index.tsx";
 import {
   AlertBanner,
   Icons,
   ModelDiscoveryPicker,
-  StatusPill,
-  type StatusTone,
+  TargetEndpointFields,
+  RunOutcomePill,
 } from "../../shared/ui/index.ts";
-import { toErrorMessage } from "../../shared/utils/errors.ts";
+import {
+  buildRunConnection,
+  handleRunLaunchError,
+} from "../../shared/utils/runConnection.ts";
+import { parseCsvModels } from "../../shared/utils/collections.ts";
 import type { TabId } from "../../shared/utils/router.ts";
 
 export interface HomeQuickLaunchOptions {
@@ -34,21 +41,7 @@ export interface HomeViewProps {
   onNavigateTab: (tab: TabId, options?: HomeQuickLaunchOptions) => void;
   onOpenRun: (runId: string) => void;
   onQuickRunStarted: (runId: string) => void;
-}
-
-function runGradeTone(run: RunSummary): StatusTone {
-  if (run.status === "running") return "warn";
-  if (run.status === "cancelled" || run.status === "aborted_on_restart") {
-    return "neutral";
-  }
-  if (run.evaluation) {
-    if (run.evaluation.verdict === "pass") return "ok";
-    if (run.evaluation.verdict === "warn") return "warn";
-    return "err";
-  }
-  if (run.status === "failed" || run.scorecard.grade === "F") return "err";
-  if (run.scorecard.grade === "A" || run.scorecard.grade === "B") return "ok";
-  return "warn";
+  onRefreshTargets: () => void;
 }
 
 function SampleReportDemoModal({
@@ -227,47 +220,41 @@ export function HomeView({
   onNavigateTab,
   onOpenRun,
   onQuickRunStarted,
+  onRefreshTargets,
 }: HomeViewProps) {
   const { locale, t } = useI18n();
-  const [selectedTarget, setSelectedTarget] = useState(
-    targets[0]?.name ?? "__direct__",
-  );
+  const [selectedTarget, setSelectedTarget] = useState(targets[0]?.name ?? "");
   const [baseUrl, setBaseUrl] = useState("");
   const [apiKey, setApiKey] = useState("");
-  const [showKey, setShowKey] = useState(false);
-  const [modelId, setModelId] = useState(
-    targets[0]?.defaultModel ?? "claude-opus-4-6",
-  );
+  const [directProtocol, setDirectProtocol] =
+    useState<ProtocolId>("openai-chat");
+  const [modelsText, setModelsText] = useState(targets[0]?.defaultModel ?? "");
+  const models = parseCsvModels(modelsText);
   const [quickDepth, setQuickDepth] = useState<"smoke" | "standard">("smoke");
+  const maxUsd = quickDepth === "smoke" ? 0.3 : 1;
   const [launching, setLaunching] = useState(false);
+  const {concurrency,field} = useConcurrency({scope:"cases",disabled:launching});
   const [error, setError] = useState<string | null>(null);
   const [demoOpen, setDemoOpen] = useState(false);
-
-  // Sync default selection once saved targets load asynchronously
-  useEffect(() => {
-    if (selectedTarget === "__direct__" && !baseUrl && !apiKey && targets[0]) {
-      setSelectedTarget(targets[0].name);
-      if (targets[0].defaultModel) {
-        setModelId(targets[0].defaultModel);
-      }
-    }
-  }, [targets, selectedTarget, baseUrl, apiKey]);
 
   const activeTargetObj = useMemo(
     () => targets.find((tg) => tg.name === selectedTarget) ?? null,
     [targets, selectedTarget],
   );
 
-  const isDirect = selectedTarget === "__direct__" || !activeTargetObj;
+  const isDirect = !activeTargetObj;
   const discoveryProtocol: ProtocolId =
-    activeTargetObj?.protocols[0] ?? "openai-chat";
+    activeTargetObj?.protocols[0] ?? directProtocol;
 
   const canLaunch =
-    Boolean(modelId.trim()) &&
-    (!isDirect || (Boolean(baseUrl.trim()) && Boolean(apiKey.trim())));
+    models.length > 0 &&
+    (selectedTarget
+      ? Boolean(activeTargetObj)
+      : Boolean(baseUrl.trim()) && Boolean(apiKey.trim()));
 
   const handleQuickStart = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (launching) return;
     setError(null);
     if (!canLaunch) {
       setError(
@@ -283,24 +270,24 @@ export function HomeView({
       const protocols: ProtocolId[] =
         activeTargetObj && activeTargetObj.protocols.length > 0
           ? [...activeTargetObj.protocols]
-          : ["openai-chat"];
+          : [directProtocol];
       const { runId } = await api.startRun({
-        targetName: !isDirect ? activeTargetObj!.name : undefined,
-        baseUrl: isDirect ? baseUrl.trim() : undefined,
-        apiKey: isDirect ? apiKey.trim() : undefined,
-        models: [modelId.trim()],
+        ...buildRunConnection(
+          { targetName: selectedTarget, baseUrl, apiKey },
+          activeTargetObj,
+        ),
+        models,
+        concurrency,
         protocols,
         drivers: ["raw"],
         preset: quickDepth,
         rubric: "relay-production",
         traceMode: "compact",
-        budget: {
-          maxUsd: quickDepth === "smoke" ? 0.3 : 1.0,
-        },
+        budget: { maxUsd },
       });
       onQuickRunStarted(runId);
     } catch (err) {
-      setError(toErrorMessage(err));
+      setError(handleRunLaunchError(err, locale, onRefreshTargets));
     } finally {
       setLaunching(false);
     }
@@ -319,22 +306,38 @@ export function HomeView({
 
   const recentRuns = useMemo(() => runs.slice(0, 5), [runs]);
 
+  const startButton = (
+    <button
+      type="submit"
+      className="btn btn-primary"
+      style={{ height: 38, padding: "0 20px" }}
+      disabled={launching || !canLaunch}
+    >
+      <Icons.Zap size={14} />
+      <span>
+        {launching
+          ? t("正在启动…", "Launching…")
+          : t("一键开始体检", "Start Check")}
+      </span>
+      {!launching && <Icons.ArrowRight size={14} />}
+    </button>
+  );
+
   return (
     <div className="bento-stack">
-      {/* Hero + 30-Second Quick Check Bar */}
       <section className="home-hero-card">
         <div className="row-between row-wrap gap-md">
           <div>
             <h1 className="home-hero-title">
               {t(
-                "中转站靠不靠谱，30 秒一测便知",
-                "Verify any LLM relay in 30 seconds",
+                "检查模型接口和流式响应",
+                "Check model endpoints and streaming",
               )}
             </h1>
             <p className="home-hero-sub">
               {t(
-                "不只是发一句 Hello 看 200 —— 自动检查真假流式、模型是否被替换降级、KV 缓存与计费是否诚实，所有密钥仅本地加密存储。",
-                "Go beyond HTTP 200 pings — inspect real vs fake streaming, silent model swaps, KV cache honesty, and billing accuracy locally.",
+                "极速体检验证连通性和协议。标准体检还会检查推理、缓存与计费。",
+                "Quick checks connectivity and protocol behavior. Standard also checks reasoning, caching and billing.",
               )}
             </p>
           </div>
@@ -346,133 +349,104 @@ export function HomeView({
             <button
               type="button"
               className={`segmented-btn ${quickDepth === "smoke" ? "active" : ""}`}
+              aria-pressed={quickDepth === "smoke"}
               onClick={() => setQuickDepth("smoke")}
             >
-              {t("极速体检 (~15s)", "Quick Check (~15s)")}
+              {t("极速体检 · $0.30 预算", "Quick · $0.30 budget")}
             </button>
             <button
               type="button"
               className={`segmented-btn ${quickDepth === "standard" ? "active" : ""}`}
+              aria-pressed={quickDepth === "standard"}
               onClick={() => setQuickDepth("standard")}
             >
-              {t("全面体检 (~45s)", "Standard Audit (~45s)")}
+              {t("标准体检 · $1 预算", "Standard · $1 budget")}
             </button>
           </div>
         </div>
 
         <form onSubmit={(e) => void handleQuickStart(e)}>
-          <div className="quick-check-bar">
-            <label className="field">
-              <span>{t("选择渠道", "Channel Endpoint")}</span>
-              <select
-                value={selectedTarget}
-                onChange={(e) => {
-                  const next = e.target.value;
-                  setSelectedTarget(next);
-                  const found = targets.find((tg) => tg.name === next);
-                  if (found?.defaultModel) {
-                    setModelId(found.defaultModel);
+          <TargetEndpointFields
+            targets={targets}
+            targetName={selectedTarget}
+            targetLabel={t("选择渠道", "Channel Endpoint")}
+            directOptionLabel={t(
+              "+ 临时填入 Base URL 与 API Key",
+              "+ Enter ad-hoc Base URL & API Key",
+            )}
+            onTargetNameChange={(name) => {
+              setSelectedTarget(name);
+              const model = targets.find(
+                (tg) => tg.name === name,
+              )?.defaultModel;
+              setModelsText(model ?? "");
+            }}
+            baseUrl={baseUrl}
+            onBaseUrlChange={setBaseUrl}
+            apiKey={apiKey}
+            onApiKeyChange={setApiKey}
+            rowClassName="quick-check-bar"
+            directSlot={
+              <label className="field">
+                {t("协议", "Protocol")}
+                <select
+                  value={directProtocol}
+                  onChange={(e) =>
+                    setDirectProtocol(e.target.value as ProtocolId)
                   }
-                }}
-              >
-                {targets.map((tg) => (
-                  <option key={tg.id} value={tg.name}>
-                    {tg.name} ({tg.baseUrl})
-                  </option>
-                ))}
-                <option value="__direct__">
-                  {t(
-                    "+ 临时填入 Base URL 与 API Key",
-                    "+ Enter ad-hoc Base URL & API Key",
-                  )}
-                </option>
-              </select>
-            </label>
-
-            <label className="field">
-              <span>{t("要检查的模型 ID", "Model ID to Check")}</span>
-              <input
-                type="text"
-                className="mono"
-                value={modelId}
-                placeholder="claude-opus-4-6"
-                onChange={(e) => setModelId(e.target.value)}
-              />
-            </label>
-
-            <button
-              type="submit"
-              className="btn btn-primary"
-              style={{ height: 38, padding: "0 20px" }}
-              disabled={launching || !canLaunch}
-            >
-              <Icons.Zap size={14} />
-              <span>
-                {launching
-                  ? t("正在启动…", "Launching…")
-                  : t("一键开始体检", "Start Check")}
-              </span>
-              {!launching && <Icons.ArrowRight size={14} />}
-            </button>
-          </div>
-
-          {isDirect && (
-            <div className="field-row mt-md mb-0">
-              <label className="field">
-                <span>Base URL</span>
-                <input
-                  type="text"
-                  className="mono"
-                  placeholder="https://api.vendor.com/v1"
-                  value={baseUrl}
-                  onChange={(e) => setBaseUrl(e.target.value)}
-                />
+                >
+                  {ALL_PROTOCOLS.map((p) => (
+                    <option key={p} value={p}>
+                      {formatProtocolLabel(p, locale)}
+                    </option>
+                  ))}
+                </select>
               </label>
-              <label className="field">
-                <span>
-                  {t(
-                    "API Key（本地直连，抓包自动脱敏）",
-                    "API Key (local only, redacted)",
-                  )}
-                </span>
-                <div className="input-password-wrap">
+            }
+            rightSlot={
+              <>
+                <label className="field">
+                  <span>{t("测试模型（可多选）", "Models to check")}</span>
                   <input
-                    type={showKey ? "text" : "password"}
-                    placeholder="sk-..."
-                    value={apiKey}
-                    onChange={(e) => setApiKey(e.target.value)}
-                  />
-                  <button
-                    type="button"
-                    className="input-password-toggle"
-                    aria-label={
-                      showKey ? t("隐藏 Key", "Hide") : t("显示 Key", "Show")
-                    }
-                    onClick={() => setShowKey((v) => !v)}
-                  >
-                    {showKey ? (
-                      <Icons.EyeOff size={14} />
-                    ) : (
-                      <Icons.Eye size={14} />
+                    type="text"
+                    className="mono"
+                    value={modelsText}
+                    placeholder={t(
+                      "多个模型 ID 用逗号分隔",
+                      "Comma-separated model IDs",
                     )}
-                  </button>
-                </div>
-              </label>
-            </div>
-          )}
+                    disabled={launching}
+                    onChange={(e) => setModelsText(e.target.value)}
+                  />
+                </label>
 
+                {!isDirect && startButton}
+              </>
+            }
+          />
           <div className="mt-sm">
             <ModelDiscoveryPicker
               targetName={!isDirect ? activeTargetObj?.name : undefined}
               baseUrl={isDirect ? baseUrl : undefined}
               apiKey={isDirect ? apiKey : undefined}
               protocol={discoveryProtocol}
-              mode="single"
-              compact
-              selectedModels={modelId.trim() ? [modelId.trim()] : []}
-              onSelectSingle={(m) => setModelId(m)}
+              disabled={launching}
+              selectedModels={models}
+              onChange={(selected) => setModelsText(selected.join(", "))}
             />
+            {field}
+            {models.length > 1 && (
+              <p className="muted text-xs mt-xs" role="status">
+                {t(
+                  `${models.length} 个模型在同一次体检中共享 $${maxUsd.toFixed(2)} 预算。`,
+                  `${models.length} models share one $${maxUsd.toFixed(2)} budget for this run.`,
+                )}
+              </p>
+            )}
           </div>
+          {isDirect && (
+            <div className="field-row-single mt-md">{startButton}</div>
+          )}
         </form>
 
         {error && (
@@ -669,11 +643,7 @@ export function HomeView({
                       <div className="row row-wrap gap-xs">
                         <strong className="mono">{tg.name}</strong>
                         {lastRun ? (
-                          <StatusPill
-                            label={`${lastRun.scorecard.grade} · ${lastRun.scorecard.overall}`}
-                            tone={runGradeTone(lastRun)}
-                            mono
-                          />
+                          <RunOutcomePill run={lastRun} />
                         ) : (
                           <span className="pill text-xs">
                             {t("尚未体检", "Not audited")}
@@ -752,15 +722,7 @@ export function HomeView({
                     <span className="fw-semibold truncate">
                       {run.targetName}
                     </span>
-                    <StatusPill
-                      label={
-                        run.evaluation
-                          ? `${run.evaluation.verdictLabel} · ${run.evaluation.customScore}`
-                          : `${run.scorecard.grade} · ${run.scorecard.overall}`
-                      }
-                      tone={runGradeTone(run)}
-                      mono
-                    />
+                    <RunOutcomePill run={run} />
                   </div>
                   <div className="row-between gap-sm mt-2xs text-xs muted">
                     <span className="mono truncate">

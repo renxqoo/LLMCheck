@@ -11,7 +11,10 @@ import {
   buildRunDiagnosticHighlights,
   buildRunRecommendation,
 } from "./runDiagnosisHelper.ts";
-import { computeEnrichedRunMetrics } from "./runMetricsHelper.ts";
+import {
+  computeEnrichedRunMetrics,
+  formatRunMeasurements,
+} from "./runMetricsHelper.ts";
 
 export interface RadarAxisPoint {
   label: string;
@@ -313,7 +316,10 @@ export function RunVisualOverview({
   const ttftP50 = metrics.ttftDistribution?.p50Ms;
   const ttftP95 = metrics.ttftDistribution?.p95Ms;
   const ttfcP50 = metrics.ttfcDistribution?.p50Ms;
-  const tpsPrimary = metrics.avgDecodeTps ?? metrics.avgE2eTps;
+  const { primary, cacheRate, cacheCaption } = formatRunMeasurements(
+    metrics,
+    locale,
+  );
   const ttftTone: StatusTone | undefined =
     ttftP50 === undefined
       ? undefined
@@ -323,11 +329,11 @@ export function RunVisualOverview({
           ? "warn"
           : "err";
   const tpsTone: StatusTone | undefined =
-    tpsPrimary === undefined
+    metrics.avgDecodeTps === undefined
       ? undefined
-      : tpsPrimary >= 25
+      : metrics.avgDecodeTps >= 25
         ? "ok"
-        : tpsPrimary >= 12
+        : metrics.avgDecodeTps >= 12
           ? "warn"
           : "err";
   const itlTone: StatusTone | undefined =
@@ -338,12 +344,6 @@ export function RunVisualOverview({
         : metrics.itlP95Ms <= 3000
           ? "warn"
           : "err";
-  const kvValue =
-    metrics.cacheHitRatePct !== undefined
-      ? `${metrics.cacheHitRatePct.toFixed(1)}%`
-      : metrics.totalCacheCreationTokens > 0
-        ? t("仅写入", "Write Only")
-        : "0%";
 
   return (
     <section className="exec-sheet">
@@ -695,18 +695,24 @@ export function RunVisualOverview({
 
         <div className="exec-metric-cell">
           <div className="exec-metric-head">
-            <MetricTerm term="TPS" label={t("解码速度", "Decode TPS")} />
+            {metrics.avgDecodeTps !== undefined ? (
+              <MetricTerm term="TPS" label={primary.label} />
+            ) : (
+              primary.label
+            )}
             {tpsTone && <span className={`status-dot ${tpsTone}`} />}
           </div>
-          <div className="exec-metric-val mono">
-            {tpsPrimary !== undefined ? `${tpsPrimary} tok/s` : "—"}
-          </div>
+          <div className="exec-metric-val mono">{primary.value}</div>
           <div className="exec-metric-sub mono">
-            {metrics.avgTpotMs !== undefined
-              ? `TPOT ${Math.round(metrics.avgTpotMs)}ms/tok`
-              : metrics.avgE2eTps !== undefined
-                ? `E2E ${metrics.avgE2eTps} tok/s`
-                : "—"}
+            {metrics.avgDecodeTps === undefined
+              ? metrics.avgE2eTps === undefined
+                ? t("暂无吞吐采样", "No samples")
+                : t("包含首字等待时间", "Includes time to first token")
+              : metrics.avgTpotMs !== undefined
+                ? `TPOT ${Math.round(metrics.avgTpotMs)}ms/tok`
+                : metrics.avgE2eTps !== undefined
+                  ? `E2E ${metrics.avgE2eTps} tok/s`
+                  : "—"}
           </div>
         </div>
 
@@ -737,7 +743,10 @@ export function RunVisualOverview({
 
         <div className="exec-metric-cell">
           <div className="exec-metric-head">
-            <MetricTerm term="KV" label={t("KV 缓存", "KV Cache")} />
+            <MetricTerm
+              term="KV"
+              label={t("KV 缓存命中率", "KV Cache Hit Rate")}
+            />
             {metrics.fakeCacheSuspected ? (
               <span className="status-dot err" />
             ) : (
@@ -747,29 +756,9 @@ export function RunVisualOverview({
               )
             )}
           </div>
-          <div className="exec-metric-val mono">{kvValue}</div>
-          <div
-            className="exec-metric-sub"
-            title={
-              metrics.fakeCacheSuspected
-                ? t(
-                    `疑似伪缓存 · 省 ${metrics.cacheSavingsPct ?? 0}% · 报读 ${metrics.totalCacheReadTokens.toLocaleString()}`,
-                    `Suspected fake cache · -${metrics.cacheSavingsPct ?? 0}% · read ${metrics.totalCacheReadTokens.toLocaleString()}`,
-                  )
-                : undefined
-            }
-          >
-            {metrics.fakeCacheSuspected
-              ? t(
-                  `疑似伪缓存 · 省 ${metrics.cacheSavingsPct ?? 0}% · 报读 ${metrics.totalCacheReadTokens.toLocaleString()}`,
-                  `Suspected fake · -${metrics.cacheSavingsPct ?? 0}% · read ${metrics.totalCacheReadTokens.toLocaleString()}`,
-                )
-              : metrics.totalCacheReadTokens > 0
-                ? t(
-                    `读 ${metrics.totalCacheReadTokens.toLocaleString()} · 省 ${metrics.cacheSavingsPct ?? 0}%`,
-                    `Read ${metrics.totalCacheReadTokens.toLocaleString()} · -${metrics.cacheSavingsPct ?? 0}%`,
-                  )
-                : t("未触发命中", "No cache hit")}
+          <div className="exec-metric-val mono">{cacheRate}</div>
+          <div className="exec-metric-sub" title={cacheCaption}>
+            {cacheCaption}
           </div>
         </div>
 

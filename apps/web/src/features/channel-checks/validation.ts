@@ -4,7 +4,9 @@ import {
   type ChannelConnection,
   type CursorDriver,
   type ProtocolId,
+  type TestSetSummary,
 } from "@llmcheck/spec";
+import type { SelectedRunTarget } from "../../shared/utils/runConnection.ts";
 
 export const MAX_CHECK_CHANNELS = 8;
 export const MAX_CHECK_MODELS = 50;
@@ -43,8 +45,12 @@ export type ChannelCheckValidationIssue =
   | "invalid_budget"
   | "exceeds_max_runs";
 
+type SelectedTestSet = Pick<TestSetSummary, "id" | "name" | "version">;
+
 export interface ChannelCheckValidationInput {
-  saved: readonly string[];
+  saved: readonly SelectedRunTarget[];
+  targets: readonly SelectedRunTarget[];
+  testSets: readonly SelectedTestSet[];
   temporary: boolean;
   url: string;
   key: string;
@@ -56,9 +62,10 @@ export interface ChannelCheckValidationInput {
   tasks: ChannelCheckInput["tasks"];
   steps: number;
   rounds: number;
+  concurrency: number;
   maxUsd: number;
   includePromptCache?: boolean;
-  testSetName?: string;
+  testSet?: SelectedTestSet | null;
 }
 
 export interface ChannelCheckValidationResult {
@@ -67,6 +74,8 @@ export interface ChannelCheckValidationResult {
   totalRuns: number;
   ready: boolean;
   valid: boolean;
+  staleChannels: string[];
+  staleTestSet: boolean;
   issues: ChannelCheckValidationIssue[];
   payload: ChannelCheckInput;
 }
@@ -86,14 +95,17 @@ export function mergeSelectedModels(
 }
 
 export function buildChannelConnections(
-  saved: readonly string[],
+  saved: readonly SelectedRunTarget[],
   temporary: boolean,
   url: string,
   key: string,
 ): ChannelConnection[] {
-  const connections: ChannelConnection[] = saved.map((targetName) => ({
-    targetName,
-  }));
+  const connections: ChannelConnection[] = saved.map(
+    ({ name, id, updatedAt }) => ({
+      targetName: name,
+      expectedTarget: { id, updatedAt },
+    }),
+  );
   if (temporary) {
     connections.push({ baseUrl: url.trim(), apiKey: key.trim() });
   }
@@ -111,13 +123,27 @@ export function validateChannelCheck(
   );
   const selectedModels = mergeSelectedModels(input.models, input.manual);
   const agentOnly = input.level === "agent";
-  const hasCustomTestSet = Boolean(input.testSetName?.trim());
+  const { testSet } = input;
+  const staleChannels = input.saved
+    .filter(
+      (s) =>
+        !input.targets.some(
+          (t) => t.id === s.id && t.updatedAt === s.updatedAt,
+        ),
+    )
+    .map((s) => s.name);
+  const staleTestSet =
+    !!testSet &&
+    !input.testSets.some(
+      (t) => t.id === testSet.id && t.version === testSet.version,
+    );
   const issues: ChannelCheckValidationIssue[] = [];
 
   const temporaryComplete =
     !input.temporary ||
     (input.url.trim().length > 0 && input.key.trim().length > 0);
-  const ready = connections.length > 0 && temporaryComplete;
+  const ready =
+    connections.length > 0 && temporaryComplete && !staleChannels.length;
 
   if (connections.length === 0) {
     issues.push("no_channel");
@@ -134,7 +160,7 @@ export function validateChannelCheck(
   if (selectedModels.length > MAX_CHECK_MODELS) {
     issues.push("too_many_models");
   }
-  if (!hasCustomTestSet) {
+  if (!testSet) {
     if (agentOnly) {
       if (input.agents.length === 0) {
         issues.push("no_agent");
@@ -175,16 +201,22 @@ export function validateChannelCheck(
 
   const payload: ChannelCheckInput = {
     connections,
-    protocols: hasCustomTestSet ? [] : agentOnly ? [] : [...input.protocols],
+    protocols: testSet || agentOnly ? [] : [...input.protocols],
     models: selectedModels,
-    agents: hasCustomTestSet ? [] : [...input.agents],
+    agents: testSet ? [] : [...input.agents],
     tasks: [...input.tasks],
     steps: input.steps,
     rounds: input.rounds,
+    concurrency: input.concurrency,
     maxUsd: input.maxUsd,
     level: input.level,
-    ...(hasCustomTestSet ? { testSetName: input.testSetName!.trim() } : {}),
-    ...(input.includePromptCache && !agentOnly && !hasCustomTestSet
+    ...(testSet
+      ? {
+          testSetName: testSet.name,
+          expectedTestSet: { id: testSet.id, version: testSet.version },
+        }
+      : {}),
+    ...(input.includePromptCache && !agentOnly && !testSet
       ? { includePromptCache: true }
       : {}),
   };
@@ -194,7 +226,9 @@ export function validateChannelCheck(
     selectedModels,
     totalRuns,
     ready,
-    valid: issues.length === 0 && totalRuns >= 1,
+    valid: ready && !staleTestSet && issues.length === 0 && totalRuns >= 1,
+    staleChannels,
+    staleTestSet,
     issues,
     payload,
   };

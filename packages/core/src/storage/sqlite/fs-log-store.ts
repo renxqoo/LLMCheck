@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   appendFileSync,
   closeSync,
@@ -134,24 +134,13 @@ export class FsLogStore implements LogArtifactStore {
 
   private safeArtifactFilePath(runId: string, caseId: string): string {
     const dir = this.safeArtifactDir(runId);
-    const safeCase = caseId.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 140);
-    if (!safeCase || safeCase === "." || safeCase === "..") {
+    if (!caseId || caseId === "." || caseId === "..") {
       throw new LLMCheckError("VALIDATION_ERROR", `Invalid caseId "${caseId}"`);
     }
-    const target = resolve(dir, `${safeCase}.json`);
-    const rel = relative(dir, target);
-    if (
-      rel === ".." ||
-      rel.startsWith("../") ||
-      rel.startsWith("..\\") ||
-      isAbsolute(rel)
-    ) {
-      throw new LLMCheckError(
-        "VALIDATION_ERROR",
-        "Artifact file traversal blocked",
-      );
-    }
-    return target;
+    // Case identifiers include punctuation and long matrix/model suffixes.
+    // Keep every byte significant even on case-insensitive filesystems.
+    const key = createHash("sha256").update(caseId).digest("hex");
+    return join(dir, `${key}.json`);
   }
 
   appendWireLine(runId: string, exchange: WireExchange): WireLineLocation {
@@ -326,32 +315,36 @@ export class FsLogStore implements LogArtifactStore {
     caseId: string,
   ): CaseTrajectoryArtifact | null {
     const filePath = this.safeArtifactFilePath(runId, caseId);
-    if (!existsSync(filePath)) return null;
-    try {
-      return JSON.parse(
-        readFileSync(filePath, "utf8"),
-      ) as CaseTrajectoryArtifact;
-    } catch {
-      return null;
+    for (const artifact of this.readArtifacts(runId, filePath)) {
+      if (artifact.caseId === caseId) return artifact;
     }
+    return null;
   }
 
   listCaseArtifacts(runId: string): CaseTrajectoryArtifact[] {
+    return Array.from(this.readArtifacts(runId));
+  }
+
+  private *readArtifacts(runId: string, preferredPath?: string) {
     const dir = this.safeArtifactDir(runId);
-    if (!existsSync(dir)) return [];
-    const out: CaseTrajectoryArtifact[] = [];
-    for (const file of readdirSync(dir)) {
-      if (!file.endsWith(".json")) continue;
+    if (!existsSync(dir)) return;
+    // A filename speeds up direct reads. The identity is in the record itself,
+    // including when a directory was imported under different file names.
+    const paths =
+      preferredPath && existsSync(preferredPath)
+        ? [preferredPath]
+        : readdirSync(dir)
+            .filter((file) => file.endsWith(".json"))
+            .map((file) => join(dir, file));
+    for (const path of paths) {
       try {
-        out.push(
-          JSON.parse(
-            readFileSync(join(dir, file), "utf8"),
-          ) as CaseTrajectoryArtifact,
-        );
+        const artifact = JSON.parse(
+          readFileSync(path, "utf8"),
+        ) as CaseTrajectoryArtifact;
+        if (artifact.runId === runId && artifact.caseId) yield artifact;
       } catch {
-        // skip corrupted artifact
+        // Skip damaged records.
       }
     }
-    return out;
   }
 }

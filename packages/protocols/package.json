@@ -11,7 +11,9 @@
     "directory": "packages/protocols"
   },
   "exports": {
-    ".": "./src/index.ts"
+    "./adapters": "./src/adapters/registry.ts",
+    ".": "./src/index.ts",
+    "./usage": "./src/usage/index.ts"
   },
   "dependencies": {
     "@llmcheck/spec": "workspace:*",

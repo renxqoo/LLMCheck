@@ -1,5 +1,12 @@
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { zstdCompressSync } from "node:zlib";
@@ -23,10 +30,10 @@ import {
   gradeCspScheduleAnswer,
   gradeGeometrySvgAnswer,
   loadActiveDetectorRuntime,
-  loadActiveSequenceBank,
   normalizeModelSlugForBank,
   parseSequenceNumbers,
   rankSharedNumbersV2,
+  resolveClaimedModelInRuntime,
   resolveSharedV2ModelIndex,
   syncDetectorBank,
   trainSequenceDetectorBank,
@@ -202,7 +209,7 @@ describe("@llmcheck/fingerprint Detector v3 (sequence engine)", () => {
     expect(unknown.verdict).toBe("inconclusive");
   });
 
-  test("enrollModelIntoDetectorBank retrains custom bank and syncDetectorBank enforces SHA-256 verification", async () => {
+  test("enrollModelIntoDetectorBank retrains and reloads the compiled custom bank", async () => {
     const tmpDir = mkdtempSync(join(tmpdir(), "rp-seq-bank-test-"));
     try {
       let call = 0;
@@ -241,88 +248,79 @@ describe("@llmcheck/fingerprint Detector v3 (sequence engine)", () => {
         enrolled.bank.models.some((m) => m.modelId === "acme-nova-70b"),
       ).toBe(true);
 
-      const loaded = loadActiveSequenceBank(tmpDir);
-      expect(loaded.bankSource).toBe("custom-enrolled");
+      const { customBank } = loadActiveDetectorRuntime(tmpDir);
+      expect(customBank?.bankSource).toBe("custom-enrolled");
+      expect(customBank?.models.map((m) => m.modelId)).toContain(
+        "acme-nova-70b",
+      );
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 
-      // Test SHA-256 verified sync with gzipped trained bank
-      const syncDir = mkdtempSync(join(tmpdir(), "rp-seq-sync-test-"));
-      try {
-        const trained = trainSequenceDetectorBank(
-          [
-            {
-              modelId: "model-alpha",
-              family: "alpha",
-              source: "synced-open",
-              sequences: [1, 2, 3, 4].map((i) =>
-                generateArchetypeSequence("claude-opus-4-6", 128, 100 + i),
-              ),
-            },
-            {
-              modelId: "model-beta",
-              family: "beta",
-              source: "synced-open",
-              sequences: [1, 2, 3, 4].map((i) =>
-                generateArchetypeSequence("qwen-3-max", 128, 200 + i),
-              ),
-            },
-          ],
-          { bankSource: "synced-open", version: "open-v1" },
-        );
-        const gzBytes = Bun.gzipSync(
-          Buffer.from(JSON.stringify(trained), "utf8"),
-        );
-        const expectedSha = createHash("sha256").update(gzBytes).digest("hex");
-
-        const mockFetcher = (async (url: string | URL) => {
-          if (String(url).endsWith("manifest.json")) {
-            return Response.json({
-              schema: "llmcheck-seq-manifest-v1",
-              version: "open-v1",
-              bankUrl: "https://cdn.example.com/bank.json.gz",
-              sha256: expectedSha,
-              gzip: true,
-            });
-          }
-          return new Response(gzBytes, { status: 200 });
-        }) as unknown as typeof fetch;
-
-        const synced = await syncDetectorBank({
-          manifestUrl: "https://cdn.example.com/manifest.json",
-          dataDir: syncDir,
-          fetcher: mockFetcher,
-        });
-        expect(synced.modelCount).toBe(2);
-        expect(synced.sha256).toBe(expectedSha);
-
-        const reloaded = loadActiveSequenceBank(syncDir);
-        expect(reloaded.bankSource).toBe("synced-open");
-        expect(reloaded.models.length).toBe(2);
-
-        // Tampered hash must be rejected
-        const badFetcher = (async (url: string | URL) => {
-          if (String(url).endsWith("manifest.json")) {
-            return Response.json({
-              schema: "llmcheck-seq-manifest-v1",
-              version: "open-v1",
-              bankUrl: "https://cdn.example.com/bank.json.gz",
-              sha256: "f".repeat(64),
-              gzip: true,
-            });
-          }
-          return new Response(gzBytes, { status: 200 });
+  test("retired manifests are rejected before requesting an asset or writing a bank", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "rp-seq-old-manifest-"));
+    try {
+      const manifestUrl = "https://cdn.example.com/manifest.json";
+      for (const gzip of [false, true]) {
+        const urls: string[] = [];
+        const fetcher = (async (url: string | URL) => {
+          urls.push(String(url));
+          return Response.json({
+            schema: "llmcheck-seq-manifest-v1",
+            version: "open-v1",
+            bankUrl: gzip
+              ? "https://cdn.example.com/bank.json.gz"
+              : "bank.json",
+            sha256: "a".repeat(64),
+            gzip,
+          });
         }) as unknown as typeof fetch;
         await expect(
-          syncDetectorBank({
-            manifestUrl: "https://cdn.example.com/manifest.json",
-            dataDir: syncDir,
-            fetcher: badFetcher,
-          }),
-        ).rejects.toThrow("SHA-256 mismatch");
-      } finally {
-        rmSync(syncDir, { recursive: true, force: true });
+          syncDetectorBank({ manifestUrl, fetcher, dataDir: tmpDir }),
+        ).rejects.toThrow("Invalid lmfpd-data-v1 bundle.json schema");
+        expect(urls).toEqual([manifestUrl]);
+        expect(readdirSync(tmpDir)).toEqual([]);
       }
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("retired JSON and gzip files stay untouched and cannot promote starter models to real references", () => {
+    const starter = getBuiltinStarterBank();
+    const json = Buffer.from(
+      JSON.stringify({
+        ...starter,
+        bankSource: "synced-open",
+        models: starter.models.map((m) => ({ ...m, source: "synced-open" })),
+      }),
+    );
+    for (const gzip of [false, true]) {
+      const tmpDir = mkdtempSync(join(tmpdir(), "rp-seq-old-file-"));
+      try {
+        const bankDir = join(tmpDir, "detector-banks");
+        mkdirSync(bankDir);
+        const path = join(
+          bankDir,
+          gzip ? "synced-bank.json.gz" : "synced-bank.json",
+        );
+        const bytes = gzip ? Bun.gzipSync(json) : json;
+        writeFileSync(path, bytes);
+        const runtime = loadActiveDetectorRuntime(tmpDir);
+        expect(
+          resolveClaimedModelInRuntime(runtime, starter.models[0]!.modelId),
+        ).toMatchObject({
+          isReal: false,
+          source: "builtin-starter",
+        });
+        expect(runtime.sharedV2).toBeNull();
+        expect(runtime.customBank).toBeNull();
+        expect(getDetectorBankStatus(tmpDir).source).toBe("builtin-starter");
+        expect(readFileSync(path).equals(bytes)).toBe(true);
+      } finally {
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
     }
   });
 
@@ -804,4 +802,112 @@ describe("@llmcheck/fingerprint Detector v3 (sequence engine)", () => {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+});
+
+test("pasted transcripts isolate the first candidate and count repeated Responses summaries once", () => {
+  const text = "[12, 99, 4]";
+  const other = "[77, 12]";
+  const chat = [other, text].map((content, i) => ({
+    index: 1 - i,
+    message: { content: [{ type: "text", text: content }] },
+  }));
+  const candidates = [other, text].map((value, i) => ({
+    index: 1 - i,
+    content: { parts: [{ text: other, thought: true }, { text: value }] },
+    finishReason: "STOP",
+  }));
+  const output = [
+    { type: "message", content: [{ type: "output_text", text }] },
+  ];
+  const response = {
+    status: "completed",
+    model: "m",
+    output,
+    usage: { input_tokens: 20, output_tokens: 4 },
+  };
+  for (const json of [
+    { choices: chat },
+    { candidates },
+    response,
+    { type: "response.completed", response },
+    { type: "message", content: [{ type: "text", text }] },
+  ]) {
+    expect(unwrapRawApiResponse(JSON.stringify(json))).toMatchObject({
+      format: "json",
+      text,
+    });
+  }
+  for (const eol of ["\n", "\r", "\r\n"]) {
+    for (const frames of [
+      [{ type: "response.completed", response }],
+      [
+        { type: "response.output_text.delta", delta: text },
+        { type: "response.completed", response },
+      ],
+      [
+        {
+          choices: chat.map(({ index, message }) => ({
+            index,
+            delta: message,
+          })),
+        },
+      ],
+      [{ candidates }],
+      [
+        {
+          type: "content_block_start",
+          index: 0,
+          content_block: { type: "text", text: "" },
+        },
+        {
+          type: "content_block_delta",
+          index: 0,
+          delta: { type: "text_delta", text },
+        },
+      ],
+    ]) {
+      const dump = frames
+        .map((frame) =>
+          JSON.stringify(frame, null, 2)
+            .split("\n")
+            .map((line) => "data: " + line)
+            .join(eol),
+        )
+        .join(eol + eol);
+      const observed = unwrapRawApiResponse(dump);
+      expect(observed).toMatchObject({
+        text,
+        format: "sse",
+        frameCount: frames.length,
+      });
+      if ("response" in frames.at(-1)!)
+        expect(observed).toMatchObject({
+          echoedModel: "m",
+          inputTokens: 20,
+          outputTokens: 4,
+        });
+    }
+  }
+  for (const payload of [
+    { choices: [{ message: { content: null, reasoning_content: other } }] },
+    { candidates: [{ content: { parts: [{ thought: true, text: other }] } }] },
+  ]) {
+    expect(unwrapRawApiResponse(JSON.stringify(payload)).text).toBe("");
+  }
+});
+
+test("sequence acceptance requires exactly 55 percent rounded up or 80 integers, whichever is larger", () => {
+  const bank = getBuiltinStarterBank();
+  for (let expectedCount = 80; expectedCount <= 500; expectedCount++) {
+    const { diagnostics } = analyzeSequenceOutputs(
+      { protocol: "adaptive128-v2", outputs: [{ expectedCount, text: "1" }] },
+      bank,
+    );
+    const minimum = diagnostics[0]!.minimumNumbers;
+    expect(minimum).toBeGreaterThanOrEqual(80);
+    expect(minimum * 100).toBeGreaterThanOrEqual(expectedCount * 55);
+    expect(minimum === 80 || (minimum - 1) * 100 < expectedCount * 55).toBe(
+      true,
+    );
+  }
 });

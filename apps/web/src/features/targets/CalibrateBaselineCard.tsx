@@ -1,11 +1,12 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   ALL_PROTOCOLS,
+  type CalibrateInput,
   type ProtocolId,
   type TargetSummary,
 } from "@llmcheck/spec";
 import type { CalibrationJobRecord } from "../../api/detector.ts";
-import { api } from "../../api/index.ts";
+import { ApiError, api } from "../../api/index.ts";
 import {
   formatDateTime,
   formatProtocolLabel,
@@ -13,19 +14,28 @@ import {
 } from "../../shared/i18n/index.tsx";
 import { formatElapsedDuration } from "../../shared/live/liveRunState.ts";
 import {
+  AlertBanner,
+  defaultModelFamily,
   Icons,
   ModelDiscoveryPicker,
   PillSwitch,
-  resolveSelectedTargetName,
   StatusPill,
   TargetEndpointFields,
 } from "../../shared/ui/index.ts";
+import { parseCsvModels } from "../../shared/utils/collections.ts";
+import { runModelBatch } from "../../shared/utils/modelBatch.ts";
+import { useConcurrency } from "../../shared/ui/ConcurrencyField.tsx";
+import {
+  buildRunConnection,
+  isRunConflict,
+} from "../../shared/utils/runConnection.ts";
 import { toErrorMessage } from "../../shared/utils/errors.ts";
 import { formatCalibrationStageLabel } from "./calibrationHistory.ts";
 
 interface CalibrateBaselineCardProps {
   targets: TargetSummary[];
   onCalibrated: (message: string) => void;
+  onRefreshTargets?: () => void;
   onError: (message: string | null) => void;
 }
 
@@ -38,8 +48,38 @@ function upsertJob(
   );
 }
 
+// The server holds a slot until a background job finishes, not just until
+// POST returns 202. Keep each worker busy for that same lifetime.
+export async function runCalibrationBatch(
+  models: readonly string[],
+  options: Omit<CalibrateInput, "modelId">,
+  { signal, concurrency }: { signal: AbortSignal; concurrency: number },
+  onStarted: (job: CalibrationJobRecord) => Promise<void>,
+  onRejected: (model: string, error: unknown) => void,
+) {
+  await runModelBatch(
+    models,
+    async (modelId) => {
+      const { job } = await api.startCalibrationJob(
+        {
+          ...options,
+          modelId,
+          family: options.family.trim() || defaultModelFamily(modelId),
+        },
+        signal,
+      );
+      if (!signal.aborted) await onStarted(job);
+    },
+    (model, result) => {
+      if (result.status === "rejected") onRejected(model, result.reason);
+    },
+    { signal, concurrency },
+  );
+}
+
 export function CalibrateBaselineCard({
   targets,
+  onRefreshTargets,
   onCalibrated,
   onError,
 }: CalibrateBaselineCardProps) {
@@ -49,171 +89,180 @@ export function CalibrateBaselineCard({
   const [calApiKey, setCalApiKey] = useState("");
   const [calProtocol, setCalProtocol] = useState<ProtocolId>("openai-chat");
   const [calModel, setCalModel] = useState("");
-  const [calFamily, setCalFamily] = useState("claude");
+  const [calFamily, setCalFamily] = useState("");
   const [calSamples, setCalSamples] = useState(8);
   const [calLogprobs, setCalLogprobs] = useState(true);
   const [calBehavioral, setCalBehavioral] = useState(true);
   const [calQuant, setCalQuant] = useState(true);
-  const [starting, setStarting] = useState(false);
-  const [cancelling, setCancelling] = useState(false);
-  const [activeJob, setActiveJob] = useState<CalibrationJobRecord | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [pending, setPending] = useState(0);
+  const [startErrors, setStartErrors] = useState<string[]>([]);
   const [jobs, setJobs] = useState<CalibrationJobRecord[]>([]);
-  const [nowMs, setNowMs] = useState(() => Date.now());
   const [expandedJobId, setExpandedJobId] = useState<string | null>(null);
+  const batch = useRef<{
+    controller: AbortController;
+    concurrency: number;
+  } | null>(null);
+  const [streamError, setStreamError] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  const releases = useRef(new Map<string, () => void>());
+  const running = jobs.filter((job) => job.status === "running");
+  const historyJobs = jobs.filter((job) => job.status !== "running");
+  const models = parseCsvModels(calModel);
+  const busy = pending > 0 || running.length > 0;
+  const { concurrency, field } = useConcurrency({
+    scope: "operations",
+    disabled: busy,
+  });
 
-  const unsubRef = useRef<(() => void) | null>(null);
-  const onCalibratedRef = useRef(onCalibrated);
-  const onErrorRef = useRef(onError);
-  const tRef = useRef(t);
-  onCalibratedRef.current = onCalibrated;
-  onErrorRef.current = onError;
-  tRef.current = t;
-
-  const isRunning = activeJob?.status === "running";
-
-  const attachToJob = useCallback((job: CalibrationJobRecord) => {
-    unsubRef.current?.();
-    unsubRef.current = null;
-    setActiveJob(job);
-    setJobs((prev) => upsertJob(prev, job));
-
-    if (job.status !== "running") return;
-
-    unsubRef.current = api.subscribeCalibrationJob(
-      job.id,
-      (ev) => {
-        if (!ev || !ev.job) {
-          unsubRef.current?.();
-          unsubRef.current = null;
-          setCancelling(false);
-          return;
-        }
-        if (ev.type === "snapshot" || ev.type === "progress") {
-          setActiveJob(ev.job);
-          setJobs((prev) => upsertJob(prev, ev.job));
-          return;
-        }
-        unsubRef.current?.();
-        unsubRef.current = null;
-        setCancelling(false);
-        setActiveJob(ev.job);
-        setJobs((prev) => upsertJob(prev, ev.job));
-        if (ev.type === "completed") {
-          onCalibratedRef.current(
-            tRef.current(
-              `已完成 ${ev.job.modelId} 的官方 v2 指纹基线校准（成功 ${ev.job.okProbes}/${ev.job.completedProbes} 探针，已置顶写入下方注册表）。`,
-              `Calibrated official v2 profile for ${ev.job.modelId} (${ev.job.okProbes}/${ev.job.completedProbes} probes succeeded).`,
-            ),
-          );
-        } else if (ev.type === "error") {
-          onErrorRef.current(ev.message);
-        }
-      },
-      () => {
-        unsubRef.current = null;
-      },
-      (err) => {
-        unsubRef.current = null;
-        onErrorRef.current(toErrorMessage(err));
-      },
-    );
-  }, []);
-
-  // On mount / page refresh: hydrate server-side calibration history and automatically
-  // re-attach to any actively running calibration job without losing progress.
   useEffect(() => {
+    const activeWorkers = releases.current;
     const ac = new AbortController();
     void api
       .listCalibrationJobs(ac.signal)
-      .then((res) => {
-        if (ac.signal.aborted) return;
-        setJobs(res.jobs);
-        const running = res.jobs.find((j) => j.status === "running");
-        if (running) {
-          attachToJob(running);
-        }
+      .then(({ jobs }) => {
+        if (!ac.signal.aborted) setJobs(jobs);
       })
-      .catch(() => {
-        // ignore initial load abort/errors
+      .catch((error) => {
+        if (!ac.signal.aborted) setStartErrors([toErrorMessage(error)]);
+      })
+      .finally(() => {
+        if (!ac.signal.aborted) setLoading(false);
       });
     return () => {
       ac.abort();
-      unsubRef.current?.();
-      unsubRef.current = null;
+      batch.current?.controller.abort();
+      for (const release of activeWorkers.values()) release();
+      activeWorkers.clear();
     };
-  }, [attachToJob]);
+  }, []);
 
-  useEffect(() => {
-    if (!isRunning) return;
-    setNowMs(Date.now());
-    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, [isRunning]);
+  const selectedTarget =
+    targets.find((target) => target.name === calTarget) ?? null;
+  const hasEndpoint = calTarget
+    ? Boolean(selectedTarget)
+    : Boolean(calBaseUrl.trim() && calApiKey.trim());
 
-  const effectiveTargetName = resolveSelectedTargetName(calTarget, targets);
-  const hasEndpoint =
-    Boolean(effectiveTargetName) ||
-    (Boolean(calBaseUrl.trim()) && Boolean(calApiKey.trim()));
+  const removeJob = (id: string) => {
+    setJobs((prev) => prev.filter((job) => job.id !== id));
+    setExpandedJobId((prev) => (prev === id ? null : prev));
+  };
 
-  const handleCancel = async () => {
-    if (!activeJob || activeJob.status !== "running") return;
-    setCancelling(true);
-    try {
-      const res = await api.cancelCalibrationJob(activeJob.id);
-      setActiveJob(res.job);
-      setJobs((prev) => upsertJob(prev, res.job));
-    } catch (err) {
-      setCancelling(false);
-      onError(toErrorMessage(err));
+  const handleFinished = (id: string, job: CalibrationJobRecord | null) => {
+    releases.current.get(id)?.();
+    releases.current.delete(id);
+    if (!job) {
+      removeJob(id);
+      onError(t("校准任务已不存在。", "The calibration job no longer exists."));
+      return;
+    }
+    setJobs((prev) => upsertJob(prev, job));
+    if (job.status === "completed") {
+      onCalibrated(
+        t(
+          `已完成 ${job.modelId} 的基线校准，${job.okProbes}/${job.completedProbes} 个探针成功。`,
+          `Calibrated ${job.modelId} (${job.okProbes}/${job.completedProbes} probes succeeded).`,
+        ),
+      );
+    } else if (job.status === "failed") {
+      onError(
+        `${job.modelId} · ${job.errorMessage ?? t("校准失败", "Calibration failed")}`,
+      );
     }
   };
 
-  const handleCalibrate = async () => {
-    onError(null);
-    const trimmedModel = calModel.trim();
-    const trimmedFamily = calFamily.trim() || "custom";
-    if (!hasEndpoint || !trimmedModel) {
-      onError(
-        t(
-          "请选择已保存的官方目标或填写 Base URL 与 API Key，并填写模型 ID。",
-          "Select a saved target or enter Base URL & API Key, plus a model ID to calibrate.",
-        ),
-      );
-      return;
-    }
+  const finishRef = useRef(handleFinished);
+  finishRef.current = handleFinished;
+  // Keep one live connection even when a batch exceeds the browser's
+  // per-origin connection pool. Rejoin only when the set of job IDs changes.
+  const runningIds = running
+    .map((job) => job.id)
+    .sort()
+    .join(",");
+  useEffect(() => {
+    setStreamError(null);
+    if (!runningIds) return;
+    return api.subscribeCalibrationJob(
+      runningIds,
+      ({ type, job }) => {
+        if (job.status === "running") {
+          setJobs((prev) =>
+            prev.map((item) => (item.id === job.id ? job : item)),
+          );
+        } else if (type !== "snapshot") {
+          finishRef.current(job.id, job);
+        }
+      },
+      undefined,
+      (err, id) => {
+        if (
+          err instanceof ApiError &&
+          err.status === 404 &&
+          (id || !runningIds.includes(","))
+        )
+          finishRef.current(id ?? runningIds, null);
+        else setStreamError(toErrorMessage(err));
+      },
+    );
+  }, [runningIds, attempt]);
 
-    setStarting(true);
-    setCancelling(false);
-    try {
-      const { job } = await api.startCalibrationJob({
-        targetName: effectiveTargetName || undefined,
-        baseUrl: !effectiveTargetName ? calBaseUrl.trim() : undefined,
-        apiKey: !effectiveTargetName ? calApiKey.trim() : undefined,
+  const handleCalibrate = async () => {
+    if (!hasEndpoint || !models.length || busy || loading) return;
+    onError(null);
+    setStartErrors([]);
+    setPending(models.length);
+    const ac = new AbortController();
+    batch.current = { controller: ac, concurrency };
+    let stale = false;
+    await runCalibrationBatch(
+      models,
+      {
+        ...buildRunConnection(
+          { targetName: calTarget, baseUrl: calBaseUrl, apiKey: calApiKey },
+          selectedTarget,
+        ),
         protocol: calProtocol,
-        modelId: trimmedModel,
-        family: trimmedFamily,
+        family: calFamily,
         samplesPerCell: calSamples,
         includeLogprobs: calLogprobs,
         includeBehavioral: calBehavioral,
         includeQuantization: calQuant,
-      });
-      setCalModel("");
-      attachToJob(job);
-    } catch (err) {
-      onError(toErrorMessage(err));
-    } finally {
-      setStarting(false);
-    }
+      },
+      { signal: ac.signal, concurrency },
+      async (job) => {
+        setPending((count) => count - 1);
+        setCalModel((prev) =>
+          parseCsvModels(prev)
+            .filter((model) => model !== job.modelId)
+            .join(", "),
+        );
+        if (job.status === "running") {
+          setJobs((prev) => upsertJob(prev, job));
+          await new Promise<void>((resolve) =>
+            releases.current.set(job.id, resolve),
+          );
+        } else {
+          handleFinished(job.id, job);
+        }
+      },
+      (model, err) => {
+        if (!stale && isRunConflict(err)) {
+          stale = true;
+          onRefreshTargets?.();
+        }
+        setPending((count) => count - 1);
+        setStartErrors((prev) => [
+          ...prev,
+          `${model} · ${toErrorMessage(err)}`,
+        ]);
+      },
+    );
   };
 
   const handleDeleteHistory = async (id: string) => {
     try {
       await api.deleteCalibrationJob(id);
-      setJobs((prev) => prev.filter((j) => j.id !== id));
-      if (expandedJobId === id) setExpandedJobId(null);
-      if (activeJob?.id === id && activeJob.status !== "running") {
-        setActiveJob(null);
-      }
+      removeJob(id);
     } catch (err) {
       onError(toErrorMessage(err));
     }
@@ -224,36 +273,10 @@ export function CalibrateBaselineCard({
       await api.clearCalibrationJobs();
       setJobs((prev) => prev.filter((j) => j.status === "running"));
       setExpandedJobId(null);
-      if (activeJob && activeJob.status !== "running") {
-        setActiveJob(null);
-      }
     } catch (err) {
       onError(toErrorMessage(err));
     }
   };
-
-  const activeElapsedMs = (() => {
-    if (!activeJob) return 0;
-    if (activeJob.status === "running") {
-      const startMs = Date.parse(activeJob.startedAt);
-      return Number.isFinite(startMs)
-        ? Math.max(activeJob.durationMs, nowMs - startMs)
-        : activeJob.durationMs;
-    }
-    return activeJob.durationMs;
-  })();
-
-  const activePct =
-    activeJob && activeJob.totalProbes > 0
-      ? Math.min(
-          100,
-          Math.round((activeJob.completedProbes / activeJob.totalProbes) * 100),
-        )
-      : activeJob?.status === "completed"
-        ? 100
-        : 0;
-
-  const historyJobs = jobs.filter((j) => j.status !== "running");
 
   return (
     <section className="card">
@@ -264,139 +287,137 @@ export function CalibrateBaselineCard({
           </h2>
           <p className="card-desc">
             {t(
-              "后台独立执行官方 API 校准（刷新页面不中断、自动续接进度），并持久化留存每次校准记录。",
-              "Runs as a detached server job (survives page refreshes with automatic re-attach) and persists calibration history.",
+              "每个模型单独校准。已启动的任务可在刷新后恢复，仍有模型待提交时请保持此页面打开。",
+              "Started calibration jobs survive page refreshes. Keep this page open until all models are submitted.",
             )}
           </p>
         </div>
-        {isRunning && (
-          <span className="live-badge tone-warn">
-            <span className="live-pulse-dot" aria-hidden="true" />
-            <span className="mono">
-              {t("后台校准中", "Calibrating")} ·{" "}
-              {formatElapsedDuration(activeElapsedMs)}
-            </span>
-          </span>
-        )}
       </div>
 
-      <TargetEndpointFields
-        targets={targets}
-        targetName={calTarget}
-        onTargetNameChange={setCalTarget}
-        baseUrl={calBaseUrl}
-        onBaseUrlChange={setCalBaseUrl}
-        apiKey={calApiKey}
-        onApiKeyChange={setCalApiKey}
-        targetLabel={t("官方目标", "Official Target")}
-        baseUrlLabel={t("官方 Base URL", "Official Base URL")}
-        apiKeyLabel="API Key"
-        rightSlot={
+      <fieldset className="fieldset-clean" disabled={busy}>
+        <TargetEndpointFields
+          targets={targets}
+          targetName={calTarget}
+          onTargetNameChange={setCalTarget}
+          baseUrl={calBaseUrl}
+          onBaseUrlChange={setCalBaseUrl}
+          apiKey={calApiKey}
+          onApiKeyChange={setCalApiKey}
+          targetLabel={t("官方目标", "Official Target")}
+          baseUrlLabel={t("官方 Base URL", "Official Base URL")}
+          apiKeyLabel="API Key"
+          rightSlot={
+            <label className="field">
+              {t("协议", "Protocol")}
+              <select
+                value={calProtocol}
+                onChange={(e) => setCalProtocol(e.target.value as ProtocolId)}
+              >
+                {ALL_PROTOCOLS.map((p) => (
+                  <option key={p} value={p}>
+                    {formatProtocolLabel(p, locale)}
+                  </option>
+                ))}
+              </select>
+            </label>
+          }
+        />
+
+        <ModelDiscoveryPicker
+          targetName={calTarget}
+          baseUrl={!calTarget ? calBaseUrl : ""}
+          apiKey={!calTarget ? calApiKey : ""}
+          protocol={calProtocol}
+          disabled={busy}
+          selectedModels={models}
+          onChange={(items) => setCalModel(items.join(", "))}
+        />
+
+        <div className="field-row-3 mt-md">
           <label className="field">
-            {t("协议", "Protocol")}
-            <select
-              value={calProtocol}
-              onChange={(e) => setCalProtocol(e.target.value as ProtocolId)}
-            >
-              {ALL_PROTOCOLS.map((p) => (
-                <option key={p} value={p}>
-                  {formatProtocolLabel(p, locale)}
-                </option>
-              ))}
-            </select>
+            {t("模型 ID（逗号分隔）", "Model IDs (comma-separated)")}
+            <input
+              type="text"
+              className="mono"
+              placeholder="claude-opus-4-6"
+              value={calModel}
+              onChange={(e) => setCalModel(e.target.value)}
+            />
           </label>
-        }
-      />
+          <label className="field">
+            {t("模型家族", "Family")}
+            <input
+              type="text"
+              className="mono"
+              placeholder={t("自动识别", "Auto-detect")}
+              value={calFamily}
+              onChange={(e) => setCalFamily(e.target.value)}
+            />
+          </label>
+          <label className="field">
+            {t("每探针采样数", "Samples / Cell")}
+            <input
+              type="number"
+              min={3}
+              max={50}
+              value={calSamples}
+              onChange={(e) => setCalSamples(Number(e.target.value))}
+            />
+          </label>
+        </div>
 
-      <ModelDiscoveryPicker
-        targetName={effectiveTargetName}
-        baseUrl={!effectiveTargetName ? calBaseUrl : ""}
-        apiKey={!effectiveTargetName ? calApiKey : ""}
-        protocol={calProtocol}
-        mode="single"
-        compact
-        selectedModels={calModel.trim() ? [calModel.trim()] : []}
-        onSelectSingle={setCalModel}
-      />
-
-      <div className="field-row-3 mt-md">
-        <label className="field">
-          {t("模型 ID", "Model ID")}
-          <input
-            type="text"
-            className="mono"
-            placeholder="claude-opus-4-6"
-            value={calModel}
-            onChange={(e) => setCalModel(e.target.value)}
+        <div className="row row-wrap gap-lg mt-xs">
+          <PillSwitch
+            checked={calLogprobs}
+            onChange={setCalLogprobs}
+            label={t("Logprob 先验", "Logprob Priors")}
           />
-        </label>
-        <label className="field">
-          {t("模型家族", "Family")}
-          <input
-            type="text"
-            className="mono"
-            placeholder="claude"
-            value={calFamily}
-            onChange={(e) => setCalFamily(e.target.value)}
+          <PillSwitch
+            checked={calBehavioral}
+            onChange={setCalBehavioral}
+            label={t("行为特征向量", "Behavioral Vector")}
           />
-        </label>
-        <label className="field">
-          {t("每探针采样数", "Samples / Cell")}
-          <input
-            type="number"
-            min={3}
-            max={50}
-            value={calSamples}
-            onChange={(e) => setCalSamples(Number(e.target.value))}
+          <PillSwitch
+            checked={calQuant}
+            onChange={setCalQuant}
+            label={t("量化一致性基线", "Quantization Baseline")}
           />
-        </label>
-      </div>
-
-      <div className="row row-wrap gap-lg mt-xs">
-        <PillSwitch
-          checked={calLogprobs}
-          onChange={setCalLogprobs}
-          label={t("Logprob 先验", "Logprob Priors")}
-        />
-        <PillSwitch
-          checked={calBehavioral}
-          onChange={setCalBehavioral}
-          label={t("行为特征向量", "Behavioral Vector")}
-        />
-        <PillSwitch
-          checked={calQuant}
-          onChange={setCalQuant}
-          label={t("量化一致性基线", "Quantization Baseline")}
-        />
-      </div>
-
+        </div>
+        {field}
+      </fieldset>
       <div className="btn-row">
         <button
           type="button"
           className="btn btn-primary"
-          disabled={starting || isRunning || !hasEndpoint || !calModel.trim()}
+          disabled={loading || busy || !hasEndpoint || !models.length}
           onClick={() => void handleCalibrate()}
         >
           <span>
-            {starting
-              ? t("启动中…", "Starting…")
-              : isRunning
-                ? t("后台校准中…", "Calibrating…")
-                : t("开始官方校准", "Calibrate Official Profile")}
+            {loading
+              ? t("加载中…", "Loading…")
+              : busy
+                ? t(
+                    `校准中 · ${running.length} 运行，${pending} 待提交`,
+                    `Calibrating · ${running.length} running, ${pending} pending`,
+                  )
+                : t("开始官方校准", "Calibrate Official Profile") +
+                  (models.length > 1 ? ` (${models.length})` : "")}
           </span>
-          {!starting && !isRunning && <Icons.ArrowRight size={14} />}
+          {!busy && <Icons.ArrowRight size={14} />}
         </button>
-        {isRunning && (
+        {pending > 0 && running.length === batch.current?.concurrency && (
           <button
             type="button"
-            className="btn btn-danger"
-            disabled={cancelling}
-            onClick={() => void handleCancel()}
+            className="btn btn-secondary btn-sm"
+            onClick={() => {
+              batch.current?.controller.abort();
+              setPending(0);
+            }}
           >
-            {cancelling ? t("取消中…", "Cancelling…") : t("取消校准", "Cancel")}
+            {t("停止排队", "Stop queued jobs")}
           </button>
         )}
-        {!starting && !isRunning && (!hasEndpoint || !calModel.trim()) && (
+        {!busy && (!hasEndpoint || !models.length) && (
           <span className="form-hint-inline warn">
             {!hasEndpoint
               ? t(
@@ -407,147 +428,51 @@ export function CalibrateBaselineCard({
           </span>
         )}
       </div>
-
-      {/* Live 6-stage calibration progress panel (survives page reload!) */}
-      {activeJob && (
-        <div className="cal-progress-panel mt-md">
-          <div className="row-between row-wrap gap-sm">
-            <div className="row row-wrap gap-xs">
-              <strong className="mono text-sm">{activeJob.modelId}</strong>
-              <span className="pill mono">{activeJob.id}</span>
-              <span className="pill">
-                {formatProtocolLabel(activeJob.protocol, locale)}
-              </span>
-              <span className="muted text-xs mono">
-                {activeJob.endpointLabel}
-              </span>
-            </div>
-            <div className="row gap-xs">
-              <StatusPill
-                label={
-                  activeJob.status === "running"
-                    ? `${t("后台执行中", "Running")} · ${formatElapsedDuration(activeElapsedMs)}`
-                    : activeJob.status === "completed"
-                      ? `${t("校准完成", "Completed")} · ${formatElapsedDuration(activeElapsedMs)}`
-                      : activeJob.status === "cancelled"
-                        ? t("已取消", "Cancelled")
-                        : t("校准失败", "Failed")
-                }
-                tone={
-                  activeJob.status === "completed"
-                    ? "ok"
-                    : activeJob.status === "running"
-                      ? "warn"
-                      : activeJob.status === "failed"
-                        ? "err"
-                        : "neutral"
-                }
-                mono
-              />
-              {!isRunning && (
-                <button
-                  type="button"
-                  className="icon-btn"
-                  title={t("收起本次进度", "Dismiss progress")}
-                  aria-label={t("收起本次进度", "Dismiss progress")}
-                  onClick={() => setActiveJob(null)}
-                >
-                  <Icons.X size={13} />
-                </button>
-              )}
-            </div>
-          </div>
-
-          <div className="row-between gap-sm text-xs">
-            <span className="muted">
-              {t("探针进度", "Probe Progress")}{" "}
-              <strong className="mono">
-                {activeJob.completedProbes} / {activeJob.totalProbes || "—"} (
-                {activePct}%)
-              </strong>
-            </span>
-            <span className="mono muted">
-              {t(`成功 ${activeJob.okProbes}`, `${activeJob.okProbes} ok`)}
-              {activeJob.failedProbes > 0
-                ? t(
-                    ` · 失败 ${activeJob.failedProbes}`,
-                    ` · ${activeJob.failedProbes} fail`,
-                  )
-                : ""}
-              {activeJob.lastStatusCode !== undefined
-                ? ` · HTTP ${activeJob.lastStatusCode}`
-                : ""}
-              {activeJob.lastDurationMs !== undefined
-                ? ` (${formatElapsedDuration(activeJob.lastDurationMs)})`
-                : ""}
-            </span>
-          </div>
-
-          <div className="progress-track progress-track-sm">
-            <div
-              className={`progress-fill ${
-                activeJob.status === "failed"
-                  ? "live-fill-err"
-                  : activeJob.status === "cancelled"
-                    ? "muted"
-                    : ""
-              }`}
-              style={{ width: `${activePct}%` }}
-            />
-          </div>
-
-          <ol className="cal-stage-list">
-            {activeJob.stages.map((st, idx) => {
-              const dotTone =
-                st.status === "running"
-                  ? "running"
-                  : st.status === "completed"
-                    ? "ok"
-                    : "neutral";
-              return (
-                <li
-                  key={st.stage}
-                  className={`cal-stage-item status-${st.status}`}
-                >
-                  <span
-                    className={`live-dot tone-${dotTone}`}
-                    aria-hidden="true"
-                  />
-                  <span className="cal-stage-name">
-                    {idx + 1}. {formatCalibrationStageLabel(st.stage, locale)}
-                  </span>
-                  <span className="cal-stage-msg truncate">
-                    {st.message ||
-                      (st.status === "pending" ? t("等待中", "Pending") : "—")}
-                  </span>
-                </li>
-              );
-            })}
-          </ol>
-
-          {activeJob.signals.length > 0 && (
-            <div className="row row-wrap gap-xs text-xs">
-              <span className="muted">{t("已采集信号：", "Captured:")}</span>
-              {activeJob.signals.map((sig) => (
-                <span key={sig} className="pill mono">
-                  {sig}
-                </span>
-              ))}
-            </div>
-          )}
-
-          {activeJob.errorMessage && (
-            <div className="text-xs" style={{ color: "var(--err-ink)" }}>
-              {activeJob.errorMessage}
-            </div>
-          )}
-        </div>
+      {startErrors.length > 0 && (
+        <AlertBanner
+          className="mt-sm"
+          variant="err"
+          onDismiss={() => setStartErrors([])}
+        >
+          {startErrors.map((message) => (
+            <div key={message}>{message}</div>
+          ))}
+        </AlertBanner>
       )}
+      {streamError !== null && (
+        <AlertBanner
+          variant="warn"
+          action={
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => setAttempt((n) => n + 1)}
+            >
+              {t("重新连接", "Reconnect")}
+            </button>
+          }
+        >
+          {t(
+            "校准进度连接已断开，任务可能仍在后台执行。",
+            "Progress updates stopped. Calibration may still be running.",
+          )}{" "}
+          {streamError}
+        </AlertBanner>
+      )}
+      {running.map((job) => (
+        <CalibrationProgress
+          key={job.id}
+          job={job}
+          isLive={streamError === null}
+          onMissing={() => handleFinished(job.id, null)}
+          onError={onError}
+        />
+      ))}
 
       {/* Server-Persisted Calibration History */}
       <div className="cal-history-section mt-md">
-        <div className="row-between gap-sm mb-xs">
-          <div className="row gap-xs">
+        <div className="row-between row-wrap gap-sm mb-xs">
+          <div className="row row-wrap gap-xs">
             <strong className="text-sm">
               {t(
                 `校准历史记录 (${historyJobs.length})`,
@@ -584,7 +509,11 @@ export function CalibrateBaselineCard({
             {historyJobs.map((item) => {
               const expanded = expandedJobId === item.id;
               return (
-                <div key={item.id} className="cal-history-item">
+                <div
+                  key={item.id}
+                  className="cal-history-item"
+                  style={{ overflowWrap: "anywhere" }}
+                >
                   <div className="cal-history-row">
                     <button
                       type="button"
@@ -613,7 +542,10 @@ export function CalibrateBaselineCard({
                           }
                         />
                         {item.signals.length > 0 && (
-                          <span className="pill mono">
+                          <span
+                            className="pill mono"
+                            style={{ whiteSpace: "normal" }}
+                          >
                             {item.signals.join(" · ")}
                           </span>
                         )}
@@ -651,28 +583,7 @@ export function CalibrateBaselineCard({
                           {item.errorMessage}
                         </div>
                       )}
-                      <ol className="cal-stage-list">
-                        {item.stages.map((st, idx) => (
-                          <li
-                            key={st.stage}
-                            className={`cal-stage-item status-${st.status}`}
-                          >
-                            <span
-                              className={`live-dot tone-${
-                                st.status === "completed" ? "ok" : "neutral"
-                              }`}
-                              aria-hidden="true"
-                            />
-                            <span className="cal-stage-name">
-                              {idx + 1}.{" "}
-                              {formatCalibrationStageLabel(st.stage, locale)}
-                            </span>
-                            <span className="cal-stage-msg">
-                              {st.message || "—"}
-                            </span>
-                          </li>
-                        ))}
-                      </ol>
+                      <CalibrationStages job={item} />
                     </div>
                   )}
                 </div>
@@ -682,5 +593,139 @@ export function CalibrateBaselineCard({
         )}
       </div>
     </section>
+  );
+}
+
+function CalibrationProgress({
+  job,
+  isLive,
+  onMissing,
+  onError,
+}: {
+  job: CalibrationJobRecord;
+  isLive: boolean;
+  onMissing: () => void;
+  onError: (message: string | null) => void;
+}) {
+  const { locale, t } = useI18n();
+  const [cancelling, setCancelling] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (!isLive) return;
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [isLive]);
+
+  const handleCancel = async () => {
+    setCancelling(true);
+    try {
+      // The cancellation acknowledgement can precede the actual slot release.
+      // Only the terminal event may start the next queued model.
+      await api.cancelCalibrationJob(job.id);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) onMissing();
+      else onError(toErrorMessage(err));
+      setCancelling(false);
+    }
+  };
+  const elapsed = Math.max(job.durationMs, nowMs - Date.parse(job.startedAt));
+  const pct =
+    job.totalProbes > 0
+      ? Math.min(100, Math.round((job.completedProbes / job.totalProbes) * 100))
+      : 0;
+
+  return (
+    <div
+      className="cal-progress-panel mt-md"
+      style={{ overflowWrap: "anywhere" }}
+    >
+      <div className="row-between row-wrap gap-sm">
+        <div className="row row-wrap gap-xs">
+          <strong className="mono text-sm">{job.modelId}</strong>
+          <StatusPill
+            label={
+              isLive
+                ? `${t("后台执行中", "Running")} · ${formatElapsedDuration(elapsed)}`
+                : t("进度已断开", "Disconnected")
+            }
+            tone="warn"
+            mono
+          />
+        </div>
+        <button
+          type="button"
+          className="btn btn-danger btn-sm"
+          disabled={cancelling}
+          onClick={() => void handleCancel()}
+        >
+          {cancelling ? t("取消中…", "Cancelling…") : t("取消校准", "Cancel")}
+        </button>
+      </div>
+      <span className="muted text-xs mono">
+        {job.endpointLabel} · {formatProtocolLabel(job.protocol, locale)} ·{" "}
+        {job.id}
+      </span>
+      <div className="row-between row-wrap gap-sm text-xs">
+        <span className="muted">
+          {t("探针进度", "Probe Progress")}{" "}
+          <strong className="mono">
+            {job.completedProbes} / {job.totalProbes || "—"} ({pct}%)
+          </strong>
+        </span>
+        <span className="mono muted">
+          {t(`成功 ${job.okProbes}`, `${job.okProbes} ok`)}
+          {job.failedProbes > 0
+            ? t(` · 失败 ${job.failedProbes}`, ` · ${job.failedProbes} fail`)
+            : ""}
+          {job.lastStatusCode !== undefined
+            ? ` · HTTP ${job.lastStatusCode}`
+            : ""}
+          {job.lastDurationMs !== undefined
+            ? ` (${formatElapsedDuration(job.lastDurationMs)})`
+            : ""}
+        </span>
+      </div>
+
+      <div className="progress-track progress-track-sm">
+        <div className="progress-fill" style={{ width: `${pct}%` }} />
+      </div>
+
+      <CalibrationStages job={job} />
+    </div>
+  );
+}
+
+function CalibrationStages({ job }: { job: CalibrationJobRecord }) {
+  const { locale, t } = useI18n();
+  return (
+    <ol className="cal-stage-list">
+      {job.stages.map((st, idx) => {
+        const dotTone =
+          st.status === "running"
+            ? "running"
+            : st.status === "completed"
+              ? "ok"
+              : "neutral";
+        return (
+          <li key={st.stage} className={`cal-stage-item status-${st.status}`}>
+            <span className={`live-dot tone-${dotTone}`} aria-hidden="true" />
+            <span className="cal-stage-name">
+              {idx + 1}. {formatCalibrationStageLabel(st.stage, locale)}
+            </span>
+            <span
+              className={
+                job.status === "running"
+                  ? "cal-stage-msg truncate"
+                  : "cal-stage-msg"
+              }
+            >
+              {st.message ||
+                (st.status === "pending" ? t("等待中", "Pending") : "—")}
+            </span>
+          </li>
+        );
+      })}
+    </ol>
   );
 }

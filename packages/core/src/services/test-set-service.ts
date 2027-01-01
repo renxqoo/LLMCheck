@@ -49,6 +49,7 @@ export function summarizeTestSet(record: TestSetRecord): TestSetSummary {
     description: record.description,
     tags: record.tags,
     version: record.version,
+    defaultConcurrency: def.defaults.concurrency,
     probeCount,
     caseCount,
     ruleCount,

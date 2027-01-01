@@ -1,3 +1,5 @@
+import { hasCompletePngChunks, PNG_SIGNATURE } from "../png.ts";
+
 export interface ImageValidationResult {
   valid: boolean;
   format?: "png" | "jpeg" | "webp" | "gif";
@@ -19,17 +21,10 @@ export function validateImageBytes(bytes: Uint8Array): ImageValidationResult {
     };
   }
   // PNG
-  if (
-    bytes[0] === 0x89 &&
-    bytes[1] === 0x50 &&
-    bytes[2] === 0x4e &&
-    bytes[3] === 0x47 &&
-    bytes[4] === 0x0d &&
-    bytes[5] === 0x0a &&
-    bytes[6] === 0x1a &&
-    bytes[7] === 0x0a
-  ) {
+  if (PNG_SIGNATURE.every((byte, i) => bytes[i] === byte)) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     if (
+      view.getUint32(8, false) !== 13 ||
       bytes[12] !== 0x49 ||
       bytes[13] !== 0x48 ||
       bytes[14] !== 0x44 ||
@@ -42,7 +37,6 @@ export function validateImageBytes(bytes: Uint8Array): ImageValidationResult {
         reason: "PNG missing valid IHDR chunk header",
       };
     }
-    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const width = view.getUint32(16, false);
     const height = view.getUint32(20, false);
     if (width === 0 || height === 0 || width > 32768 || height > 32768) {
@@ -51,6 +45,14 @@ export function validateImageBytes(bytes: Uint8Array): ImageValidationResult {
         format: "png",
         byteLength: len,
         reason: `Invalid PNG dimensions ${width}x${height}`,
+      };
+    }
+    if (!hasCompletePngChunks(bytes)) {
+      return {
+        valid: false,
+        format: "png",
+        byteLength: len,
+        reason: "Incomplete or corrupt PNG chunks",
       };
     }
     return { valid: true, format: "png", width, height, byteLength: len };

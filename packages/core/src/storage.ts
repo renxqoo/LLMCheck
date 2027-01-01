@@ -14,6 +14,7 @@ import type {
   RunEvent,
   RunSummary,
   TargetCreateInput,
+  TargetUpdateInput,
   TargetRecord,
   TestSetCreateInput,
   TestSetRecord,
@@ -133,6 +134,10 @@ export class SqliteStore implements RelayStore {
 
   upsertTarget(input: TargetCreateInput): TargetRecord {
     return this.targets.upsertTarget(input);
+  }
+
+  updateTarget(id: string, patch: TargetUpdateInput): TargetRecord {
+    return this.targets.updateTarget(id, patch);
   }
 
   getTargetByName(name: string): TargetRecord | null {

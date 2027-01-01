@@ -1,4 +1,5 @@
-import type { RunDetail } from "@llmcheck/spec";
+import { hasFakeCache as isFakeCache } from "@llmcheck/protocols";
+import { isRunActive, type RunDetail } from "@llmcheck/spec";
 import { compatibilityTables } from "./compatibility-tables.ts";
 import {
   localizeReportText,
@@ -20,13 +21,17 @@ export function formatReportMarkdown(
     detail.rubricId,
     locale,
   );
-  const gateText = detail.gatePassed
+  const gateText = isRunActive(detail.status)
     ? zh
-      ? "通过"
-      : "PASS"
-    : zh
-      ? "未通过"
-      : "FAIL";
+      ? "待评估"
+      : "Pending"
+    : detail.gatePassed
+      ? zh
+        ? "通过"
+        : "PASS"
+      : zh
+        ? "未通过"
+        : "FAIL";
 
   const lines: string[] = [
     zh
@@ -161,18 +166,29 @@ export function formatReportMarkdown(
     }
     if (detail.economics) {
       const e = detail.economics;
+      const tps = (value?: number) =>
+        value === undefined ? "—" : `${value} tok/s`;
+      const hitRate =
+        e.cacheHitRatePct === undefined
+          ? "—"
+          : `${e.cacheHitRatePct.toFixed(1)}%`;
+      const savings =
+        e.cacheSavingsPct === undefined ? "—" : `${e.cacheSavingsPct}%`;
+      const hasFakeCache = detail.cases.some(isFakeCache);
       lines.push(
+        [
+          zh
+            ? `- **成本与吞吐**：有效输出单价 \\$${e.effectiveUsdPer1MOutput ?? "—"}/百万 token`
+            : `- **Economics**: Effective \\$${e.effectiveUsdPer1MOutput ?? "—"}/1M output tok`,
+          `${zh ? "平均解码速度" : "Avg Decode TPS"}=${tps(e.avgDecodeTps)}`,
+          `${zh ? "平均端到端吞吐" : "Avg E2E TPS"}=${tps(e.avgE2eTps)}`,
+          `Prefill=${tps(e.avgPrefillTps)}`,
+          `TPOT=${e.avgTpotMs === undefined ? "—" : `${e.avgTpotMs}ms/tok`}`,
+          `TPS/\\$=${e.tpsPerUsd ?? "—"}`,
+        ].join(" | "),
         zh
-          ? `- **成本与吞吐**：有效输出单价 \\$${e.effectiveUsdPer1MOutput ?? "-"}/百万 token | 输出速度 ${e.avgDecodeTps ?? e.avgE2eTps ?? "-"} token/秒 | Prefill ${e.avgPrefillTps ?? "-"} | TPOT ${e.avgTpotMs ?? "-"}ms | 性价比 ${e.tpsPerUsd ?? "-"} TPS/\\$`
-          : `- **Economics**: Effective \\$${e.effectiveUsdPer1MOutput ?? "-"}/1M output tok | Avg Decode TPS=${e.avgDecodeTps ?? e.avgE2eTps ?? "-"} | Prefill=${e.avgPrefillTps ?? "-"} | TPOT=${e.avgTpotMs ?? "-"}ms | TPS/\\$=${e.tpsPerUsd ?? "-"}`,
-      );
-      const hasFakeCache = detail.cases.some((c) =>
-        c.usageAudit?.anomalies?.some((a) => /fake|fabricated.*cache/i.test(a)),
-      );
-      lines.push(
-        zh
-          ? `- **KV 缓存效率**：有效命中率 ${e.cacheHitRatePct !== undefined ? `${e.cacheHitRatePct}%` : "0%"}${hasFakeCache ? "（含疑似伪缓存）" : ""} | 缓存上报读 ${(e.totalCacheReadTokens ?? 0).toLocaleString()} | 缓存写入 ${(e.totalCacheCreationTokens ?? 0).toLocaleString()} | 估算缓存节省 ${e.cacheSavingsPct ?? 0}%${e.cacheSpeedupRatio ? ` | 冷热加速 ${e.cacheSpeedupRatio}x` : ""}`
-          : `- **KV Cache**: Effective Hit Rate=${e.cacheHitRatePct !== undefined ? `${e.cacheHitRatePct}%` : "0%"}${hasFakeCache ? " (suspected fake cache)" : ""} | Reported Cache Read=${(e.totalCacheReadTokens ?? 0).toLocaleString()} | Cache Write=${(e.totalCacheCreationTokens ?? 0).toLocaleString()} | Cache Savings=${e.cacheSavingsPct ?? 0}%${e.cacheSpeedupRatio ? ` | Speedup=${e.cacheSpeedupRatio}x` : ""}`,
+          ? `- **KV 缓存效率**：有效命中率 ${hitRate}${hasFakeCache ? "（含疑似伪缓存）" : ""} | 缓存上报读 ${e.totalCacheReadTokens?.toLocaleString() ?? "—"} | 缓存写入 ${e.totalCacheCreationTokens?.toLocaleString() ?? "—"} | 估算缓存节省 ${savings}${e.cacheSpeedupRatio ? ` | 冷热加速 ${e.cacheSpeedupRatio}x` : ""}`
+          : `- **KV Cache**: Effective Hit Rate=${hitRate}${hasFakeCache ? " (suspected fake cache)" : ""} | Reported Cache Read=${e.totalCacheReadTokens?.toLocaleString() ?? "—"} | Cache Write=${e.totalCacheCreationTokens?.toLocaleString() ?? "—"} | Cache Savings=${savings}${e.cacheSpeedupRatio ? ` | Speedup=${e.cacheSpeedupRatio}x` : ""}`,
       );
     }
     lines.push("");
@@ -245,13 +261,13 @@ export function formatReportMarkdown(
     zh ? "## 测试用例明细" : "## Case Results",
     "",
     zh
-      ? "| 规则 | 用例 | 协议 | 驱动 | 状态 | 尝试 | 耗时 | TTFT | 解码速度 |"
-      : "| Rule | Case | Protocol | Driver | Status | Attempts | Duration | TTFT | Decode TPS |",
+      ? "| 规则 | 用例 | 协议 | 驱动 | 状态 | 尝试 | 耗时 | TTFT | 解码 / 端到端 (tok/s) |"
+      : "| Rule | Case | Protocol | Driver | Status | Attempts | Duration | TTFT | Decode / E2E (tok/s) |",
     "| :--- | :--- | :--- | :--- | :---: | :---: | ---: | ---: | ---: |",
   );
   for (const c of detail.cases) {
     lines.push(
-      `| \`${c.ruleId ?? "-"}\` | ${localizeReportText(c.title, locale)} | \`${c.protocol}\` | \`${c.driver}\` | ${reportStatusLabel(c.status, locale)} | ${c.attempts ?? 1} | ${Math.round(c.durationMs)}ms | ${c.ttftMs !== undefined ? `${Math.round(c.ttftMs)}ms` : "-"} | ${c.waterfall?.decodeTps ?? c.tps ?? "-"} |`,
+      `| \`${c.ruleId ?? "-"}\` | ${localizeReportText(c.title, locale)} | \`${c.protocol}\` | \`${c.driver}\` | ${reportStatusLabel(c.status, locale)} | ${c.attempts ?? 1} | ${Math.round(c.durationMs)}ms | ${c.ttftMs !== undefined ? `${Math.round(c.ttftMs)}ms` : "-"} | ${c.waterfall?.decodeTps ?? c.tps ?? "—"} / ${c.waterfall?.e2eTps ?? "—"} |`,
     );
   }
   lines.push("");

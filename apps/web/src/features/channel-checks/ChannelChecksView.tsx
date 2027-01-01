@@ -19,14 +19,12 @@ import {
   formatStatus,
   useI18n,
 } from "../../shared/i18n/index.tsx";
-import {
-  AlertBanner,
-  Icons,
-  isAutoDiscoverableUrl,
-} from "../../shared/ui/index.ts";
+import { AlertBanner, Icons } from "../../shared/ui/index.ts";
+import { useConcurrency } from "../../shared/ui/ConcurrencyField.tsx";
 import { toggleItem } from "../../shared/utils/collections.ts";
 import { downloadTextFile } from "../../shared/utils/download.ts";
 import { toErrorMessage } from "../../shared/utils/errors.ts";
+import { isRunConflict } from "../../shared/utils/runConnection.ts";
 import { ChannelPickerCard } from "./ChannelPickerCard.tsx";
 import { ChannelResults } from "./ChannelResults.tsx";
 import { CheckTaskConfigCard } from "./CheckTaskConfigCard.tsx";
@@ -34,6 +32,7 @@ import { useChannelCheckPolling } from "./useChannelCheckPolling.ts";
 import {
   AGENT_LIST,
   buildChannelConnections,
+  parseManualModels,
   validateChannelCheck,
 } from "./validation.ts";
 
@@ -41,6 +40,7 @@ export interface ChannelChecksViewProps {
   targets: TargetSummary[];
   testSets?: TestSetSummary[];
   drivers: DriverStatusItem[];
+  onRefreshConfiguration: () => Promise<void>;
   onOpen: (id: string) => void;
   onMonitor: () => void;
 }
@@ -49,11 +49,12 @@ export function ChannelChecksView({
   targets,
   testSets = [],
   drivers,
+  onRefreshConfiguration,
   onOpen,
   onMonitor,
 }: ChannelChecksViewProps) {
   const { locale, t } = useI18n();
-  const [saved, setSaved] = useState<string[]>([]);
+  const [saved, setSaved] = useState<TargetSummary[]>([]);
   const [temporary, setTemporary] = useState(!targets.length);
   const userTouchedChannelsRef = useRef(false);
   const [url, setUrl] = useState("");
@@ -61,25 +62,10 @@ export function ChannelChecksView({
   const [catalogProtocol, setCatalogProtocol] =
     useState<ProtocolId>("openai-chat");
   const [catalogs, setCatalogs] = useState<string[][]>([]);
-  const [query, setQuery] = useState("");
   const [manual, setManual] = useState("");
   const [models, setModels] = useState<string[]>([]);
   const [level, setLevel] = useState<ChannelCheckInput["level"]>("quick");
-  const [testSetName, setTestSetName] = useState("");
-  const effectiveTestSetName =
-    testSetName && testSets.some((ts) => ts.name === testSetName)
-      ? testSetName
-      : "";
-
-  useEffect(() => {
-    if (
-      testSetName &&
-      testSets.length > 0 &&
-      !testSets.some((ts) => ts.name === testSetName)
-    ) {
-      setTestSetName("");
-    }
-  }, [testSets, testSetName]);
+  const [testSet, setTestSet] = useState<TestSetSummary | null>(null);
   const [protocols, setProtocols] = useState<ProtocolId[]>(["openai-chat"]);
   const [agents, setAgents] = useState<CursorDriver[]>([]);
   const [tasks, setTasks] = useState<ChannelCheckInput["tasks"]>([
@@ -93,9 +79,6 @@ export function ChannelChecksView({
   const [discovering, setDiscovering] = useState(false);
   const [error, setError] = useState("");
   const discoverAbortRef = useRef<AbortController | null>(null);
-  const lastDiscoveryKeyRef = useRef<string | null>(null);
-  const catalogProtocolRef = useRef<ProtocolId>(catalogProtocol);
-  catalogProtocolRef.current = catalogProtocol;
   const [estimateState, setEstimateState] = useState<{
     signature: string;
     text: string;
@@ -113,13 +96,25 @@ export function ChannelChecksView({
         setTemporary(false);
       }
       if (saved.length === 0 && targets[0]) {
-        setSaved([targets[0].name]);
+        setSaved([targets[0]]);
       }
     }
   }, [targets, url, apiKey, temporary, saved.length]);
 
   const { report, recent, setReport, setRecent, active } =
     useChannelCheckPolling(setError);
+  const { concurrency, field } = useConcurrency({
+    scope: "operations",
+    disabled: busy || active,
+  });
+  useEffect(() => {
+    if (
+      report &&
+      !active &&
+      report.samples.some((s) => s.reasonCode === "RUN_CONFLICT")
+    )
+      void onRefreshConfiguration();
+  }, [report, active, onRefreshConfiguration]);
 
   const levelLabels: Readonly<Record<ChannelCheckInput["level"], string>> = {
     quick: t("快速连通", "Quick Connectivity"),
@@ -132,6 +127,8 @@ export function ChannelChecksView({
     () =>
       validateChannelCheck({
         saved,
+        targets,
+        testSets,
         temporary,
         url,
         key: apiKey,
@@ -143,12 +140,15 @@ export function ChannelChecksView({
         tasks,
         steps,
         rounds,
+        concurrency,
         maxUsd,
         includePromptCache,
-        testSetName: effectiveTestSetName,
+        testSet,
       }),
     [
       saved,
+      targets,
+      testSets,
       temporary,
       url,
       apiKey,
@@ -160,11 +160,16 @@ export function ChannelChecksView({
       tasks,
       steps,
       rounds,
+      concurrency,
       maxUsd,
       includePromptCache,
-      effectiveTestSetName,
+      testSet,
     ],
   );
+  const { staleChannels, staleTestSet } = validation;
+  const selectedNames = saved
+    .map((s) => s.name)
+    .filter((name) => !staleChannels.includes(name));
 
   // Auto-invalidated estimate derived from current payload signature
   const payloadSignature = useMemo(
@@ -172,14 +177,16 @@ export function ChannelChecksView({
     [validation.payload],
   );
   const activeEstimate =
-    estimateState?.signature === payloadSignature ? estimateState.text : "";
+    staleChannels.length || staleTestSet
+      ? t("重新选择后可预估", "Reselect to preview the batch")
+      : validation.valid && estimateState?.signature === payloadSignature
+        ? estimateState.text
+        : "";
 
   function clearCatalog() {
     discoverAbortRef.current?.abort();
-    lastDiscoveryKeyRef.current = null;
     setCatalogs([]);
     setModels([]);
-    setQuery("");
   }
 
   async function runAction(fn: () => Promise<void>) {
@@ -188,7 +195,16 @@ export function ChannelChecksView({
     try {
       await fn();
     } catch (err) {
-      setError(toErrorMessage(err));
+      if (isRunConflict(err)) {
+        setEstimateState(null);
+        await onRefreshConfiguration();
+        setError(
+          t(
+            "渠道或测试集已变更，本次验收未启动。请核对后重新选择。",
+            "A channel or test set changed. No check started. Review and reselect it.",
+          ),
+        );
+      } else setError(toErrorMessage(err));
     } finally {
       setBusy(false);
     }
@@ -198,18 +214,6 @@ export function ChannelChecksView({
     () => buildChannelConnections(saved, temporary, url, apiKey),
     [saved, temporary, url, apiKey],
   );
-  const savedKey = saved.join("|");
-  const trimmedUrl = url.trim();
-  const trimmedKey = apiKey.trim();
-  const canAutoDiscoverChecks =
-    validation.ready &&
-    (!temporary ||
-      (isAutoDiscoverableUrl(trimmedUrl) && trimmedKey.length >= 6));
-  // Deduplicate auto-discovery strictly by endpoint (protocol changes never auto-refresh)
-  const discoveryKey = validation.ready
-    ? `${savedKey}|${temporary ? "1" : "0"}|${trimmedUrl}|${trimmedKey.length}:${trimmedKey.slice(0, 4)}:${trimmedKey.slice(-4)}`
-    : null;
-
   const runDiscovery = useCallback(
     async (
       connections: readonly ChannelConnection[],
@@ -228,11 +232,19 @@ export function ChannelChecksView({
           connections.map((c) => api.discover(c, protocol, ac.signal)),
         );
         if (ac.signal.aborted) return;
+        if (
+          lists.some(
+            (item) => item.status === "rejected" && isRunConflict(item.reason),
+          )
+        ) {
+          await onRefreshConfiguration();
+          return;
+        }
         const errors: string[] = [];
         const nextCatalogs = lists.map((r, i) => {
           if (r.status === "fulfilled") return r.value.models;
           errors.push(
-            `${saved[i] ?? t("临时渠道", "Temporary")} · ${toErrorMessage(r.reason)}`,
+            `${saved[i]?.name ?? t("临时渠道", "Temporary")} · ${toErrorMessage(r.reason)}`,
           );
           return [];
         });
@@ -251,11 +263,10 @@ export function ChannelChecksView({
         }
       }
     },
-    [saved, t],
+    [saved, t, onRefreshConfiguration],
   );
 
   function handleDiscover() {
-    lastDiscoveryKeyRef.current = discoveryKey;
     void runDiscovery(discoveryConnections, catalogProtocol, false);
   }
 
@@ -266,24 +277,19 @@ export function ChannelChecksView({
   }, []);
 
   useEffect(() => {
-    if (!canAutoDiscoverChecks || !discoveryKey) {
-      lastDiscoveryKeyRef.current = null;
-      return;
-    }
-    if (active || lastDiscoveryKeyRef.current === discoveryKey) return;
-    const delayMs = temporary ? 650 : 250;
+    if (!validation.ready || temporary || active) return;
     const timer = window.setTimeout(() => {
-      lastDiscoveryKeyRef.current = discoveryKey;
-      void runDiscovery(discoveryConnections, catalogProtocolRef.current, true);
-    }, delayMs);
+      if (!discoverAbortRef.current)
+        void runDiscovery(discoveryConnections, catalogProtocol, true);
+    }, 250);
     return () => window.clearTimeout(timer);
   }, [
-    canAutoDiscoverChecks,
-    discoveryKey,
+    validation.ready,
     active,
     temporary,
     discoveryConnections,
     runDiscovery,
+    catalogProtocol,
   ]);
 
   function handlePreviewPlan() {
@@ -308,6 +314,7 @@ export function ChannelChecksView({
         [result, ...prev.filter((r) => r.id !== result.id)].slice(0, 32),
       );
       setApiKey("");
+      setEstimateState(null);
       if (temporary) clearCatalog();
     });
   }
@@ -369,26 +376,59 @@ export function ChannelChecksView({
       </div>
 
       <fieldset className="fieldset-clean" disabled={busy || active}>
+        {staleChannels.length > 0 && (
+          <AlertBanner
+            variant="warn"
+            action={
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => {
+                  userTouchedChannelsRef.current = true;
+                  setSaved(
+                    saved.filter(
+                      (target) => !staleChannels.includes(target.name),
+                    ),
+                  );
+                  clearCatalog();
+                  setError("");
+                }}
+              >
+                {t("移除失效选择", "Remove stale selections")}
+              </button>
+            }
+          >
+            {t(
+              "以下渠道已变更或删除，请重新选择。",
+              "These channels changed or were removed. Please reselect them.",
+            )}{" "}
+            {staleChannels.join(", ")}
+          </AlertBanner>
+        )}
         <div className="bento-2-eq">
           <ChannelPickerCard
             targets={targets}
-            saved={saved}
+            saved={selectedNames}
             temporary={temporary}
             url={url}
             apiKey={apiKey}
             catalogProtocol={catalogProtocol}
             catalogs={catalogs}
-            query={query}
-            models={models}
+            models={validation.selectedModels}
             manual={manual}
             connectionCount={validation.connections.length}
-            selectedModelCount={validation.selectedModels.length}
             ready={validation.ready}
             discovering={discovering}
-            onToggleSaved={(targetName) => {
+            onToggleSaved={(target) => {
               userTouchedChannelsRef.current = true;
-              setSaved((prev) => toggleItem(prev, targetName));
+              const remaining = saved.filter((s) => s.name !== target.name);
+              setSaved(
+                selectedNames.includes(target.name)
+                  ? remaining
+                  : [...remaining, target],
+              );
               clearCatalog();
+              setError("");
             }}
             onToggleTemporary={() => {
               userTouchedChannelsRef.current = true;
@@ -406,25 +446,23 @@ export function ChannelChecksView({
               clearCatalog();
             }}
             onCatalogProtocolChange={(nextProtocol) => {
+              clearCatalog();
               setCatalogProtocol(nextProtocol);
             }}
             onDiscover={handleDiscover}
-            onQueryChange={setQuery}
-            onSelectSharedModels={setModels}
-            onClearModels={() => {
-              setModels([]);
-              setManual("");
+            onModelsChange={(next) => {
+              const manualIds = new Set(parseManualModels(manual));
+              setManual(next.filter((id) => manualIds.has(id)).join(", "));
+              setModels(next.filter((id) => !manualIds.has(id)));
             }}
-            onToggleModel={(model) =>
-              setModels((prev) => toggleItem(prev, model))
-            }
             onManualChange={setManual}
           />
 
           <CheckTaskConfigCard
             drivers={drivers}
             testSets={testSets}
-            testSetName={effectiveTestSetName}
+            selectedTestSet={testSet}
+            staleTestSet={staleTestSet}
             level={level}
             levelLabels={levelLabels}
             protocols={protocols}
@@ -432,13 +470,17 @@ export function ChannelChecksView({
             tasks={tasks}
             steps={steps}
             rounds={rounds}
+            concurrencyField={field}
             maxUsd={maxUsd}
             includePromptCache={includePromptCache}
             totalRuns={validation.totalRuns}
             valid={validation.valid}
             issues={validation.issues}
             estimate={activeEstimate}
-            onSelectTestSet={setTestSetName}
+            onSelectTestSet={(next) => {
+              setTestSet(next);
+              setError("");
+            }}
             onSelectLevel={(nextLevel) => {
               setLevel(nextLevel);
               if (nextLevel === "agent" && agents.length === 0) {

@@ -1,5 +1,4 @@
-import type { UsageMetrics } from "@llmcheck/spec";
-import { joinRelayUrl } from "@llmcheck/wire-proxy";
+import { isProtocolError, type UsageMetrics } from "@llmcheck/spec";
 import { parseJsonObject, parseToolArguments } from "../json.ts";
 import type {
   NormalizedCitation,
@@ -22,6 +21,7 @@ import type {
 import {
   asRecord,
   buildAuthHeaders,
+  probeUrl,
   buildErrorResponse,
   computeCappedTokenLimit,
   computeFramingTokens,
@@ -29,6 +29,8 @@ import {
   EMPTY_STREAM_FRAME_CLASSIFICATION,
   finalizeSseViolations,
   hasAnyUsageField,
+  isHttpSuccess,
+  primaryCandidate,
 } from "./helpers.ts";
 import { readSseFrame } from "./sse-frame.ts";
 import { createStreamAccounting } from "./stream-accounting.ts";
@@ -140,7 +142,10 @@ export function buildOpenAiChatRequest(
   apiKey: string,
   req: NormalizedRequest,
 ): BuiltHttpRequest {
-  const url = joinRelayUrl(baseUrl, "/v1/chat/completions");
+  const url = probeUrl(
+    { baseUrl, apiKey, authScheme: req.authScheme },
+    "/v1/chat/completions",
+  );
   const headers = buildAuthHeaders(apiKey, req.authScheme, "bearer", {
     "content-type": "application/json",
     ...(req.headers ?? {}),
@@ -329,6 +334,20 @@ function parseChatAnnotations(raw: unknown): NormalizedCitation[] {
   return citations;
 }
 
+function chatText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((item) => {
+      const part = asRecord(item);
+      return typeof part?.text === "string" &&
+        (!part.type || part.type === "text" || part.type === "output_text")
+        ? part.text
+        : "";
+    })
+    .join("");
+}
+
 export function parseOpenAiChatJson(
   statusCode: number,
   rawBodyText: string,
@@ -347,7 +366,7 @@ export function parseOpenAiChatJson(
     });
   }
 
-  if (statusCode >= 400 || parsed.error) {
+  if (!isHttpSuccess(statusCode) || isProtocolError(parsed)) {
     return buildErrorResponse({
       protocol: "openai-chat",
       statusCode,
@@ -359,9 +378,13 @@ export function parseOpenAiChatJson(
   }
 
   const choices = Array.isArray(parsed.choices) ? parsed.choices : [];
-  const first = asRecord(choices[0]) ?? {};
+  const first = primaryCandidate(choices) ?? {};
   const message = asRecord(first.message) ?? {};
-  const text = typeof message.content === "string" ? message.content : "";
+  const text = chatText(message.content);
+  const refusal =
+    typeof message.refusal === "string" && message.refusal
+      ? message.refusal
+      : undefined;
   const thinkingText =
     typeof message.reasoning_content === "string"
       ? message.reasoning_content
@@ -383,10 +406,11 @@ export function parseOpenAiChatJson(
         ? parsed.system_fingerprint
         : undefined,
     text,
+    refusal,
     thinkingText,
     toolCalls: parseToolCalls(message.tool_calls),
     ...(citations.length > 0 ? { citations } : {}),
-    finishReason: mapFinishReason(rawFinish),
+    finishReason: refusal ? "content_filter" : mapFinishReason(rawFinish),
     rawFinishReason: rawFinish,
     usage: parseChatUsage(asRecord(parsed.usage)),
     logprobs: parseLogprobs(first.logprobs),
@@ -415,6 +439,7 @@ export function parseOpenAiChatSse(params: {
   let systemFingerprint: string | undefined;
   let rawFinish: string | undefined;
   const textParts: string[] = [];
+  const refusalParts: string[] = [];
   const thinkingParts: string[] = [];
   const logprobs: TokenLogprobEntry[] = [];
   const citations: NormalizedCitation[] = [];
@@ -425,10 +450,17 @@ export function parseOpenAiChatSse(params: {
   const violations: string[] = [];
   const accounting = createStreamAccounting("chat", violations);
   let embeddedError: unknown;
+  let done = false;
 
   for (const frame of params.frames) {
     const { payload: chunk, error } = readSseFrame(frame, violations);
     if (error) embeddedError = error;
+    if (frame.isComment) continue;
+    if (done) {
+      violations.push("Received data after [DONE]");
+      continue;
+    }
+    if (frame.data.trim() === "[DONE]") done = true;
     if (!chunk) continue;
     if (!responseId && typeof chunk.id === "string") responseId = chunk.id;
     if (!echoedModel && typeof chunk.model === "string") {
@@ -447,15 +479,17 @@ export function parseOpenAiChatSse(params: {
         accounting.record(parseChatUsage(usageRec));
       }
     }
-    const first = asRecord(choices[0]);
+    const first = primaryCandidate(choices);
     if (!first) continue;
     if (typeof first.finish_reason === "string") {
       rawFinish = first.finish_reason;
     }
     const delta = asRecord(first.delta);
     if (delta) {
-      if (typeof delta.content === "string" && delta.content.length > 0) {
-        textParts.push(delta.content);
+      const text = chatText(delta.content);
+      if (text) textParts.push(text);
+      if (typeof delta.refusal === "string" && delta.refusal.length > 0) {
+        refusalParts.push(delta.refusal);
       }
       if (
         typeof delta.reasoning_content === "string" &&
@@ -519,7 +553,8 @@ export function parseOpenAiChatSse(params: {
       };
     });
 
-  const usage = accounting.finish();
+  const usage = accounting.finish(params.abortedEarly);
+  const refusal = refusalParts.join("") || undefined;
   const toolCallJsonBroken = toolCalls.some((tc) => !tc.jsonValid);
   if (!params.abortedEarly && !params.hasDoneSentinel) {
     violations.push("Missing SSE terminal sentinel data: [DONE]");
@@ -527,6 +562,7 @@ export function parseOpenAiChatSse(params: {
   if (
     !params.abortedEarly &&
     textParts.length === 0 &&
+    !refusal &&
     thinkingParts.length === 0 &&
     toolCalls.length === 0 &&
     !rawFinish
@@ -551,15 +587,16 @@ export function parseOpenAiChatSse(params: {
   return {
     protocol: "openai-chat",
     statusCode: params.statusCode,
-    ok: params.statusCode < 400 && !embeddedError,
+    ok: isHttpSuccess(params.statusCode) && !embeddedError,
     responseId,
     echoedModel,
     systemFingerprint,
     text: textParts.join(""),
+    refusal,
     thinkingText: thinkingParts.length > 0 ? thinkingParts.join("") : undefined,
     toolCalls,
     ...(citations.length > 0 ? { citations } : {}),
-    finishReason: mapFinishReason(rawFinish),
+    finishReason: refusal ? "content_filter" : mapFinishReason(rawFinish),
     rawFinishReason: rawFinish,
     usage,
     logprobs: logprobs.length > 0 ? logprobs : undefined,
@@ -580,9 +617,7 @@ function classifyChatStreamFrame(
   if (frame.isComment) return EMPTY_STREAM_FRAME_CLASSIFICATION;
   const obj = parsedPayload ?? parseJsonObject(frame.data.trim());
   if (!obj) return EMPTY_STREAM_FRAME_CLASSIFICATION;
-  const choice = Array.isArray(obj.choices)
-    ? asRecord(obj.choices[0])
-    : undefined;
+  const choice = primaryCandidate(obj.choices);
   const delta = asRecord(choice?.delta);
   if (!delta) return EMPTY_STREAM_FRAME_CLASSIFICATION;
   const reasoning =
@@ -591,16 +626,18 @@ function classifyChatStreamFrame(
       : typeof delta.reasoning === "string"
         ? delta.reasoning
         : "";
-  const content = typeof delta.content === "string" ? delta.content : "";
+  const visibleChars =
+    chatText(delta.content).length +
+    (typeof delta.refusal === "string" ? delta.refusal.length : 0);
   const hasTool =
     Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0;
   const hasReasoning = reasoning.length > 0;
-  const hasVisible = content.length > 0 || hasTool;
+  const hasVisible = visibleChars > 0 || hasTool;
   return {
     hasReasoning,
     hasVisible,
-    outputChars: reasoning.length + content.length,
-    ...(hasReasoning && hasVisible ? { visibleChars: content.length } : {}),
+    outputChars: reasoning.length + visibleChars,
+    ...(hasReasoning && hasVisible ? { visibleChars } : {}),
   };
 }
 

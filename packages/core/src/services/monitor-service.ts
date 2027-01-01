@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { computeEwmaCusum } from "@llmcheck/fingerprint";
+import { buildSuiteCases } from "@llmcheck/suites";
 import {
+  DEFAULT_CONCURRENCY,
   MonitorCreateInputSchema,
   LLMCheckError,
   type FingerprintReport,
@@ -21,6 +23,8 @@ import type {
 } from "../storage/interfaces.ts";
 import type { ConnectionResolver } from "./connection-resolver.ts";
 import type { RunHandle } from "./run-orchestrator.ts";
+import { resolveTestSetForRunPlan } from "./test-set-resolver.ts";
+import type { TestSetService } from "./test-set-service.ts";
 
 const FULL_BLOOD_TICK_BUDGET = {
   maxUsd: 0.35,
@@ -60,10 +64,8 @@ export interface MonitorServiceOptions {
     | "getRunDetail"
   >;
   readonly connectionResolver: ConnectionResolver;
-  readonly startRun: (
-    input: RunPlanInput,
-    opts?: { allowEnvRefs?: boolean; explicitKeys?: ReadonlySet<string> },
-  ) => Promise<RunHandle>;
+  readonly testSetService: Pick<TestSetService, "get">;
+  readonly startRun: (input: RunPlanInput) => Promise<RunHandle>;
   readonly blockPrivateNetwork: boolean;
   readonly onMonitorChange: () => void;
 }
@@ -77,82 +79,73 @@ interface FullBloodDriftEvaluation {
   readonly driftDetected: boolean;
 }
 
-function buildMonitorTickPlan(monitor: MonitorRecord): {
-  plan: RunPlanInput;
-  explicitKeys?: ReadonlySet<string>;
-} {
+function buildMonitorTickPlan(
+  monitor: MonitorCreateInput,
+  testSetService: MonitorServiceOptions["testSetService"],
+): RunPlanInput {
+  const base = {
+    targetName: monitor.targetName,
+    models: [monitor.model],
+    protocols: [monitor.protocol],
+    crossProtocolMatrix: false,
+    preset: monitor.preset,
+  };
   if (monitor.testSetId || monitor.testSetName) {
-    return {
-      plan: {
-        targetName: monitor.targetName,
-        models: [monitor.model],
-        protocols: [monitor.protocol],
-        crossProtocolMatrix: false,
-        drivers: ["raw"],
-        preset: monitor.preset,
-        ...(monitor.testSetId ? { testSetId: monitor.testSetId } : {}),
-        ...(monitor.testSetName ? { testSetName: monitor.testSetName } : {}),
-        concurrency: 2,
+    const plan = resolveTestSetForRunPlan(
+      {
+        ...base,
+        concurrency: monitor.concurrency,
+        ...(monitor.testSetId
+          ? { testSetId: monitor.testSetId }
+          : { testSetName: monitor.testSetName }),
         budget: {
           maxUsd: 0.5,
           maxTokens: 120_000,
           timeoutMs: 120_000,
         },
       },
-      explicitKeys: new Set([
-        "targetName",
-        "models",
-        "protocols",
-        "budget",
-        "concurrency",
-      ]),
-    };
+      testSetService,
+    );
+    if (
+      monitor.mode === "full-blood-drift" &&
+      !buildSuiteCases(plan).some(
+        (c) => c.suiteId === "fingerprint" && c.protocol === monitor.protocol,
+      )
+    ) {
+      throw new LLMCheckError(
+        "VALIDATION_ERROR",
+        `Drift monitoring requires an enabled fingerprint probe for ${monitor.protocol}. Check the TestSet filters.`,
+      );
+    }
+    return plan;
   }
 
-  if (monitor.mode === "full-blood-drift") {
-    return {
-      plan: {
-        targetName: monitor.targetName,
-        models: [monitor.model],
-        protocols: [monitor.protocol],
-        crossProtocolMatrix: false,
-        drivers: ["raw"],
-        preset: "standard",
-        suites: ["fingerprint"],
-        fingerprint: {
-          depth: "quick",
-          samplesPerCell: 4,
-          sprtEnabled: false,
-          enableLogprobs: true,
-          enableBehavioral: false,
-          enableShortVsLong: false,
-          enableQuantizationCheck: false,
-          contextDepths: [1000],
-          batchConsistencyRuns: 3,
-        },
-        rubric: "relay-production",
-        traceMode: "compact",
-        flakeRetries: 0,
-        concurrency: 2,
-        budget: { ...FULL_BLOOD_TICK_BUDGET },
-      },
-    };
-  }
-
+  const builtin: RunPlanInput = {
+    ...base,
+    drivers: ["raw"],
+    concurrency: monitor.concurrency ?? DEFAULT_CONCURRENCY,
+    rubric: "relay-production",
+    traceMode: "compact",
+    flakeRetries: 0,
+    budget: { ...AVAILABILITY_TICK_BUDGET },
+  };
+  if (monitor.mode !== "full-blood-drift") return builtin;
   return {
-    plan: {
-      targetName: monitor.targetName,
-      models: [monitor.model],
-      protocols: [monitor.protocol],
-      crossProtocolMatrix: false,
-      drivers: ["raw"],
-      preset: monitor.preset,
-      rubric: "relay-production",
-      traceMode: "compact",
-      flakeRetries: 0,
-      concurrency: 2,
-      budget: { ...AVAILABILITY_TICK_BUDGET },
+    ...builtin,
+    preset: "standard",
+    suites: ["fingerprint"],
+    fingerprint: {
+      depth: "quick",
+      samplesPerCell: 4,
+      sprtEnabled: false,
+      enableLogprobs: true,
+      enableBehavioral: false,
+      enableShortVsLong: false,
+      enableQuantizationCheck: false,
+      contextDepths: [1000],
+      batchConsistencyRuns: 3,
     },
+    budget: { ...FULL_BLOOD_TICK_BUDGET },
   };
 }
 
@@ -176,7 +169,7 @@ function evaluateFullBloodDrift(
     capabilityPassRate = Math.round((passed / l5Attempted) * 10_000) / 10_000;
   }
 
-  const historyAscTicks = [...historyDesc].reverse();
+  const historyAscTicks = historyDesc.filter((t) => t.available).reverse();
   const historyScores = historyAscTicks
     .map((t) => t.fullBloodScore)
     .filter((v): v is number => typeof v === "number");
@@ -237,6 +230,7 @@ function evaluateFullBloodDrift(
 export class MonitorService {
   private readonly store: MonitorServiceOptions["store"];
   private readonly connectionResolver: ConnectionResolver;
+  private readonly testSetService: MonitorServiceOptions["testSetService"];
   private readonly startRun: MonitorServiceOptions["startRun"];
   private readonly blockPrivateNetwork: boolean;
   private readonly onMonitorChange: () => void;
@@ -251,6 +245,7 @@ export class MonitorService {
   constructor(options: MonitorServiceOptions) {
     this.store = options.store;
     this.connectionResolver = options.connectionResolver;
+    this.testSetService = options.testSetService;
     this.startRun = options.startRun;
     this.blockPrivateNetwork = options.blockPrivateNetwork;
     this.onMonitorChange = options.onMonitorChange;
@@ -261,6 +256,9 @@ export class MonitorService {
     opts?: CreateMonitorOptions,
   ): MonitorRecord {
     const parsed = MonitorCreateInputSchema.parse(input);
+    if (parsed.mode === "full-blood-drift") {
+      buildMonitorTickPlan(parsed, this.testSetService);
+    }
     const created = this.store.createMonitor(parsed, opts);
     this.onMonitorChange();
     return created;
@@ -365,10 +363,8 @@ export class MonitorService {
     const started = performance.now();
     const isFullBloodMode = monitor.mode === "full-blood-drift";
     try {
-      const tickSpec = buildMonitorTickPlan(monitor);
-      const handle = await this.startRun(tickSpec.plan, {
-        explicitKeys: tickSpec.explicitKeys,
-      });
+      const plan = buildMonitorTickPlan(monitor, this.testSetService);
+      const handle = await this.startRun(plan);
       if (this.disposing) {
         await handle.cancel("Engine shutting down");
         return null;
@@ -382,7 +378,11 @@ export class MonitorService {
         (c) => c.ttftMs !== undefined,
       )?.ttftMs;
       const decodeTps = detail?.economics?.avgDecodeTps;
-      const fpReport = detail?.fingerprintReports?.[0];
+      const fpReport = detail?.fingerprintReports.find(
+        (report) =>
+          report.protocol === monitor.protocol &&
+          report.claimedModel === monitor.model,
+      );
 
       const drift =
         isFullBloodMode && fpReport
@@ -393,12 +393,13 @@ export class MonitorService {
             )
           : undefined;
 
-      const available = summary.evaluation
-        ? summary.status === "completed" &&
-          summary.evaluation.verdict !== "fail"
-        : isFullBloodMode
-          ? summary.status === "completed" && Boolean(fpReport)
-          : summary.status === "completed" && summary.caseFailed === 0;
+      const missingDrift = isFullBloodMode && !drift;
+      const available =
+        summary.status === "completed" &&
+        !missingDrift &&
+        (summary.evaluation
+          ? summary.evaluation.verdict !== "fail"
+          : isFullBloodMode || summary.caseFailed === 0);
 
       const tick: MonitorTick = {
         id: `tick_${randomUUID().slice(0, 10)}`,
@@ -419,12 +420,14 @@ export class MonitorService {
           ? drift?.driftDetected
             ? "FULL_BLOOD_DRIFT"
             : undefined
-          : summary.evaluation?.verdict === "fail"
-            ? "TESTSET_STANDARD_FAILED"
-            : redactSecretsInText(
-                summary.errorMessage ?? "CASE_FAILED",
-                knownSecrets,
-              ),
+          : missingDrift && summary.status === "completed"
+            ? "FINGERPRINT_UNAVAILABLE"
+            : summary.evaluation?.verdict === "fail"
+              ? "TESTSET_STANDARD_FAILED"
+              : redactSecretsInText(
+                  summary.errorMessage ?? "CASE_FAILED",
+                  knownSecrets,
+                ),
         checkedAt: new Date().toISOString(),
       };
       this.store.recordMonitorTick(tick);

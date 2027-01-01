@@ -12,7 +12,12 @@ import {
   type NormalizedRequest,
   type NormalizedResponse,
 } from "@llmcheck/protocols";
-import { driverSupportsProtocol, usesAdaptiveThinking } from "@llmcheck/spec";
+import {
+  caseMatrixAxes,
+  driverSupportsProtocol,
+  isScenarioDriver,
+  usesAdaptiveThinking,
+} from "@llmcheck/spec";
 import type {
   AiJudgeRef,
   AssertionResult,
@@ -23,8 +28,7 @@ import type {
   ModelParams,
   ProtocolId,
   RunPlanInput,
-  Scenario,
-  ScenarioThinkingMode,
+  TestThinkingMode,
   TestSetCase,
   TestSetTool,
   ThinkingEffort,
@@ -33,6 +37,11 @@ import type {
 } from "@llmcheck/spec";
 import { runAiReview } from "./evaluators/ai-review.ts";
 import { runSandboxCheck } from "./evaluators/sandbox-check.ts";
+import {
+  describeRefusal,
+  streamWireFailure,
+  structuredOutputFailure,
+} from "./helpers/assertions.ts";
 import { extractJsonFromText } from "./helpers/json-extract.ts";
 import {
   evaluateDeclarativeRule,
@@ -51,68 +60,28 @@ export interface ScenarioBuildExtras {
   readonly defaultTimeoutMs?: number;
 }
 
-type UnifiedCase = Scenario | TestSetCase;
-
 interface ExpandedVariant {
   readonly suffix: string;
   readonly label: string;
   readonly stream: boolean;
-  readonly thinkingMode: ScenarioThinkingMode;
+  readonly thinkingMode: TestThinkingMode;
   readonly thinkingEffort?: ThinkingEffort;
   readonly modelParams?: ModelParams;
   readonly summary: Record<string, unknown>;
 }
 
-function mergeMatrix(
-  base: CaseMatrix | undefined,
-  override: CaseMatrix | undefined,
-): CaseMatrix | undefined {
-  if (!base && !override) return undefined;
-  return {
-    streams: override?.streams ?? base?.streams,
-    thinkingModes: override?.thinkingModes ?? base?.thinkingModes,
-    thinkingEfforts: override?.thinkingEfforts ?? base?.thinkingEfforts,
-    temperatures: override?.temperatures ?? base?.temperatures,
-    maxTokens: override?.maxTokens ?? base?.maxTokens,
-    variants: override?.variants ?? base?.variants,
-  };
-}
-
 function expandCaseVariants(
-  item: UnifiedCase,
+  item: TestSetCase,
   defaultMatrix?: CaseMatrix,
 ): ExpandedVariant[] {
-  const effectiveMatrix = mergeMatrix(defaultMatrix, item.matrix);
-  const streams = effectiveMatrix?.streams ?? item.streams ?? [false];
-  const thinkingModes = effectiveMatrix?.thinkingModes ??
-    item.thinkingModes ?? ["default"];
-  const efforts: Array<ThinkingEffort | undefined> = effectiveMatrix
-    ?.thinkingEfforts?.length
-    ? effectiveMatrix.thinkingEfforts
-    : [undefined];
-  const temps: Array<number | undefined> = effectiveMatrix?.temperatures?.length
-    ? effectiveMatrix.temperatures
-    : [undefined];
-  const maxToks: Array<number | undefined> = effectiveMatrix?.maxTokens?.length
-    ? effectiveMatrix.maxTokens
-    : [undefined];
-  const namedVariants = effectiveMatrix?.variants?.length
-    ? effectiveMatrix.variants
-    : [undefined];
-
   const out: ExpandedVariant[] = [];
-  for (const variant of namedVariants) {
-    for (const thinking of variant?.thinkingMode
-      ? [variant.thinkingMode]
-      : thinkingModes) {
-      for (const effort of variant?.thinkingEffort
-        ? [variant.thinkingEffort]
-        : efforts) {
-        for (const stream of variant?.stream !== undefined
-          ? [variant.stream]
-          : streams) {
-          for (const temp of temps) {
-            for (const maxT of maxToks) {
+  for (const axes of caseMatrixAxes(item, defaultMatrix)) {
+    const { variant } = axes;
+    for (const thinking of axes.thinkingModes) {
+      for (const effort of axes.efforts) {
+        for (const stream of axes.streams) {
+          for (const temp of axes.temperatures) {
+            for (const maxT of axes.maxTokens) {
               const mode = stream ? "stream" : "json";
               const parts: string[] = [mode];
               if (thinking !== "default") parts.push(thinking);
@@ -120,7 +89,7 @@ function expandCaseVariants(
               if (temp !== undefined)
                 parts.push(`t${String(temp).replace(".", "_")}`);
               if (maxT !== undefined) parts.push(`mt${maxT}`);
-              if (variant) parts.push(variant.id);
+              if (variant) parts.push(variant.id.replaceAll(".", "~"));
 
               const labelParts: string[] = [mode, thinking];
               if (effort) labelParts.push(`effort=${effort}`);
@@ -157,7 +126,6 @@ function expandCaseVariants(
                   ...(variant ? { variantId: variant.id } : {}),
                 },
               });
-              if (out.length >= 24) return out;
             }
           }
         }
@@ -171,7 +139,7 @@ export function buildScenarioCases(
   options: {
     readonly timeoutMs: number;
     readonly tools: readonly TestSetTool[];
-    readonly cases: readonly UnifiedCase[];
+    readonly cases: readonly TestSetCase[];
   },
   plan: RunPlanInput,
   protocol: ProtocolId,
@@ -189,46 +157,57 @@ export function buildScenarioCases(
       (item.system ?? "") +
       (item.prompt ?? "") +
       JSON.stringify(item.messages ?? []);
-    const estimatedTokens =
+    const estimatedInputTokens =
       totalSteps *
-      (estimateTokensLocal(
+      estimateTokensLocal(
         promptPreviewText +
           JSON.stringify(item.useTools ? options.tools : []) +
           JSON.stringify(item.calls),
-      ) +
-        (item.modelParams?.maxTokens ?? plan.modelParams?.maxTokens ?? 768));
+      );
 
     const variants = expandCaseVariants(item, extras.defaultMatrix);
+    const judgeRef =
+      item.aiReview && item.aiReview.enabled !== false
+        ? (item.aiReview.judge ?? extras.defaultJudge)
+        : undefined;
 
-    for (const driver of plan.drivers) {
+    for (const driver of new Set(plan.drivers)) {
       if (
-        driver !== "raw" &&
-        driver !== "openai-sdk" &&
-        driver !== "anthropic-sdk" &&
-        driver !== "gemini-sdk"
+        !isScenarioDriver(driver) ||
+        !driverSupportsProtocol(driver, protocol)
       )
         continue;
-      if (!driverSupportsProtocol(driver, protocol)) continue;
       for (const variant of variants) {
         const displayName = item.title?.trim() || item.id;
-        const caseMaxOutputTokens: number | null | undefined =
-          variant.modelParams?.maxTokens !== undefined
-            ? variant.modelParams.maxTokens
-            : variant.thinkingMode === "enabled"
-              ? null
-              : undefined;
+        const thinkingBudget =
+          protocol === "anthropic-messages" &&
+          variant.thinkingMode === "enabled" &&
+          !usesAdaptiveThinking(model)
+            ? Math.max(1024, plan.thinking?.budgetTokens ?? 1024)
+            : undefined;
+        const requested =
+          variant.modelParams?.maxTokens ?? plan.modelParams?.maxTokens;
+        const maxTokens =
+          requested ??
+          (thinkingBudget === undefined ? 768 : thinkingBudget + 512);
+        const estimatedOutputTokens =
+          maxTokens * (item.calls.length + 1) +
+          (hasAiReview ? (judgeRef?.maxTokens ?? 512) : 0);
         cases.push({
           suiteId: "scenario",
-          caseId: `scenario.${protocol}.${driver}.${item.id}.${variant.suffix}`,
+          scenarioId: item.id,
+          usesExternalJudge: Boolean(
+            judgeRef?.targetName && judgeRef.mode !== "self",
+          ),
+          caseId: `scenario.${protocol}.${driver}.${item.id.replaceAll(".", "~")}.${variant.suffix}`,
           title: `[${protocol}/${driver}] ${displayName} (${variant.label})`,
           protocol,
           model,
           driver,
           totalSteps,
-          estimatedTokens,
-          ...(caseMaxOutputTokens !== undefined
-            ? { maxOutputTokens: caseMaxOutputTokens }
-            : {}),
+          estimatedTokens: estimatedInputTokens + estimatedOutputTokens,
+          estimatedOutputTokens,
+          maxOutputTokens: maxTokens,
           required: item.required,
           weight: item.weight,
           tags: item.tags,
@@ -244,7 +223,8 @@ export function buildScenarioCases(
               },
               item,
               variant,
-              extras.defaultJudge,
+              maxTokens,
+              judgeRef,
             ),
         });
       }
@@ -308,7 +288,7 @@ function attachmentsToParts(
 }
 
 function buildInitialMessages(
-  item: UnifiedCase,
+  item: TestSetCase,
   render: (s: string) => string,
 ): { messages: NormalizedMessage[]; promptText: string } {
   if (item.messages && item.messages.length > 0) {
@@ -335,11 +315,12 @@ function buildInitialMessages(
 
 function checkTurn(
   response: NormalizedResponse,
-  expected: UnifiedCase["calls"][number] | undefined,
+  expected: TestSetCase["calls"][number] | undefined,
   answer: string | undefined,
   stream: boolean,
   wire: WireExchange | undefined,
   usedIds: Set<string>,
+  schema: TestSetCase["responseJsonSchema"],
 ): string | undefined {
   if (!response.ok || response.aborted)
     return `Request failed (HTTP ${response.statusCode})`;
@@ -349,26 +330,21 @@ function checkTurn(
   )
     return "Responses did not complete";
   if (stream) {
-    const failure = streamFailure(response);
+    const failure =
+      streamFailure(response) ?? streamWireFailure(response.protocol, wire);
     if (failure) return failure;
-    const sse = wire?.sseStats;
-    if (
-      !sse?.isEventStream ||
-      sse.invalidJsonFrames ||
-      sse.utf8ReplacementCount ||
-      (response.protocol === "openai-chat" && !sse.hasDoneSentinel)
-    ) {
-      return "Invalid or incomplete SSE stream";
-    }
   }
+  const refusal = describeRefusal(response);
+  if (refusal) return refusal;
   if (!expected) {
     if (response.toolCalls.length)
       return "Unexpected tool call instead of final answer";
     if (response.finishReason && response.finishReason !== "stop")
       return "Answer stopped abnormally";
+    if (!response.text.trim()) return "Empty final answer";
     if (answer !== undefined && response.text.trim() !== answer)
       return "Final answer mismatch";
-    return;
+    return schema && structuredOutputFailure(response, schema.schema);
   }
   const [tool] = response.toolCalls;
   if (
@@ -448,9 +424,10 @@ async function runScenario(
     readonly timeoutMs: number;
     readonly tools: readonly TestSetTool[];
   },
-  item: UnifiedCase,
+  item: TestSetCase,
   variant: ExpandedVariant,
-  defaultJudge?: AiJudgeRef,
+  maxTokens: number,
+  judgeRef?: AiJudgeRef,
 ): Promise<SuiteCaseOutcome> {
   const render = createTemplateRenderer();
   const budgetTokens = ctx.plan.thinking?.budgetTokens ?? 1024;
@@ -535,13 +512,7 @@ async function runScenario(
       {
         ...effectiveModelParams,
         thinking,
-        maxTokens:
-          effectiveModelParams.maxTokens ??
-          (ctx.protocol === "anthropic-messages" &&
-          thinking?.enabled &&
-          !usesAdaptiveThinking(ctx.model)
-            ? Math.max(1024, budgetTokens) + 512
-            : 768),
+        maxTokens,
         protocol: ctx.protocol,
         model: ctx.model,
         authScheme: ctx.authScheme,
@@ -582,7 +553,15 @@ async function runScenario(
     const error = issue
       ? embeddedErrorMessage(issue, response.errorBody)
       : (failure ??
-        checkTurn(response, expected, answer, variant.stream, wire, usedIds));
+        checkTurn(
+          response,
+          expected,
+          answer,
+          variant.stream,
+          wire,
+          usedIds,
+          item.responseJsonSchema,
+        ));
     const summary =
       error ??
       (expected
@@ -689,7 +668,6 @@ async function runScenario(
     | undefined;
 
   if (lastTurnOk && item.aiReview && item.aiReview.enabled !== false) {
-    const judgeRef = item.aiReview.judge ?? defaultJudge;
     if (!judgeRef) {
       assertions.push({
         id: "ai_review_config",
@@ -741,7 +719,7 @@ async function runScenario(
           message: review.reason,
         });
       } else {
-        const hasExplicitAiRule = (item.rules ?? []).some((r) =>
+        const hasExplicitAiRule = item.rules.some((r) =>
           r.field.startsWith("ai."),
         );
         assertions.push({
@@ -770,7 +748,7 @@ async function runScenario(
       output: sb.output,
       timedOut: sb.timedOut,
     };
-    const hasExplicitScriptRule = (item.rules ?? []).some((r) =>
+    const hasExplicitScriptRule = item.rules.some((r) =>
       r.field.startsWith("script."),
     );
     assertions.push({
@@ -820,7 +798,7 @@ async function runScenario(
     "script.output": sandboxResult?.output,
   };
 
-  if (lastTurnOk && item.rules && item.rules.length > 0) {
+  if (lastTurnOk && item.rules.length > 0) {
     for (const rule of item.rules) {
       const renderedTarget =
         typeof rule.target === "string" ? render(rule.target) : rule.target;
@@ -879,9 +857,10 @@ async function runScenario(
     });
   const status = deriveStatusFromAssertions(assertions);
   const compareOnly =
+    !item.responseJsonSchema &&
     answer === undefined &&
     calls.length === 0 &&
-    (!item.rules || item.rules.length === 0) &&
+    item.rules.length === 0 &&
     !(item.aiReview && item.aiReview.enabled !== false) &&
     !(item.sandboxCheck && item.sandboxCheck.enabled !== false);
 
@@ -904,7 +883,7 @@ async function runScenario(
     diagnostics,
     usage,
     ttftMs,
-    tps: waterfall?.decodeTps ?? waterfall?.e2eTps,
+    tps: waterfall?.decodeTps,
     waterfall,
     artifactId: ctx.caseId,
     ruleId: "LC-SCENARIO-001",
@@ -918,9 +897,9 @@ async function runScenario(
       thinkingConflict,
       caseBaseId: item.id,
       caseTitle: item.title ?? item.id,
-      tags: item.tags ?? [],
-      required: Boolean(item.required),
-      weight: item.weight ?? 1,
+      tags: item.tags,
+      required: item.required,
+      weight: item.weight,
       compareOnly,
       matrixVariant: variant.summary,
       promptPreview: promptText.slice(0, 600),

@@ -12,6 +12,7 @@
         "@earendil-works/pi-coding-agent": "^1.12.0",
         "@mariozechner/pi-ai": "^0.73.1",
         "@openai/codex-sdk": "^0.180.0",
+        "@tencent-ai/agent-sdk": "^0.3.322",
       },
     },
     "apps/cli": {
@@ -26,6 +27,9 @@
         "@renxqoo/toolkit": "^0.1.0",
         "yaml": "^2.7.0",
         "zod": "^4.0.0",
+      },
+      "devDependencies": {
+        "@llmcheck/test-fixtures": "workspace:*",
       },
     },
     "apps/server": {
@@ -43,6 +47,7 @@
         "@llmcheck/fingerprint": "workspace:*",
         "@llmcheck/protocols": "workspace:*",
         "@llmcheck/suites": "workspace:*",
+        "@llmcheck/test-fixtures": "workspace:*",
         "@llmcheck/wire-proxy": "workspace:*",
       },
     },
@@ -50,6 +55,8 @@
       "name": "@llmcheck/web",
       "version": "0.1.0",
       "dependencies": {
+        "@llmcheck/fingerprint": "workspace:*",
+        "@llmcheck/protocols": "workspace:*",
         "@llmcheck/spec": "workspace:*",
         "react": "^19.0.0",
         "react-dom": "^19.0.0",
@@ -68,10 +75,12 @@
         "@llmcheck/protocols": "workspace:*",
         "@llmcheck/spec": "workspace:*",
         "@llmcheck/suites": "workspace:*",
-        "@llmcheck/test-fixtures": "workspace:*",
         "@llmcheck/wire-proxy": "workspace:*",
         "@renxqoo/toolkit": "^0.1.0",
         "zod": "^4.0.0",
+      },
+      "devDependencies": {
+        "@llmcheck/test-fixtures": "workspace:*",
       },
     },
     "packages/drivers": {
@@ -90,7 +99,6 @@
         "@mariozechner/pi-ai": "*",
         "@openai/codex-sdk": "*",
         "@tencent-ai/agent-sdk": "*",
-        "@tencent-ai/codebuddy-code": "*",
       },
       "optionalPeers": [
         "@anthropic-ai/claude-agent-sdk",
@@ -98,7 +106,6 @@
         "@mariozechner/pi-ai",
         "@openai/codex-sdk",
         "@tencent-ai/agent-sdk",
-        "@tencent-ai/codebuddy-code",
       ],
     },
     "packages/fingerprint": {
@@ -152,6 +159,8 @@
     },
   },
   "packages": {
+    "@agentclientprotocol/sdk": ["@agentclientprotocol/sdk@2.13.2", "", { "peerDependencies": { "@modelcontextprotocol/server": "^2.4.0", "zod": "^3.25.76 || ^4.0.0" }, "optionalPeers": ["@modelcontextprotocol/server"] }, "sha512-In+QiV+B2u5O4vC1TVTxRojsy+aFI8wdFJOUC7x9n2MdUzpRv6G2mR1O8kxAYhoIChVyTrrfTbi/cCcumWgqSQ=="],
+
     "@anthropic-ai/claude-agent-sdk": ["@anthropic-ai/claude-agent-sdk@0.3.358", "", { "optionalDependencies": { "@anthropic-ai/claude-agent-sdk-darwin-arm64": "0.3.358", "@anthropic-ai/claude-agent-sdk-darwin-x64": "0.3.358", "@anthropic-ai/claude-agent-sdk-linux-arm64": "0.3.358", "@anthropic-ai/claude-agent-sdk-linux-arm64-musl": "0.3.358", "@anthropic-ai/claude-agent-sdk-linux-x64": "0.3.358", "@anthropic-ai/claude-agent-sdk-linux-x64-musl": "0.3.358", "@anthropic-ai/claude-agent-sdk-win32-arm64": "0.3.358", "@anthropic-ai/claude-agent-sdk-win32-x64": "0.3.358" }, "peerDependencies": { "@anthropic-ai/sdk": ">=0.93.0", "@modelcontextprotocol/sdk": "^1.29.0", "zod": "^4.0.0" } }, "sha512-rvQrBEsWvsh0fBhu0v9gUTtub2UPiw6cJxkrclM8MZrSc9Xzh+7yd9aI1+330vPDDdxZpk65GYoGyCnWIMnKJQ=="],
 
     "@anthropic-ai/claude-agent-sdk-darwin-arm64": ["@anthropic-ai/claude-agent-sdk-darwin-arm64@0.3.358", "", { "os": "darwin", "cpu": "arm64" }, "sha512-JotRkabD+AyB/ZzADR04TVPAj03CNllYsBbtYiGaPXOHEsY2w/3PVGeeuIaTu14/FPSUwk/ZnqMleAxKaotJ7Q=="],
@@ -317,6 +326,8 @@
     "@smithy/types": ["@smithy/types@4.21.0", "", { "dependencies": { "tslib": "^2.6.2" } }, "sha512-4zXqqxCPZFUQ5ByaqaCrMCiaKo2aJ7df05sVEy+hdWMtDzNXIkPoy8S0ZpgYZSrBAii/3YtLAAkfq92lNeEd0g=="],
 
     "@stablelib/base64": ["@stablelib/base64@1.0.1", "", {}, "sha512-1bnPQqSxSuc3Ii6MhBysoWCg58j97aUjuCSZrGSmDxNqtytIi0k8utUenAwTZN4V5mXXYGsVUI9zeBqy+jBOSQ=="],
+
+    "@tencent-ai/agent-sdk": ["@tencent-ai/agent-sdk@0.3.322", "", { "dependencies": { "@agentclientprotocol/sdk": "2.13.2", "@modelcontextprotocol/sdk": "^1.29.0", "uuidv7": "^1.2.1" }, "peerDependencies": { "zod": "^4.0.0" } }, "sha512-++wayVpQdjHneLZlfmrkWdzCV/ONG24TuzNj9QGQJ5LVi48wd1108gwgBEnhXxdgi8VNQ6y0eBiVIcoGI8YScA=="],
 
     "@tootallnate/quickjs-emscripten": ["@tootallnate/quickjs-emscripten@0.23.0", "", {}, "sha512-C5Mc6rdnsaJDjO3UpGW/CQTHtCKaYlScZTly4JIu97Jxo/odCiH0ITnDXSJPTOrEKk/ycSZ0AOgTmkDtkOsvIA=="],
 
@@ -655,6 +666,8 @@
     "undici-types": ["undici-types@8.9.0", "", {}, "sha512-KTDyRTYX8sWmKXAikPHHSyc63CRPETMctyjKFupcC6OBLXT3xsN0e9aF7m+mIXutFWpUXuedtowG7iLOzp0kQg=="],
 
     "unpipe": ["unpipe@1.0.0", "", {}, "sha512-pjy2bYhSsufwWlKwPc+l3cN7+wuJlK6uz0YdJEOlQDbl6jo/YlPi4mb8agUkVC8BF7V8NuzeyPNqRksA3hztKQ=="],
+
+    "uuidv7": ["uuidv7@1.2.1", "", { "bin": { "uuidv7": "cli.js" } }, "sha512-4kPkK3/XTQW9Hbm4CaqfICn+kY9LJtDVEOfgsRRra/+n2Ofg4NqzRFceAkxvQ/Ud/6BpHOPzj8cirqM7TzTN5Q=="],
 
     "vary": ["vary@1.1.2", "", {}, "sha512-BNGbWLfd0eUPabhkXUVm0j8uuvREyTh5ovRa/dyow/BqAbZJyC+5fU+IzQOzmAKzYqYRAISoRhdQr3eIZ/PXqg=="],
 

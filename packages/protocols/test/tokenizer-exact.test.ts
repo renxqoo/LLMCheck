@@ -17,6 +17,7 @@ import {
   estimateRequestFramingTokens,
   getModelPricing,
   getPricingCatalogVersion,
+  makePngChunk,
   registerHfTokenizer,
   reloadCustomPricingCatalog,
   resolveTokenizerMethod,
@@ -113,8 +114,14 @@ describe("@llmcheck/protocols exact numerical tokenizer & media verification", (
     expect(validCheck.valid).toBe(true);
     expect(validCheck.isDegenerate).toBe(false);
 
-    const degeneratePng = new Uint8Array(4096);
-    degeneratePng.set(validPng.subarray(0, 32), 0);
+    // Put zero-filled padding in a private ancillary chunk before IEND so
+    // the low-entropy sample passes the same integrity checks as the control.
+    const pixel = createTestPngBytes(1, 1);
+    const degeneratePng = Buffer.concat([
+      pixel.subarray(0, -12),
+      makePngChunk("paDd", new Uint8Array(4096)),
+      pixel.subarray(-12),
+    ]);
     const degCheck = analyzeImageQuality(degeneratePng);
     expect(degCheck.valid).toBe(true);
     expect(degCheck.payloadEntropy).toBeLessThan(0.5);

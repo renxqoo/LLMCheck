@@ -1,3 +1,4 @@
+import { parseCsvModels } from "../../shared/utils/collections.ts";
 import React from "react";
 import {
   ALL_PROTOCOLS,
@@ -21,10 +22,8 @@ import { localizeTemplateMeta } from "../testsets/testSetHelpers.ts";
 import {
   Icons,
   ModelDiscoveryPicker,
-  parseCsvModels,
   PillSwitch,
   TargetEndpointFields,
-  toggleCsvModel,
 } from "../../shared/ui/index.ts";
 import {
   PRESET_OPTIONS,
@@ -87,6 +86,7 @@ const STANDARD_PRESETS: readonly StandardPresetOption[] = [
 const QUICK_BUDGETS = [0.2, 0.5, 1, 3, 5] as const;
 
 interface ConnectionMatrixCardProps {
+  concurrencyField: React.ReactNode;
   state: WorkbenchFormState;
   targets: TargetSummary[];
   testSets?: TestSetSummary[];
@@ -99,6 +99,7 @@ interface ConnectionMatrixCardProps {
 }
 
 export function ConnectionMatrixCard({
+  concurrencyField,
   state,
   targets,
   testSets = [],
@@ -111,11 +112,13 @@ export function ConnectionMatrixCard({
 }: ConnectionMatrixCardProps) {
   const { locale, t } = useI18n();
   const cursorChain = isCursorChainActive(state);
-  const usingTestSet = Boolean(activeTestSet);
+  const hasScenario = state.customSuites.includes("scenario");
+  const usingTestSet = Boolean(state.testSetName);
 
   const handleTargetChange = (nextTargetName: string) => {
     const found = targets.find((tg) => tg.name === nextTargetName);
     const patch: Partial<WorkbenchFormState> = { targetName: nextTargetName };
+    if (!expertMode) patch.modelsText = found?.defaultModel ?? "";
     if (found && found.protocols.length > 0 && !expertMode) {
       patch.protocols = [...found.protocols];
     }
@@ -138,7 +141,7 @@ export function ConnectionMatrixCard({
         </div>
         <span className="pill">
           {usingTestSet
-            ? activeTestSet!.isTemplate
+            ? activeTestSet?.isTemplate
               ? t("测试模板", "Template")
               : t("自定义方案", "Playbook")
             : formatPreset(state.preset, locale).split(" (")[0]}
@@ -164,6 +167,7 @@ export function ConnectionMatrixCard({
             <input
               type="text"
               className="mono"
+              placeholder="gpt-5, gemini-3.6-flash"
               value={state.modelsText}
               onChange={(e) =>
                 dispatch({
@@ -181,28 +185,16 @@ export function ConnectionMatrixCard({
         baseUrl={state.baseUrl}
         apiKey={state.apiKey}
         protocol={state.protocols[0] ?? "openai-chat"}
-        mode="multi"
-        compact
         selectedModels={parseCsvModels(state.modelsText)}
-        onToggleMulti={(modelId) =>
-          dispatch({
-            type: "PATCH",
-            patch: { modelsText: toggleCsvModel(state.modelsText, modelId) },
-          })
-        }
-        onSelectMany={(models) =>
+        onChange={(models) =>
           dispatch({
             type: "PATCH",
             patch: { modelsText: models.join(", ") },
           })
         }
-        onClearSelection={() =>
-          dispatch({
-            type: "PATCH",
-            patch: { modelsText: "" },
-          })
-        }
       />
+
+      {concurrencyField}
 
       {/* Section 2: What to check */}
       <div className="section-label mt-lg">
@@ -218,7 +210,7 @@ export function ConnectionMatrixCard({
         )}
       </div>
 
-      {testSets.length > 0 && (
+      {(testSets.length > 0 || usingTestSet) && (
         <label className="field mb-md">
           <span className="field-hint">
             {t(
@@ -241,6 +233,11 @@ export function ConnectionMatrixCard({
                 "Use built-in audit preset (select below)",
               )}
             </option>
+            {usingTestSet && !activeTestSet && (
+              <option disabled value={state.testSetName}>
+                {state.testSetName} · {t("不可用", "Unavailable")}
+              </option>
+            )}
             {testSets.map((ts) => {
               const displayTitle = ts.isTemplate
                 ? localizeTemplateMeta(
@@ -264,7 +261,7 @@ export function ConnectionMatrixCard({
         </label>
       )}
 
-      {usingTestSet && activeTestSet ? (
+      {usingTestSet && !activeTestSet ? null : activeTestSet ? (
         <div className="inset-tile stack-xs">
           <div className="row-between row-wrap gap-xs">
             <div className="row row-wrap gap-xs">
@@ -350,8 +347,9 @@ export function ConnectionMatrixCard({
               <button
                 key={p}
                 type="button"
+                disabled={cursorChain || state.crossProtocol}
                 title={formatProtocolLabel(p, locale)}
-                className={`chip ${state.protocols.includes(p) ? "selected" : ""}`}
+                className={`chip ${state.crossProtocol || state.protocols.includes(p) ? "selected" : ""}`}
                 onClick={() =>
                   dispatch({ type: "TOGGLE_PROTOCOL", protocol: p })
                 }
@@ -362,7 +360,7 @@ export function ConnectionMatrixCard({
           </div>
 
           <div className="section-label">
-            <span>{t("预算熔断上限 (USD)", "Hard Budget Cap (USD)")}</span>
+            <span>{t("预算阈值 (USD)", "Budget Threshold (USD)")}</span>
             <span className="section-hint">
               {t("达到上限自动中止，防止超支", "Stops automatically at limit")}
             </span>
@@ -421,6 +419,7 @@ export function ConnectionMatrixCard({
             <span>{t("测试协议", "Protocols")}</span>
             <PillSwitch
               checked={state.crossProtocol}
+              disabled={cursorChain || hasScenario}
               onChange={(crossProtocol) =>
                 dispatch({ type: "PATCH", patch: { crossProtocol } })
               }
@@ -432,8 +431,9 @@ export function ConnectionMatrixCard({
               <button
                 key={p}
                 type="button"
+                disabled={cursorChain || state.crossProtocol}
                 title={formatProtocolLabel(p, locale)}
-                className={`chip ${state.protocols.includes(p) ? "selected" : ""}`}
+                className={`chip ${state.crossProtocol || state.protocols.includes(p) ? "selected" : ""}`}
                 onClick={() =>
                   dispatch({ type: "TOGGLE_PROTOCOL", protocol: p })
                 }
@@ -497,7 +497,7 @@ export function ConnectionMatrixCard({
               </select>
             </label>
             <label className="field">
-              {t("硬预算上限 (USD)", "Hard Budget Cap (USD)")}
+              {t("预算阈值 (USD)", "Budget Threshold (USD)")}
               <input
                 type="number"
                 step="0.1"

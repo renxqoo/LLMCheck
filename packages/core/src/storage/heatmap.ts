@@ -52,11 +52,11 @@ export function computeMonitorHeatmap(params: {
   let totalChecks = 0;
   let totalAvailable = 0;
   const allFullBloods: number[] = [];
-  let recentDriftCount = 0;
+  let hadDrift = false;
+  let latestDriftDetected = false;
 
   for (const tick of params.ticks) {
     totalChecks += 1;
-    if (tick.available) totalAvailable += 1;
     const ts = new Date(tick.checkedAt).getTime();
     const bucketStartMs = Math.floor(ts / bucketMs) * bucketMs;
     const b = bucketMap.get(bucketStartMs) ?? {
@@ -69,19 +69,23 @@ export function computeMonitorHeatmap(params: {
       driftAlerts: 0,
     };
     b.total += 1;
-    if (tick.available) b.ok += 1;
+    if (tick.available) {
+      totalAvailable += 1;
+      b.ok += 1;
+      if (tick.fullBloodScore !== undefined) {
+        b.fullBloods.push(tick.fullBloodScore);
+        allFullBloods.push(tick.fullBloodScore);
+      }
+      latestDriftDetected = tick.driftDetected ?? latestDriftDetected;
+      if (tick.driftDetected) {
+        b.driftAlerts += 1;
+        hadDrift = true;
+      }
+    }
     if (tick.ttftMs !== undefined) b.ttfts.push(tick.ttftMs);
     b.latencies.push(tick.latencyMs);
-    if (tick.fullBloodScore !== undefined) {
-      b.fullBloods.push(tick.fullBloodScore);
-      allFullBloods.push(tick.fullBloodScore);
-    }
     if (tick.decodeTps !== undefined) {
       b.tpsList.push(tick.decodeTps);
-    }
-    if (tick.driftDetected === true) {
-      b.driftAlerts += 1;
-      recentDriftCount += 1;
     }
     bucketMap.set(bucketStartMs, b);
   }
@@ -131,21 +135,12 @@ export function computeMonitorHeatmap(params: {
         ) / 10
       : undefined;
 
-  let latestEvalTick: MonitorHeatmapTickInput | undefined;
-  for (let i = params.ticks.length - 1; i >= 0; i--) {
-    const t = params.ticks[i];
-    if (t && t.driftDetected !== undefined) {
-      latestEvalTick = t;
-      break;
-    }
-  }
-
   const driftStatus: MonitorHeatmap["driftStatus"] =
     allFullBloods.length === 0
       ? undefined
-      : latestEvalTick?.driftDetected === true
+      : latestDriftDetected
         ? "drifted"
-        : recentDriftCount > 0 ||
+        : hadDrift ||
             (overallFullBloodRate !== undefined &&
               overallFullBloodRate < Math.min(95, driftThreshold + 10))
           ? "degrading"

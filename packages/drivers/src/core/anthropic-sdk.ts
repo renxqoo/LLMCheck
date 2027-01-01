@@ -11,7 +11,8 @@ import type {
   DriverExecutionContext,
   ExecutionDriver,
 } from "../types.ts";
-import { readSdkEvents, sdkErrorResponse } from "./sdk-stream.ts";
+import { sdkAuthOptions, withSdkRequest } from "./sdk-request.ts";
+import { readSdkEvents } from "./sdk-stream.ts";
 
 export class AnthropicSdkDriver implements ExecutionDriver {
   readonly id = "anthropic-sdk" as const;
@@ -29,39 +30,21 @@ export class AnthropicSdkDriver implements ExecutionDriver {
     };
   }
 
-  async executePrompt(
-    ctx: DriverExecutionContext,
+  executePrompt(
+    context: DriverExecutionContext,
     req: NormalizedRequest,
   ): Promise<NormalizedResponse> {
-    const authScheme = req.authScheme ?? ctx.authScheme;
-    const baseURL = ctx.proxyBaseUrl.replace(/\/+$/, "");
-    const client =
-      authScheme === "bearer"
-        ? new Anthropic({
-            authToken: ctx.apiKey,
-            apiKey: null,
-            baseURL,
-            maxRetries: 0,
-          })
-        : authScheme === "api-key"
-          ? new Anthropic({
-              apiKey: null,
-              baseURL,
-              defaultHeaders: { "api-key": ctx.apiKey, authorization: null },
-              maxRetries: 0,
-            })
-          : new Anthropic({
-              apiKey: ctx.apiKey,
-              baseURL,
-              maxRetries: 0,
-            });
-    const startedAt = performance.now();
-
-    try {
+    return withSdkRequest(context, req, async (ctx, startedAt) => {
+      const client = new Anthropic({
+        apiKey: ctx.apiKey,
+        baseURL: ctx.proxyBaseUrl.replace(/\/+$/, ""),
+        ...sdkAuthOptions(ctx),
+        maxRetries: 0,
+      });
       const { body } = buildAnthropicMessagesRequest(
         ctx.proxyBaseUrl,
         ctx.apiKey,
-        { ...req, authScheme },
+        req,
       );
       const params =
         body as unknown as Anthropic.Messages.MessageCreateParamsNonStreaming;
@@ -71,7 +54,7 @@ export class AnthropicSdkDriver implements ExecutionDriver {
           { ...params, stream: true },
           options,
         );
-        return await readSdkEvents(events, ctx, startedAt);
+        return readSdkEvents(events, ctx, startedAt);
       }
       const msg = await client.messages.create(params, options);
       return parseAnthropicMessagesJson(
@@ -80,13 +63,6 @@ export class AnthropicSdkDriver implements ExecutionDriver {
         {},
         { totalMs: performance.now() - startedAt },
       );
-    } catch (err) {
-      return sdkErrorResponse(
-        "anthropic-messages",
-        err,
-        performance.now() - startedAt,
-        ctx.signal.aborted,
-      );
-    }
+    });
   }
 }

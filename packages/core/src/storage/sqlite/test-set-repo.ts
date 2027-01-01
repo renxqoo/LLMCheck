@@ -16,20 +16,28 @@ import { runInTransaction } from "./db.ts";
 export class SqliteTestSetRepository implements TestSetRepository {
   constructor(private readonly db: Database) {}
 
+  private identifierExists(value: string): boolean {
+    return Boolean(
+      this.db
+        .query("SELECT 1 FROM test_sets WHERE id = ? OR name = ?")
+        .get(value, value),
+    );
+  }
+
   createTestSet(rawInput: TestSetCreateInput): TestSetRecord {
     const input = TestSetCreateInputSchema.parse(rawInput);
     return runInTransaction(this.db, () => {
-      const existing = this.db
-        .query("SELECT id FROM test_sets WHERE name = ?")
-        .get(input.name);
-      if (existing) {
+      if (this.identifierExists(input.name)) {
         throw new LLMCheckError(
           "TARGET_CONFLICT",
           `TestSet "${input.name}" already exists`,
         );
       }
 
-      const id = `ts_${randomUUID().slice(0, 10)}`;
+      let id: string;
+      do {
+        id = `ts_${randomUUID().slice(0, 10)}`;
+      } while (id === input.name || this.identifierExists(id));
       const now = new Date().toISOString();
       this.db
         .query(
@@ -59,16 +67,11 @@ export class SqliteTestSetRepository implements TestSetRepository {
       }
 
       const nextName = patch.name ?? current.name;
-      if (nextName !== current.name) {
-        const conflict = this.db
-          .query("SELECT id FROM test_sets WHERE name = ? AND id != ?")
-          .get(nextName, current.id);
-        if (conflict) {
-          throw new LLMCheckError(
-            "TARGET_CONFLICT",
-            `TestSet "${nextName}" already exists`,
-          );
-        }
+      if (nextName !== current.name && this.identifierExists(nextName)) {
+        throw new LLMCheckError(
+          "TARGET_CONFLICT",
+          `TestSet "${nextName}" already exists`,
+        );
       }
 
       const nextTitle = patch.title ?? current.title;
@@ -116,8 +119,22 @@ export class SqliteTestSetRepository implements TestSetRepository {
     return row ? this.mapRow(row) : null;
   }
 
+  private resolveRow(idOrName: string): Record<string, unknown> | null {
+    const rows = this.db
+      .query("SELECT * FROM test_sets WHERE id = ? OR name = ?")
+      .all(idOrName, idOrName) as Array<Record<string, unknown>>;
+    if (rows.length > 1) {
+      throw new LLMCheckError(
+        "TARGET_CONFLICT",
+        "Ambiguous TestSet identifier. Use a unique name or ID.",
+      );
+    }
+    return rows[0] ?? null;
+  }
+
   getTestSet(idOrName: string): TestSetRecord | null {
-    return this.getTestSetById(idOrName) ?? this.getTestSetByName(idOrName);
+    const row = this.resolveRow(idOrName);
+    return row ? this.mapRow(row) : null;
   }
 
   listTestSets(filter: ListTestSetsFilter = {}): TestSetRecord[] {
@@ -147,10 +164,15 @@ export class SqliteTestSetRepository implements TestSetRepository {
   }
 
   deleteTestSet(idOrName: string): boolean {
-    const res = this.db
-      .query("DELETE FROM test_sets WHERE id = ? OR name = ?")
-      .run(idOrName, idOrName);
-    return res.changes > 0;
+    return runInTransaction(this.db, () => {
+      const record = this.resolveRow(idOrName);
+      if (!record) return false;
+      return (
+        this.db
+          .query("DELETE FROM test_sets WHERE id = ?")
+          .run(String(record.id)).changes === 1
+      );
+    });
   }
 
   private mapRow(row: Record<string, unknown>): TestSetRecord {

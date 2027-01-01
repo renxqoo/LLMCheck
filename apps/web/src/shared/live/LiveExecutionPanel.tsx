@@ -1,3 +1,4 @@
+import { runOutcomeTone } from "../utils/runStatus.ts";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   formatProtocolLabel,
@@ -33,7 +34,6 @@ export interface LiveExecutionPanelProps {
   onOpenReport?: (runId: string) => void;
   onClear?: () => void;
   onDismissError?: () => void;
-  onLaunch?: () => void;
 }
 
 type PanelTab = "cases" | "feed";
@@ -66,7 +66,6 @@ export function LiveExecutionPanel({
   onOpenReport,
   onClear,
   onDismissError,
-  onLaunch,
 }: LiveExecutionPanelProps) {
   const { locale, t } = useI18n();
   const isRunning =
@@ -171,23 +170,15 @@ export function LiveExecutionPanel({
 
   const headerStatusLabel = isRunning
     ? `${t("执行中", "Running")} · ${formatElapsedDuration(elapsedMs)}`
-    : state.status === "completed"
-      ? `${t("已完成", "Completed")} · ${formatElapsedDuration(elapsedMs)}`
-      : state.status === "cancelled"
-        ? t("已取消", "Cancelled")
-        : state.status === "failed"
-          ? t("异常结束", "Failed")
-          : t("空闲", "Idle");
+    : state.summary
+      ? `${formatStatus(state.summary.status, locale)} · ${formatElapsedDuration(elapsedMs)}`
+      : t("空闲", "Idle");
 
   const headerStatusTone = isRunning
     ? "warn"
-    : state.status === "completed"
-      ? state.failedCount > 0
-        ? "warn"
-        : "ok"
-      : state.status === "failed"
-        ? "err"
-        : "neutral";
+    : state.summary
+      ? runOutcomeTone(state.summary)
+      : "neutral";
 
   if (!hasContent) {
     return (
@@ -221,22 +212,9 @@ export function LiveExecutionPanel({
           icon={<Icons.Activity size={18} />}
           title={t("等待启动审计任务", "Waiting for an audit run")}
           description={t(
-            "可先点击「预览计划」核对用例与预算，或直接启动实时审计在此透明追踪每一步。",
-            "Preview the planned cases and budget first, or launch now to monitor every probe live.",
+            "启动后可在此查看用例进度、抓包与预算。",
+            "Launch an audit to track cases, captures and spend.",
           )}
-          action={
-            onLaunch ? (
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={onLaunch}
-                disabled={isRunning}
-              >
-                <span>{t("启动实时审计", "Launch Live Audit")}</span>
-                <Icons.ArrowRight size={14} />
-              </button>
-            ) : undefined
-          }
         />
       </section>
     );

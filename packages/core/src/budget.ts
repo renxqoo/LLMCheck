@@ -22,7 +22,7 @@ function nonNeg(v: number | undefined): number {
 function measure(model: string, usage: UsageMetrics, protocol?: ProtocolId) {
   return {
     inputTokens: nonNeg(effectiveInputTokens(usage, protocol)),
-    outputTokens: nonNeg(effectiveOutputTokens(usage)),
+    outputTokens: nonNeg(effectiveOutputTokens(usage, protocol)),
     estimatedCostUsd: nonNeg(
       usage.estimatedCostUsd ?? estimateCostUsd(model, usage, protocol),
     ),
@@ -46,29 +46,33 @@ export class BudgetGuard {
   // are incremental, while SDK terminal results and wire totals overlap.
   beginAttempt(model: string, protocol: ProtocolId) {
     const paid = { inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 };
-    const add = (m: ReturnType<typeof measure>) => {
-      paid.inputTokens += m.inputTokens;
-      paid.outputTokens += m.outputTokens;
-      paid.estimatedCostUsd += m.estimatedCostUsd;
-      this.apply(m);
+    const steps = { ...paid };
+    const reconcile = (observed: typeof paid) => {
+      const delta = {
+        inputTokens: nonNeg(observed.inputTokens - paid.inputTokens),
+        outputTokens: nonNeg(observed.outputTokens - paid.outputTokens),
+        estimatedCostUsd: nonNeg(
+          observed.estimatedCostUsd - paid.estimatedCostUsd,
+        ),
+      };
+      if (!delta.inputTokens && !delta.outputTokens && !delta.estimatedCostUsd)
+        return;
+      paid.inputTokens += delta.inputTokens;
+      paid.outputTokens += delta.outputTokens;
+      paid.estimatedCostUsd += delta.estimatedCostUsd;
+      this.apply(delta);
     };
     return {
-      record: (name: string, usage: UsageMetrics) =>
-        add(measure(name, usage, protocol)),
+      record: (name: string, usage: UsageMetrics) => {
+        // The proxy may already have billed this step before the SDK reports it.
+        const m = measure(name, usage, protocol);
+        steps.inputTokens += m.inputTokens;
+        steps.outputTokens += m.outputTokens;
+        steps.estimatedCostUsd += m.estimatedCostUsd;
+        reconcile(steps);
+      },
       reconcile: (usage?: UsageMetrics) => {
-        if (!usage) return;
-        const m = measure(model, usage, protocol);
-        const delta = {
-          inputTokens: nonNeg(m.inputTokens - paid.inputTokens),
-          outputTokens: nonNeg(m.outputTokens - paid.outputTokens),
-          estimatedCostUsd: nonNeg(m.estimatedCostUsd - paid.estimatedCostUsd),
-        };
-        if (
-          delta.inputTokens ||
-          delta.outputTokens ||
-          delta.estimatedCostUsd > 1e-9
-        )
-          add(delta);
+        if (usage) reconcile(measure(model, usage, protocol));
       },
     };
   }
@@ -85,9 +89,9 @@ export class BudgetGuard {
     if (m) {
       this.inputTokens += m.inputTokens;
       this.outputTokens += m.outputTokens;
+      // Catalog rates have up to four decimals per million tokens.
       this.estimatedCostUsd =
-        Math.round((this.estimatedCostUsd + m.estimatedCostUsd) * 1_000_000) /
-        1_000_000;
+        Math.round((this.estimatedCostUsd + m.estimatedCostUsd) * 1e10) / 1e10;
     }
 
     const totalTokens = this.inputTokens + this.outputTokens;

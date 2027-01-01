@@ -1,10 +1,11 @@
 import { Hono } from "hono";
-import { streamSSE } from "hono/streaming";
+import { eventStream } from "./event-stream.ts";
+import { z } from "zod";
 import { exportRunReport, type RelayAuditEngine } from "@llmcheck/core";
 import {
   LLMCheckError,
   ReportExportFormatSchema,
-  RunPlanInputSchema,
+  RunRequestSchema,
   RunStatusSchema,
 } from "@llmcheck/spec";
 import { parseJsonObject } from "../middleware/json-body.ts";
@@ -13,8 +14,6 @@ export interface RunRoutesDeps {
   readonly engine: RelayAuditEngine;
   readonly allowRemoteEnvRefs: boolean;
 }
-
-const SSE_KEEPALIVE_MS = 15_000;
 
 export function parseNonNegativeSeq(
   raw: string | undefined,
@@ -35,18 +34,16 @@ export function createRunRoutes(deps: RunRoutesDeps): Hono {
   // Dry-run Plan
   routes.post("/runs/plan", async (c) => {
     const rawBody = await parseJsonObject(c);
-    const explicitKeys = new Set(Object.keys(rawBody));
-    const body = RunPlanInputSchema.parse(rawBody);
-    const plan = await engine.plan(body, { explicitKeys });
+    const body = RunRequestSchema.parse(rawBody);
+    const plan = await engine.plan(body);
     return c.json({ plan });
   });
 
   // Launch Async Audit Run (202 Accepted) with Idempotency-Key pass-through
   routes.post("/runs", async (c) => {
     const rawBody = await parseJsonObject(c);
-    const explicitKeys = new Set(Object.keys(rawBody));
     const idemHeader = c.req.header("idempotency-key");
-    const parsed = RunPlanInputSchema.parse({
+    const parsed = RunRequestSchema.parse({
       ...rawBody,
       ...(idemHeader && !rawBody.idempotencyKey
         ? { idempotencyKey: idemHeader }
@@ -54,7 +51,6 @@ export function createRunRoutes(deps: RunRoutesDeps): Hono {
     });
     const handle = await engine.startRun(parsed, {
       allowEnvRefs: allowRemoteEnvRefs,
-      explicitKeys,
     });
     const detail = engine.getRun(handle.runId);
     const status = detail?.status ?? "running";
@@ -94,6 +90,21 @@ export function createRunRoutes(deps: RunRoutesDeps): Hono {
     return c.json({ run: summary });
   });
 
+  routes.post("/runs/:id/rerun", async (c) => {
+    const { failedOnly } = z
+      .strictObject({ failedOnly: z.boolean() })
+      .parse(await parseJsonObject(c));
+    const { runId } = await engine.rerun(
+      c.req.param("id"),
+      failedOnly,
+      allowRemoteEnvRefs,
+    );
+    return c.json(
+      { runId, status: engine.getRun(runId)?.status ?? "running" },
+      202,
+    );
+  });
+
   // Live SSE Event Stream with Last-Event-ID resumption & clean disconnect teardown
   routes.get("/runs/:id/events", (c) => {
     const runId = c.req.param("id");
@@ -102,76 +113,27 @@ export function createRunRoutes(deps: RunRoutesDeps): Hono {
       parseNonNegativeSeq(c.req.query("after")) ??
       0;
     const active = engine.getActiveRun(runId);
-    const reqSignal = c.req.raw.signal;
-
-    return streamSSE(c, async (stream) => {
-      const disconnectAc = new AbortController();
-      const onDisconnect = () => disconnectAc.abort();
-      stream.onAbort(onDisconnect);
-      if (reqSignal.aborted) {
-        disconnectAc.abort();
-      } else {
-        reqSignal.addEventListener("abort", onDisconnect, { once: true });
+    return eventStream(c, async (stream, signal) => {
+      if (!active && !engine.getRun(runId)) {
+        await stream.writeSSE({
+          event: "error",
+          data: JSON.stringify({
+            code: "RUN_NOT_FOUND",
+            message: `Run ${runId} not found`,
+          }),
+        });
+        return;
       }
-
-      const isAborted = () =>
-        disconnectAc.signal.aborted || reqSignal.aborted || stream.closed;
-
-      try {
-        if (isAborted()) return;
-
-        if (!active) {
-          const detail = engine.getRun(runId);
-          if (!detail) {
-            if (isAborted()) return;
-            await stream.writeSSE({
-              event: "error",
-              data: JSON.stringify({
-                code: "RUN_NOT_FOUND",
-                message: `Run ${runId} not found`,
-              }),
-            });
-            return;
-          }
-          const persistedEvents = engine.getRunEvents(runId, lastEventId);
-          for (const ev of persistedEvents) {
-            if (isAborted()) break;
-            await stream.writeSSE({
-              id: String(ev.seq),
-              event: ev.type,
-              data: JSON.stringify(ev),
-            });
-          }
-          return;
-        }
-
-        const keepalive = setInterval(() => {
-          if (isAborted()) {
-            clearInterval(keepalive);
-            return;
-          }
-          void stream
-            .write(": keepalive\n\n")
-            .catch(() => disconnectAc.abort());
-        }, SSE_KEEPALIVE_MS);
-
-        try {
-          for await (const ev of active.subscribeFrom(
-            lastEventId,
-            disconnectAc.signal,
-          )) {
-            if (isAborted()) break;
-            await stream.writeSSE({
-              id: String(ev.seq),
-              event: ev.type,
-              data: JSON.stringify(ev),
-            });
-          }
-        } finally {
-          clearInterval(keepalive);
-        }
-      } finally {
-        reqSignal.removeEventListener("abort", onDisconnect);
+      const events = active
+        ? active.subscribeFrom(lastEventId, signal)
+        : engine.getRunEvents(runId, lastEventId);
+      for await (const ev of events) {
+        if (signal.aborted) break;
+        await stream.writeSSE({
+          id: String(ev.seq),
+          event: ev.type,
+          data: JSON.stringify(ev),
+        });
       }
     });
   });

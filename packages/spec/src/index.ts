@@ -1,3 +1,4 @@
+export * from "./concurrency.ts";
 export * from "./protocols.ts";
 export * from "./diagnostics.ts";
 export * from "./target.ts";
@@ -11,3 +12,4 @@ export * from "./scenarios.ts";
 export * from "./monitor.ts";
 export * from "./errors.ts";
 export * from "./acceptance.ts";
+export * from "./sse.ts";

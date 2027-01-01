@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 
 export interface MigrationResult {
   readonly previousVersion: number;
@@ -271,11 +271,13 @@ function applyV4TestSetsSchema(db: Database): void {
   ]);
 }
 
-/**
- * Versioned idempotent SQLite schema migration driven by PRAGMA user_version.
- * Existing databases at user_version = 0 upgrade cleanly to SCHEMA_VERSION = 4;
- * subsequent startups at user_version >= 4 skip all DDL & PRAGMA table_info scans.
- */
+function applyV5MonitorConcurrency(db: Database): void {
+  ensureColumns(db, "monitors", [["concurrency", "INTEGER"]]);
+  // Preserve the execution limit of schedules created before this setting existed.
+  db.exec("UPDATE monitors SET concurrency = 2 WHERE concurrency IS NULL");
+}
+
+/** Apply pending migrations once under the same write transaction. */
 export function migrateSqliteDatabase(db: Database): MigrationResult {
   const previousVersion = getSchemaVersion(db);
   if (previousVersion >= SCHEMA_VERSION) {
@@ -301,6 +303,9 @@ export function migrateSqliteDatabase(db: Database): MigrationResult {
     }
     if (version < 4) {
       applyV4TestSetsSchema(db);
+    }
+    if (version < 5) {
+      applyV5MonitorConcurrency(db);
     }
 
     db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);

@@ -9,6 +9,7 @@ import type { ChannelConnection, ProtocolId } from "@llmcheck/spec";
 import { api } from "../../api/index.ts";
 import { useI18n } from "../i18n/index.tsx";
 import { toErrorMessage } from "../utils/errors.ts";
+import { toggleItem, toggleModelGroup } from "../utils/collections.ts";
 import { Icons } from "./Icons.tsx";
 
 export interface DiscoveryEndpointInput {
@@ -43,35 +44,6 @@ export function isAutoDiscoverableUrl(rawUrl: string): boolean {
   }
 }
 
-export function parseCsvModels(modelsText: string): string[] {
-  return [
-    ...new Set(
-      modelsText
-        .split(/[,，\n]+/)
-        .map((s) => s.trim())
-        .filter(Boolean),
-    ),
-  ];
-}
-
-export function toggleCsvModel(modelsText: string, modelId: string): string {
-  const current = parseCsvModels(modelsText);
-  const exists = current.includes(modelId);
-  const next = exists
-    ? current.filter((m) => m !== modelId)
-    : [...current, modelId];
-  return next.join(", ");
-}
-
-export function buildDiscoveryEndpointKey(
-  connection: ChannelConnection,
-): string {
-  if ("targetName" in connection) {
-    return `target:${connection.targetName}`;
-  }
-  return `direct:${connection.baseUrl}|${connection.apiKey.length}:${connection.apiKey.slice(0, 4)}:${connection.apiKey.slice(-4)}`;
-}
-
 export type ModelFamilyBucket =
   "Claude" | "GPT / OpenAI" | "Gemini" | "DeepSeek" | "Qwen" | "Other";
 
@@ -93,28 +65,27 @@ export function classifyModelFamily(modelId: string): ModelFamilyBucket {
   return "Other";
 }
 
-// Lightweight session cache keyed strictly by endpoint (protocol-agnostic) so
-// switching protocols or tabs never triggers redundant catalog fetches.
-const discoveryCache = new Map<string, string[]>();
-
-export function clearModelDiscoveryCache(): void {
-  discoveryCache.clear();
+const MODEL_FAMILY_IDS: Record<ModelFamilyBucket, string> = {
+  Claude: "anthropic-claude",
+  "GPT / OpenAI": "openai-gpt",
+  Gemini: "google-gemini",
+  DeepSeek: "deepseek",
+  Qwen: "alibaba-qwen",
+  Other: "custom",
+};
+export function defaultModelFamily(model: string) {
+  return MODEL_FAMILY_IDS[classifyModelFamily(model)];
 }
 
-export interface ModelDiscoveryPickerProps {
-  targetName?: string;
-  baseUrl?: string;
-  apiKey?: string;
-  protocol: ProtocolId;
-  mode: "single" | "multi";
+interface ModelSelection {
   selectedModels: readonly string[];
-  onSelectSingle?: (modelId: string) => void;
-  onToggleMulti?: (modelId: string) => void;
-  onSelectMany?: (models: string[]) => void;
-  onClearSelection?: () => void;
-  autoDiscover?: boolean;
-  compact?: boolean;
-  defaultExpanded?: boolean;
+  onChange: (models: string[]) => void;
+  disabled?: boolean;
+}
+
+export interface ModelDiscoveryPickerProps
+  extends DiscoveryEndpointInput, ModelSelection {
+  protocol: ProtocolId;
 }
 
 export function ModelDiscoveryPicker({
@@ -122,65 +93,24 @@ export function ModelDiscoveryPicker({
   baseUrl,
   apiKey,
   protocol,
-  mode,
-  selectedModels,
-  onSelectSingle,
-  onToggleMulti,
-  onSelectMany,
-  onClearSelection,
-  autoDiscover = true,
-  compact = false,
-  defaultExpanded = false,
+  ...selection
 }: ModelDiscoveryPickerProps) {
   const { t } = useI18n();
   const [models, setModels] = useState<string[]>([]);
-  const [query, setQuery] = useState("");
-  const [familyFilter, setFamilyFilter] = useState<ModelFamilyBucket | "all">(
-    "all",
-  );
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [fetchedKey, setFetchedKey] = useState<string | null>(null);
-  const [expanded, setExpanded] = useState(defaultExpanded);
+  const [fetched, setFetched] = useState(false);
+  const [expanded, setExpanded] = useState(false);
 
   const abortRef = useRef<AbortController | null>(null);
-  const lastAttemptedKeyRef = useRef<string | null>(null);
-  const protocolRef = useRef<ProtocolId>(protocol);
-  protocolRef.current = protocol;
-
   const connection = useMemo(
     () => buildDiscoveryConnection({ targetName, baseUrl, apiKey }),
     [targetName, baseUrl, apiKey],
   );
 
-  const endpointKey = useMemo(
-    () => (connection ? buildDiscoveryEndpointKey(connection) : null),
-    [connection],
-  );
-
-  const canAutoDiscover = useMemo(() => {
-    if (!autoDiscover || !connection) return false;
-    if ("targetName" in connection) return true;
-    return (
-      isAutoDiscoverableUrl(connection.baseUrl) &&
-      connection.apiKey.trim().length >= 6
-    );
-  }, [autoDiscover, connection]);
-
   const fetchModels = useCallback(
     async (forceRefresh: boolean) => {
-      if (!connection || !endpointKey) return;
-      lastAttemptedKeyRef.current = endpointKey;
-      if (!forceRefresh) {
-        const cached = discoveryCache.get(endpointKey);
-        if (cached) {
-          setModels(cached);
-          setFetchedKey(endpointKey);
-          setError(null);
-          return;
-        }
-      }
-
+      if (!connection) return;
       abortRef.current?.abort();
       const ac = new AbortController();
       abortRef.current = ac;
@@ -188,16 +118,13 @@ export function ModelDiscoveryPicker({
       setError(null);
 
       try {
-        const res = await api.discover(
-          connection,
-          protocolRef.current,
-          ac.signal,
-        );
+        const res = await api.discover(connection, protocol, ac.signal);
         if (ac.signal.aborted) return;
-        const unique = [...new Set(res.models.filter(Boolean))];
-        discoveryCache.set(endpointKey, unique);
+        const unique = [
+          ...new Set(res.models.map((m) => m.trim()).filter(Boolean)),
+        ];
         setModels(unique);
-        setFetchedKey(endpointKey);
+        setFetched(true);
         if (forceRefresh) {
           setExpanded(true);
         }
@@ -206,7 +133,7 @@ export function ModelDiscoveryPicker({
         if (!forceRefresh) {
           setModels([]);
         }
-        setFetchedKey(endpointKey);
+        setFetched(true);
         setError(toErrorMessage(err));
       } finally {
         if (abortRef.current === ac) {
@@ -215,56 +142,125 @@ export function ModelDiscoveryPicker({
         }
       }
     },
-    [connection, endpointKey],
+    [connection, protocol],
   );
 
   useEffect(() => {
-    return () => {
-      abortRef.current?.abort();
-    };
-  }, []);
-
-  useEffect(() => {
-    if (!endpointKey) {
-      abortRef.current?.abort();
-      lastAttemptedKeyRef.current = null;
-      setModels([]);
-      setFetchedKey(null);
-      setError(null);
-      setLoading(false);
-      return;
-    }
-
-    const cached = discoveryCache.get(endpointKey);
-    if (cached) {
-      lastAttemptedKeyRef.current = endpointKey;
-      setModels(cached);
-      setFetchedKey(endpointKey);
-      setError(null);
-      return;
-    }
-
-    if (lastAttemptedKeyRef.current === endpointKey) {
-      return;
-    }
-
-    if (!canAutoDiscover) {
-      setModels([]);
-      setFetchedKey(null);
-      setError(null);
-      return;
-    }
-
-    const delayMs = targetName?.trim() ? 150 : 650;
-    const timer = window.setTimeout(() => {
-      void fetchModels(false);
-    }, delayMs);
-
+    setModels([]);
+    setFetched(false);
+    setLoading(false);
+    setExpanded(false);
+    setError(null);
+    // Direct credentials may still be in the middle of an edit.
+    const timer =
+      connection && "targetName" in connection
+        ? window.setTimeout(() => {
+            if (!abortRef.current) void fetchModels(false);
+          }, 150)
+        : undefined;
     return () => {
       window.clearTimeout(timer);
+      abortRef.current?.abort();
+      abortRef.current = null;
     };
-  }, [canAutoDiscover, endpointKey, fetchModels, targetName]);
+  }, [connection, fetchModels]);
 
+  return (
+    <ModelCatalog
+      {...selection}
+      models={models}
+      expanded={expanded}
+      onExpand={setExpanded}
+      loading={loading}
+      placeholder={
+        !connection
+          ? t(
+              "选择已保存渠道或填写临时渠道信息。",
+              "Choose a saved channel or enter connection details.",
+            )
+          : undefined
+      }
+      actions={
+        <button
+          type="button"
+          className="btn btn-secondary btn-sm"
+          disabled={selection.disabled || !connection || loading}
+          title={t("刷新可用模型列表", "Refresh available models")}
+          onClick={() => void fetchModels(true)}
+        >
+          <Icons.Refresh size={12} />
+          <span>
+            {loading
+              ? t("获取中…", "Fetching…")
+              : models.length > 0
+                ? t("刷新", "Refresh")
+                : t("拉取模型", "Discover")}
+          </span>
+        </button>
+      }
+      feedback={
+        <>
+          {error && (
+            <div className="model-discovery-error">
+              <span>
+                {t(
+                  `未能拉取模型列表（仍可手动输入模型 ID）：${error}`,
+                  `Could not fetch model list (manual input still works): ${error}`,
+                )}
+              </span>
+            </div>
+          )}
+
+          {!error && fetched && models.length === 0 && !loading && (
+            <div className="muted text-xs mt-xs">
+              {t(
+                "上游接口返回空模型列表，请直接手动输入模型 ID。",
+                "Endpoint returned an empty model list; enter a model ID manually.",
+              )}
+            </div>
+          )}
+        </>
+      }
+    />
+  );
+}
+
+interface ModelCatalogProps extends ModelSelection {
+  models: readonly string[];
+  expanded: boolean;
+  onExpand: (value: boolean) => void;
+  loading?: boolean;
+  placeholder?: string;
+  actions?: React.ReactNode;
+  feedback?: React.ReactNode;
+  availability?: { counts: ReadonlyMap<string, number>; channels: number };
+}
+
+export function ModelCatalog({
+  models,
+  selectedModels,
+  onChange,
+  expanded,
+  onExpand,
+  disabled = false,
+  loading,
+  placeholder,
+  actions,
+  feedback,
+  availability,
+}: ModelCatalogProps) {
+  const { t } = useI18n();
+  const [query, setQuery] = useState("");
+  const [familyFilter, setFamilyFilter] = useState<ModelFamilyBucket | "all">(
+    "all",
+  );
+  const [showAll, setShowAll] = useState(false);
+  useEffect(() => {
+    if (!models.length) {
+      setQuery("");
+      setFamilyFilter("all");
+    }
+  }, [models.length]);
   const familyCounts = useMemo(() => {
     const counts = new Map<ModelFamilyBucket, number>();
     for (const m of models) {
@@ -286,21 +282,34 @@ export function ModelDiscoveryPicker({
     return order.filter((f) => (familyCounts.get(f) ?? 0) > 0);
   }, [familyCounts]);
 
+  const activeFamily =
+    familyFilter !== "all" && familyCounts.has(familyFilter)
+      ? familyFilter
+      : "all";
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     return models.filter((m) => {
-      if (familyFilter !== "all" && classifyModelFamily(m) !== familyFilter) {
+      if (activeFamily !== "all" && classifyModelFamily(m) !== activeFamily) {
         return false;
       }
       if (!q) return true;
       return m.toLowerCase().includes(q);
     });
-  }, [models, query, familyFilter]);
+  }, [models, query, activeFamily]);
 
   const selectedSet = useMemo(() => new Set(selectedModels), [selectedModels]);
 
+  const allSelected =
+    filtered.length > 0 && filtered.every((model) => selectedSet.has(model));
+  const shared = availability
+    ? filtered.filter(
+        (m) => availability.counts.get(m) === availability.channels,
+      )
+    : [];
+  const toggle = (model: string) => onChange(toggleItem(selectedModels, model));
+
   return (
-    <div className={`model-discovery-box${compact ? " compact" : ""}`}>
+    <div className="model-discovery-box">
       <div className="model-discovery-head">
         <div className="row row-wrap gap-xs flex-1">
           <span className="model-discovery-label">
@@ -308,19 +317,19 @@ export function ModelDiscoveryPicker({
           </span>
           {loading ? (
             <span className="pill">{t("拉取中…", "Discovering…")}</span>
-          ) : endpointKey && fetchedKey === endpointKey && models.length > 0 ? (
+          ) : models.length ? (
             <button
               type="button"
               className="model-picker-trigger"
               aria-expanded={expanded}
-              onClick={() => setExpanded((prev) => !prev)}
+              onClick={() => onExpand(!expanded)}
             >
               <span>
                 {expanded
                   ? t(`收起列表 (${models.length})`, `Hide (${models.length})`)
                   : t(
-                      `从 ${models.length} 个可用模型中挑选`,
-                      `Browse ${models.length} models`,
+                      `从 ${models.length} 个模型中多选`,
+                      `Select from ${models.length} models`,
                     )}
               </span>
               <Icons.ChevronDown
@@ -328,91 +337,66 @@ export function ModelDiscoveryPicker({
                 className={expanded ? "rotate-180" : undefined}
               />
             </button>
-          ) : !connection ? (
-            <span className="muted text-xs">
-              {t(
-                "选择目标或填入 Key 后自动拉取",
-                "Auto-discovers once target or credentials are set",
-              )}
-            </span>
-          ) : null}
-        </div>
-        <button
-          type="button"
-          className="btn btn-secondary btn-sm"
-          disabled={!connection || loading}
-          title={t("刷新可用模型列表", "Refresh available models")}
-          onClick={() => void fetchModels(true)}
-        >
-          <Icons.Refresh size={12} />
-          <span>
-            {loading
-              ? t("获取中…", "Fetching…")
-              : models.length > 0
-                ? t("刷新", "Refresh")
-                : t("拉取模型", "Discover")}
-          </span>
-        </button>
-      </div>
-
-      {mode === "multi" && selectedModels.length > 0 && (
-        <div className="model-selected-tags">
-          {selectedModels.slice(0, 8).map((m) => (
-            <span key={m} className="model-tag-chip mono">
-              <span>{m}</span>
-              {onToggleMulti && (
-                <button
-                  type="button"
-                  className="model-tag-remove"
-                  aria-label={t(`移除 ${m}`, `Remove ${m}`)}
-                  onClick={() => onToggleMulti(m)}
-                >
-                  <Icons.X size={11} />
-                </button>
-              )}
-            </span>
-          ))}
-          {selectedModels.length > 8 && (
-            <span className="pill text-xs">
-              +{selectedModels.length - 8} {t("个", "more")}
-            </span>
+          ) : (
+            placeholder && <span className="muted text-xs">{placeholder}</span>
           )}
-          {onClearSelection && selectedModels.length > 1 && (
+        </div>
+        {actions}
+      </div>
+      {selectedModels.length > 0 && (
+        <>
+          <div className="row-between gap-xs mt-xs">
+            <span className="text-xs muted" aria-live="polite">
+              {t(
+                `已选 ${selectedModels.length} 个模型`,
+                `${selectedModels.length} selected`,
+              )}
+            </span>
             <button
               type="button"
               className="btn-link-muted"
-              onClick={onClearSelection}
+              disabled={disabled}
+              onClick={() => onChange([])}
             >
               {t("清空", "Clear")}
             </button>
-          )}
-        </div>
-      )}
-
-      {error && (
-        <div className="model-discovery-error">
-          <span>
-            {t(
-              `未能自动拉取模型列表（仍可手动输入模型 ID）：${error}`,
-              `Could not fetch model list (manual input still works): ${error}`,
+          </div>
+          <div className="model-selected-tags">
+            {(showAll ? selectedModels : selectedModels.slice(0, 8)).map(
+              (m) => (
+                <span key={m} className="model-tag-chip mono">
+                  <span title={m}>{m}</span>
+                  <button
+                    type="button"
+                    className="model-tag-remove"
+                    aria-label={t(`移除 ${m}`, `Remove ${m}`)}
+                    disabled={disabled}
+                    onClick={() => toggle(m)}
+                  >
+                    <Icons.X size={11} />
+                  </button>
+                </span>
+              ),
             )}
-          </span>
-        </div>
-      )}
-
-      {!error &&
-        endpointKey &&
-        fetchedKey === endpointKey &&
-        models.length === 0 &&
-        !loading && (
-          <div className="muted text-xs mt-xs">
-            {t(
-              "上游接口返回空模型列表，请直接手动输入模型 ID。",
-              "Endpoint returned an empty model list; enter a model ID manually.",
+            {selectedModels.length > 8 && (
+              <button
+                type="button"
+                className="btn-link-muted"
+                aria-expanded={showAll}
+                onClick={() => setShowAll(!showAll)}
+              >
+                {showAll
+                  ? t("收起", "Show less")
+                  : t(
+                      `另有 ${selectedModels.length - 8} 个`,
+                      `+${selectedModels.length - 8} more`,
+                    )}
+              </button>
             )}
           </div>
-        )}
-
+        </>
+      )}
+      {feedback}
       {expanded && models.length > 0 && (
         <div className="model-discovery-drawer">
           <div className="model-discovery-controls">
@@ -420,6 +404,9 @@ export function ModelDiscoveryPicker({
               <input
                 type="search"
                 value={query}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") e.preventDefault();
+                }}
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder={t(
                   `搜索 ${models.length} 个可用模型…`,
@@ -431,16 +418,34 @@ export function ModelDiscoveryPicker({
                 <Icons.Search size={14} />
               </span>
             </div>
-            {mode === "multi" && onSelectMany && (
+            <button
+              type="button"
+              className="chip"
+              disabled={disabled || !filtered.length}
+              onClick={() =>
+                onChange(toggleModelGroup(selectedModels, filtered))
+              }
+            >
+              {allSelected
+                ? t(
+                    `取消全选 (${filtered.length})`,
+                    `Deselect all (${filtered.length})`,
+                  )
+                : t(
+                    `全选 (${filtered.length})`,
+                    `Select all (${filtered.length})`,
+                  )}
+            </button>
+            {availability && availability.channels > 1 && (
               <button
                 type="button"
                 className="chip"
-                disabled={filtered.length === 0}
-                onClick={() => onSelectMany(filtered.slice(0, 20))}
+                disabled={disabled || !shared.length}
+                onClick={() => onChange(shared)}
               >
                 {t(
-                  `全选 (${Math.min(filtered.length, 20)})`,
-                  `All (${Math.min(filtered.length, 20)})`,
+                  `只选共有 (${shared.length})`,
+                  `Shared only (${shared.length})`,
                 )}
               </button>
             )}
@@ -450,7 +455,7 @@ export function ModelDiscoveryPicker({
             <div className="chip-group model-family-bar">
               <button
                 type="button"
-                className={`chip ${familyFilter === "all" ? "selected" : ""}`}
+                className={`chip ${activeFamily === "all" ? "selected" : ""}`}
                 onClick={() => setFamilyFilter("all")}
               >
                 <span>{t("全部", "All")}</span>
@@ -460,7 +465,7 @@ export function ModelDiscoveryPicker({
                 <button
                   key={family}
                   type="button"
-                  className={`chip ${familyFilter === family ? "selected" : ""}`}
+                  className={`chip ${activeFamily === family ? "selected" : ""}`}
                   onClick={() => setFamilyFilter(family)}
                 >
                   <span>
@@ -480,29 +485,6 @@ export function ModelDiscoveryPicker({
                   `No models matching "${query.trim()}"`,
                 )}
               </div>
-            ) : mode === "single" ? (
-              filtered.map((m) => {
-                const active = selectedSet.has(m);
-                return (
-                  <button
-                    key={m}
-                    type="button"
-                    className={`model-list-item model-list-btn${active ? " active" : ""}`}
-                    aria-pressed={active}
-                    onClick={() => {
-                      onSelectSingle?.(m);
-                      setExpanded(false);
-                    }}
-                  >
-                    <span>{m}</span>
-                    {active && (
-                      <small className="model-picked-tag">
-                        {t("已选", "Selected")}
-                      </small>
-                    )}
-                  </button>
-                );
-              })
             ) : (
               filtered.map((m) => {
                 const checked = selectedSet.has(m);
@@ -511,9 +493,15 @@ export function ModelDiscoveryPicker({
                     <input
                       type="checkbox"
                       checked={checked}
-                      onChange={() => onToggleMulti?.(m)}
+                      disabled={disabled}
+                      onChange={() => toggle(m)}
                     />
                     <span>{m}</span>
+                    {availability && (
+                      <small>
+                        {availability.counts.get(m)}/{availability.channels}
+                      </small>
+                    )}
                   </label>
                 );
               })

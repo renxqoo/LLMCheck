@@ -16,6 +16,7 @@ import {
 } from "@llmcheck/protocols";
 import {
   LLMCheckError,
+  MAX_CONCURRENCY,
   type BaselineRecord,
   type BlindTestAnalysis,
   type BlindTestPacket,
@@ -24,6 +25,7 @@ import {
   type CaseSpecCatalogEntry,
   type CaseTrajectoryArtifact,
   type DetectorBankStatus,
+  type DetectorCheckRequest,
   type DetectorEnrollInput,
   type DetectorSyncInput,
   type LocalShellCommandInput,
@@ -39,7 +41,7 @@ import {
   type RunDetail,
   type RunDiffReport,
   type RunEvent,
-  type RunPlanInput,
+  type RunRequest,
   type RunStatus,
   type RunSummary,
   type SequenceAnalyzeInput,
@@ -49,6 +51,7 @@ import {
   type StandardRubric,
   type TargetCreateInput,
   type TargetSummary,
+  type TargetUpdateInput,
   type TestSetCreateInput,
   type TestSetImportInput,
   type TestSetRecord,
@@ -64,10 +67,7 @@ import type {
   CalibrationJobStreamEvent,
 } from "./services/calibration-job-manager.ts";
 import { ConnectionResolver } from "./services/connection-resolver.ts";
-import {
-  type DetectorCheckParams,
-  DetectorService,
-} from "./services/detector-service.ts";
+import { DetectorService } from "./services/detector-service.ts";
 import { MonitorService } from "./services/monitor-service.ts";
 import { ProxySessionManager } from "./services/proxy-session.ts";
 import {
@@ -97,6 +97,7 @@ export interface EngineRuntimeInfo {
   readonly sandboxesDir: string;
   readonly targetCount: number;
   readonly testSetCount: number;
+  readonly maxConcurrentRuns: number;
   readonly fingerprintProfileCount: number;
   readonly customSandboxEnabled: boolean;
 }
@@ -154,6 +155,9 @@ export class RelayAuditEngine {
   private disposePromise: Promise<void> | null = null;
 
   constructor(options: RelayAuditEngineOptions = {}) {
+    const maxConcurrentRuns = options.maxConcurrentRuns ?? MAX_CONCURRENCY;
+    if(!Number.isSafeInteger(maxConcurrentRuns) || maxConcurrentRuns < 1)
+      throw new RangeError("maxConcurrentRuns must be a positive integer");
     this.store = options.store ?? new SqliteStore(options.storeOptions);
     setDefaultTokenizersDir(join(this.store.dataDir, "tokenizers"));
     const uid =
@@ -170,7 +174,6 @@ export class RelayAuditEngine {
       this.store.listFingerprintProfiles(),
     );
 
-    const maxConcurrentRuns = options.maxConcurrentRuns ?? 4;
     const blockPrivateNetwork = options.blockPrivateNetwork ?? false;
     const allowEnvRefs = options.allowEnvRefs ?? true;
     const allowStoredEnvRefs = options.allowStoredEnvRefs ?? true;
@@ -226,8 +229,9 @@ export class RelayAuditEngine {
 
     this.monitorService = new MonitorService({
       store: this.store,
+      testSetService: this.testSetService,
       connectionResolver,
-      startRun: (input, opts) => this.startRun(input, opts),
+      startRun: (input) => this.startRun(input),
       blockPrivateNetwork,
       onMonitorChange: () => this.notifyMonitorChange(),
     });
@@ -256,6 +260,7 @@ export class RelayAuditEngine {
       sandboxesDir: this.sandboxesDir,
       targetCount: this.store.listTargets().length,
       testSetCount: this.store.listTestSets().length,
+      maxConcurrentRuns: this.proxySession.maxConcurrentRuns,
       fingerprintProfileCount: this.fingerprintRegistry.list().length,
       customSandboxEnabled: this.customSandboxEnabled,
     };
@@ -324,6 +329,14 @@ export class RelayAuditEngine {
     opts?: { allowEnvRefs?: boolean },
   ): TargetSummary {
     return this.targetService.upsertTarget(input, opts);
+  }
+
+  updateTarget(
+    id: string,
+    patch: TargetUpdateInput,
+    opts?: { allowEnvRefs?: boolean },
+  ): TargetSummary {
+    return this.targetService.updateTarget(id, patch, opts);
   }
 
   listTargets(): TargetSummary[] {
@@ -452,7 +465,7 @@ export class RelayAuditEngine {
   }
 
   runDetectorCheck(
-    params: DetectorCheckParams,
+    params: DetectorCheckRequest,
     opts?: { allowEnvRefs?: boolean; signal?: AbortSignal },
   ): Promise<SequenceDetectorAnalysis> {
     return this.detectorService.runDetectorCheck(params, opts);
@@ -474,22 +487,27 @@ export class RelayAuditEngine {
 
   // -------------------- PLAN, RUNS, WIRES & ARTIFACTS --------------------
 
-  plan(
-    rawInput: RunPlanInput,
-    opts?: { explicitKeys?: ReadonlySet<string> },
-  ): Promise<PlannedRun> {
-    return this.runOrchestrator.plan(rawInput, opts);
+  plan(rawInput: RunRequest): Promise<PlannedRun> {
+    return this.runOrchestrator.plan(rawInput);
   }
 
   startRun(
-    rawInput: RunPlanInput,
-    opts?: { allowEnvRefs?: boolean; explicitKeys?: ReadonlySet<string> },
+    rawInput: RunRequest,
+    opts?: { allowEnvRefs?: boolean },
   ): Promise<RunHandle> {
     return this.runOrchestrator.startRun(rawInput, opts);
   }
 
   getActiveRun(runId: string): RunHandle | undefined {
     return this.runOrchestrator.getActiveRun(runId);
+  }
+
+  rerun(
+    runId: string,
+    failedOnly: boolean,
+    allowEnvRefs = false,
+  ): Promise<RunHandle> {
+    return this.runOrchestrator.rerun(runId, failedOnly, allowEnvRefs);
   }
 
   cancelRun(runId: string, reason?: string): Promise<RunSummary> {

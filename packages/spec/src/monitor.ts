@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { ConcurrencySchema } from "./concurrency.ts";
 import {
   HttpUrlSchema,
   PresetIdSchema,
@@ -32,6 +33,7 @@ export const MonitorCreateInputSchema = z.object({
   protocol: ProtocolIdSchema.default("openai-chat"),
   mode: MonitorModeSchema.optional(),
   intervalSec: z.number().int().min(15).max(86_400).default(300),
+  concurrency: ConcurrencySchema.optional(),
   preset: PresetIdSchema.default("smoke"),
   testSetId: z.string().trim().min(1).max(64).optional(),
   testSetName: z.string().trim().min(1).max(64).optional(),

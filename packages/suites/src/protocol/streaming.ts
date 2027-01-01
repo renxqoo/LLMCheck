@@ -1,6 +1,9 @@
 import type { AssertionResult, ProtocolId } from "@llmcheck/spec";
 import { executeAbortableStreamProbe } from "@llmcheck/protocols";
-import { waitForWireWithTimeout } from "../helpers/assertions.ts";
+import {
+  describeRefusal,
+  waitForWireWithTimeout,
+} from "../helpers/assertions.ts";
 import { sendRaw } from "../helpers/raw-client.ts";
 import {
   deriveStatusFromAssertions,
@@ -34,6 +37,7 @@ export function buildStreamingCase(params: {
       );
 
       const sv = resp.streamValidation;
+      const refusal = describeRefusal(resp);
       const wires = ctx.getWireExchanges();
       const lastWire = wires[wires.length - 1];
       const maxItl = resp.ok
@@ -106,18 +110,21 @@ export function buildStreamingCase(params: {
           id: "stream_non_empty_text",
           ruleId: "LC-STREAM-002",
           name: "Non-empty visible assistant text streamed",
-          passed: resp.ok && resp.text.trim().length > 0,
+          passed: resp.ok && !refusal && resp.text.trim().length > 0,
           severity: "error",
           expected: "non-empty visible streamed text",
           actual: resp.ok
-            ? resp.text.trim().slice(0, 80) || "<empty>"
+            ? (resp.refusal?.slice(0, 80) ??
+              refusal ??
+              (resp.text.trim().slice(0, 80) || "<empty>"))
             : `HTTP ${resp.statusCode}`,
           message:
-            resp.ok && resp.text.trim().length > 0
+            refusal ??
+            (resp.ok && resp.text.trim().length > 0
               ? `Streamed ${resp.text.length} visible chars`
               : resp.ok && resp.thinkingText
                 ? "Stream contained only reasoning tokens with zero visible output (increase max_tokens)"
-                : "Stream produced zero visible text",
+                : "Stream produced zero visible text"),
         },
         {
           id: "utf8_integrity",

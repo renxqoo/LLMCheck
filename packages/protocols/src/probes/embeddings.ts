@@ -1,6 +1,5 @@
 import type { AuthScheme, ProtocolId, UsageMetrics } from "@llmcheck/spec";
-import { joinGeminiUrl, joinRelayUrl } from "@llmcheck/wire-proxy";
-import { asRecord, buildAuthHeaders } from "../adapters/helpers.ts";
+import { asRecord, buildAuthHeaders, probeUrl } from "../adapters/helpers.ts";
 import { parseJsonObject } from "../json.ts";
 
 export type EmbeddingsProbeResult = {
@@ -90,11 +89,9 @@ export async function callEmbeddings(params: {
 
   if (isGemini) {
     const bareModel = params.model.replace(/^models\//, "");
-    const useQueryKey = params.authScheme === "query-key";
-    url = joinGeminiUrl(
-      params.baseUrl,
-      `/models/${encodeURIComponent(bareModel)}:batchEmbedContents`,
-      useQueryKey ? `?key=${encodeURIComponent(params.apiKey)}` : "",
+    url = probeUrl(
+      params,
+      `/v1beta/models/${encodeURIComponent(bareModel)}:batchEmbedContents`,
     );
     headers = buildAuthHeaders(
       params.apiKey,
@@ -112,7 +109,7 @@ export async function callEmbeddings(params: {
       })),
     };
   } else {
-    url = joinRelayUrl(params.baseUrl, "/v1/embeddings");
+    url = probeUrl(params, "/v1/embeddings");
     headers = buildAuthHeaders(params.apiKey, params.authScheme, "bearer", {
       "content-type": "application/json",
     });

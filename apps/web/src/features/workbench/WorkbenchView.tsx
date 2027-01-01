@@ -1,3 +1,5 @@
+import {useConcurrency} from "../../shared/ui/ConcurrencyField.tsx";
+import { parseCsvModels } from "../../shared/utils/collections.ts";
 import React, {
   useCallback,
   useEffect,
@@ -10,6 +12,7 @@ import type {
   PlannedRun,
   PresetId,
   RunSummary,
+  RunRequest,
   SuiteId,
   TargetSummary,
   TestSetSummary,
@@ -23,18 +26,17 @@ import {
 } from "../../shared/i18n/index.tsx";
 import { AlertBanner, Icons, StatusPill } from "../../shared/ui/index.ts";
 import { toErrorMessage } from "../../shared/utils/errors.ts";
+import { isRunConflict } from "../../shared/utils/runConnection.ts";
 import { ConnectionMatrixCard } from "./ConnectionMatrixCard.tsx";
 import { DryRunPreviewCard } from "./DryRunPreviewCard.tsx";
-import {
-  LiveTelemetryCard,
-  formatWorkbenchRunEvent,
-} from "./LiveTelemetryCard.tsx";
+import { LiveExecutionPanel } from "../../shared/live/LiveExecutionPanel.tsx";
+import { isRunActive } from "@llmcheck/spec";
 import { ProbeTuningCard } from "./ProbeTuningCard.tsx";
 import {
-  buildEffectiveRunPayload,
+  buildRunPayload,
   createInitialWorkbenchState,
   workbenchReducer,
-  type WorkbenchAction,
+  type WorkbenchFormState,
 } from "./buildRunPayload.ts";
 
 const SUITE_HUMAN_NOTES: Readonly<
@@ -92,8 +94,9 @@ export interface WorkbenchViewProps {
     seq: number;
   } | null;
   drivers: DriverStatusItem[];
-  onRunStarted?: () => void;
-  onRunFinished: (runId: string) => void;
+  onRefreshConfiguration: () => Promise<void>;
+  onRunsChanged?: () => void;
+  onOpenReport: (runId: string) => void;
   onNavigateTestSets?: () => void;
 }
 
@@ -105,36 +108,50 @@ export function WorkbenchView({
   initialTestSetName,
   initialPrefill,
   drivers,
-  onRunStarted,
-  onRunFinished,
+  onRefreshConfiguration,
+  onRunsChanged,
+  onOpenReport,
   onNavigateTestSets,
 }: WorkbenchViewProps) {
   const { locale, t } = useI18n();
   const [expertMode, setExpertMode] = useState(false);
-  const [state, rawDispatch] = useReducer(
+  const [state, dispatch] = useReducer(
     workbenchReducer,
-    targets[0]?.name ?? "",
-    createInitialWorkbenchState,
+    targets[0],
+    (target) => {
+      const initial = createInitialWorkbenchState(target?.name);
+      if (target?.defaultModel) initial.modelsText = target.defaultModel;
+      if (target?.protocols.length) initial.protocols = [...target.protocols];
+      return initial;
+    },
   );
-  const [planned, setPlanned] = useState<PlannedRun | null>(null);
-  const [planning, setPlanning] = useState(false);
-  const [planError, setPlanError] = useState<string | null>(null);
+  const [estimate, setEstimate] = useState<{
+    state: WorkbenchFormState;
+    concurrency?: number;
+    target: TargetSummary | null;
+    testSet: TestSetSummary | null;
+    result: { payload: RunRequest; plan: PlannedRun } | { error: unknown };
+  } | null>(null);
+  const [revision, setRevision] = useState(0);
+  const [launching, setLaunching] = useState(false);
   const [showDetailedPlan, setShowDetailedPlan] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [cancelling, setCancelling] = useState(false);
 
   useEffect(() => {
     if (initialTestSetName?.name) {
-      rawDispatch({
+      dispatch({
         type: "PATCH",
         patch: { testSetName: initialTestSetName.name },
       });
-      setPlanned(null);
     }
   }, [initialTestSetName]);
 
+  const appliedPrefill = useRef<number | undefined>(undefined);
   useEffect(() => {
-    if (!initialPrefill) return;
+    if (!initialPrefill || appliedPrefill.current === initialPrefill.seq)
+      return;
+    appliedPrefill.current = initialPrefill.seq;
     const patch: Partial<typeof state> = {};
     if (initialPrefill.targetName) {
       patch.targetName = initialPrefill.targetName;
@@ -143,17 +160,15 @@ export function WorkbenchView({
         if (found.protocols.length > 0) {
           patch.protocols = [...found.protocols];
         }
-        if (found.defaultModel) {
-          patch.modelsText = found.defaultModel;
-        }
+        patch.modelsText = found.defaultModel ?? "";
       }
     }
     if (initialPrefill.preset) {
       patch.preset = initialPrefill.preset;
       patch.testSetName = "";
+      patch.customSuites = [];
     }
-    rawDispatch({ type: "PATCH", patch });
-    setPlanned(null);
+    dispatch({ type: "PATCH", patch });
   }, [initialPrefill, targets]);
 
   const {
@@ -165,162 +180,133 @@ export function WorkbenchView({
     clearError: clearStreamError,
   } = useRunStream();
 
-  const reattachedRunIdRef = useRef<string | null>(null);
-  const onRunFinishedRef = useRef(onRunFinished);
+  const attachedRunId = useRef<string | null>(null);
   const activeRef = useRef(active);
-  onRunFinishedRef.current = onRunFinished;
   activeRef.current = active;
 
+  const attachRun = useCallback(
+    (runId: string, source: "launch" | "resume") => {
+      attachedRunId.current = runId;
+      startStream(runId, {
+        locale,
+        onCompleted: (id) => {
+          setCancelling(false);
+          if (source === "launch" && activeRef.current) onOpenReport(id);
+          else onRunsChanged?.();
+        },
+        onError: () => {
+          setCancelling(false);
+          onRunsChanged?.();
+        },
+      });
+    },
+    [locale, startStream, onOpenReport, onRunsChanged],
+  );
+
   useEffect(() => {
-    if (activeRunId) {
-      reattachedRunIdRef.current = activeRunId;
-      return;
-    }
-    if (!active) return;
+    if (!active || activeRunId || launching) return;
     const running = runs.find(
       (r) =>
-        r.status === "running" &&
+        isRunActive(r.status) &&
         !(r.suites.length === 1 && r.suites[0] === "fingerprint"),
     );
-    if (!running || reattachedRunIdRef.current === running.id) return;
-    reattachedRunIdRef.current = running.id;
-    startStream(running.id, {
-      locale,
-      maxLogs: 300,
-      formatEvent: (ev) => formatWorkbenchRunEvent(ev, locale),
-      onCompleted: (completedRunId) => {
-        setCancelling(false);
-        if (activeRef.current) {
-          onRunFinishedRef.current(completedRunId);
-        }
-      },
-      onError: () => {
-        setCancelling(false);
-      },
-    });
-  }, [runs, active, activeRunId, locale, startStream]);
-
-  useEffect(() => {
-    const trimmed = state.testSetName.trim();
-    if (
-      trimmed &&
-      testSets.length > 0 &&
-      !testSets.some((ts) => ts.name === trimmed)
-    ) {
-      rawDispatch({ type: "PATCH", patch: { testSetName: "" } });
-    }
-  }, [testSets, state.testSetName]);
-
-  const dispatch = useCallback((action: WorkbenchAction) => {
-    rawDispatch(action);
-  }, []);
+    if (running && attachedRunId.current !== running.id)
+      attachRun(running.id, "resume");
+  }, [runs, active, activeRunId, launching, attachRun]);
 
   const activeTestSet = state.testSetName.trim()
     ? (testSets.find((ts) => ts.name === state.testSetName.trim()) ?? null)
     : null;
 
-  const hasEndpoint =
-    Boolean(state.targetName.trim()) ||
-    (Boolean(state.baseUrl.trim()) && Boolean(state.apiKey.trim()));
-  const hasModels = state.modelsText.trim().length > 0;
-  const readyToPlan = hasEndpoint && hasModels;
-
-  // Auto-estimate plan smoothly whenever config changes (no empty right rail!)
-  const planSignature = useMemo(() => {
-    if (!readyToPlan) return "";
-    try {
-      return JSON.stringify(buildEffectiveRunPayload(state, activeTestSet));
-    } catch {
-      return "";
-    }
-  }, [readyToPlan, state, activeTestSet]);
+  const {override,field} = useConcurrency({scope:"cases",disabled:launching || Boolean(activeRunId),defaultValue:activeTestSet?.defaultConcurrency});
+  const activeTarget =
+    targets.find((target) => target.name === state.targetName) ?? null;
+  const hasEndpoint = state.targetName
+    ? Boolean(activeTarget)
+    : Boolean(state.baseUrl.trim()) && Boolean(state.apiKey.trim());
+  const missingTestSet = Boolean(state.testSetName && !activeTestSet);
+  const readyToPlan =
+    !missingTestSet &&
+    hasEndpoint &&
+    parseCsvModels(state.modelsText).length > 0;
+  // Invalidate the displayed estimate immediately when a selected record changes.
+  const result =
+    estimate?.state === state &&
+    estimate.concurrency === override &&
+    estimate.testSet === activeTestSet &&
+    estimate.target === activeTarget
+      ? estimate.result
+      : null;
+  const planned = result && "plan" in result ? result.plan : null;
+  const planError = result && "error" in result ? result : null;
+  const stale = isRunConflict(planError?.error);
+  const planning = readyToPlan && !result;
 
   useEffect(() => {
-    if (!active || activeRunId || !planSignature) {
-      if (!readyToPlan) {
-        setPlanned(null);
-        setPlanError(null);
-      }
-      return;
-    }
+    setEstimate(null);
+    if (!active || activeRunId || !readyToPlan) return;
     const ac = new AbortController();
-    const timer = window.setTimeout(() => {
-      setPlanning(true);
-      setPlanError(null);
+    const timer = window.setTimeout(async () => {
       try {
-        const payload = buildEffectiveRunPayload(state, activeTestSet);
-        void api
-          .planRun(payload)
-          .then((res) => {
-            if (!ac.signal.aborted) {
-              setPlanned(res.plan);
-            }
-          })
-          .catch((err) => {
-            if (!ac.signal.aborted) {
-              setPlanError(toErrorMessage(err));
-            }
-          })
-          .finally(() => {
-            if (!ac.signal.aborted) {
-              setPlanning(false);
-            }
+        const payload = buildRunPayload(state, activeTestSet, activeTarget, override);
+        const { plan } = await api.planRun(payload, ac.signal);
+        if (!ac.signal.aborted) {
+          setEstimate({
+            state,
+            concurrency:override,
+            target: activeTarget,
+            testSet: activeTestSet,
+            result: { payload, plan },
           });
+        }
       } catch (err) {
         if (!ac.signal.aborted) {
-          setPlanError(toErrorMessage(err));
-          setPlanning(false);
+          setEstimate({
+            state,
+            concurrency:override,
+            target: activeTarget,
+            testSet: activeTestSet,
+            result: { error: err },
+          });
         }
       }
     }, 320);
-
     return () => {
       ac.abort();
       window.clearTimeout(timer);
     };
-  }, [active, activeRunId, planSignature, readyToPlan, state, activeTestSet]);
-
-  const handleManualPlan = async () => {
-    setError(null);
-    setPlanError(null);
-    setPlanning(true);
-    try {
-      const res = await api.planRun(
-        buildEffectiveRunPayload(state, activeTestSet),
-      );
-      setPlanned(res.plan);
-      setShowDetailedPlan(true);
-    } catch (err) {
-      setError(toErrorMessage(err));
-    } finally {
-      setPlanning(false);
-    }
-  };
+  }, [
+    active,
+    activeRunId,
+    readyToPlan,
+    override,
+    state,
+    activeTestSet,
+    activeTarget,
+    revision,
+  ]);
 
   const handleLaunch = async () => {
+    if (launching || activeRunId || !result || !("payload" in result)) return;
+    setLaunching(true);
     setError(null);
     setCancelling(false);
     clearStreamError();
     clearLogs();
     try {
-      const { runId } = await api.startRun(
-        buildEffectiveRunPayload(state, activeTestSet),
-      );
-      onRunStarted?.();
-      startStream(runId, {
-        locale,
-        maxLogs: 300,
-        formatEvent: (ev) => formatWorkbenchRunEvent(ev, locale),
-        onCompleted: (completedRunId) => {
-          setCancelling(false);
-          onRunFinished(completedRunId);
-        },
-        onError: () => {
-          setCancelling(false);
-        },
-      });
+      const { runId } = await api.startRun(result.payload);
+      onRunsChanged?.();
+      attachRun(runId, "launch");
     } catch (err) {
-      setError(toErrorMessage(err));
+      if (isRunConflict(err)) {
+        setEstimate((prev) =>
+          prev?.result === result ? { ...prev, result: { error: err } } : prev,
+        );
+      } else {
+        setError(toErrorMessage(err));
+      }
+    } finally {
+      setLaunching(false);
     }
   };
 
@@ -381,15 +367,6 @@ export function WorkbenchView({
               {t("专家模式", "Expert")}
             </button>
           </div>
-          {activeRunId && (
-            <button
-              type="button"
-              className="btn btn-danger"
-              onClick={() => void handleCancel()}
-            >
-              {t("取消运行", "Cancel Run")}
-            </button>
-          )}
         </div>
       </div>
 
@@ -400,22 +377,32 @@ export function WorkbenchView({
       )}
 
       {activeRunId && (
-        <LiveTelemetryCard
+        <LiveExecutionPanel
           activeRunId={activeRunId}
-          liveState={liveState}
-          streamError={streamError}
+          state={liveState}
           cancelling={cancelling}
           onCancel={() => void handleCancel()}
-          onOpenReport={onRunFinished}
-          onClearLogs={clearLogs}
-          onDismissStreamError={clearStreamError}
-          onLaunch={() => void handleLaunch()}
         />
+      )}
+      {streamError && (
+        <AlertBanner variant="err" onDismiss={clearStreamError}>
+          {streamError}{" "}
+          {liveState.runId && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => onOpenReport(liveState.runId!)}
+            >
+              {t("查看任务状态", "Inspect run status")}
+            </button>
+          )}
+        </AlertBanner>
       )}
 
       <div className="bento-2">
         <div className="bento-stack">
           <ConnectionMatrixCard
+            concurrencyField={field}
             state={state}
             targets={targets}
             testSets={testSets}
@@ -426,7 +413,7 @@ export function WorkbenchView({
             onSwitchExpertMode={() => setExpertMode(true)}
             onNavigateTestSets={onNavigateTestSets}
           />
-          {expertMode && !activeTestSet && (
+          {expertMode && !state.testSetName && (
             <ProbeTuningCard state={state} dispatch={dispatch} />
           )}
         </div>
@@ -441,8 +428,8 @@ export function WorkbenchView({
                   </h2>
                   <p className="card-desc">
                     {t(
-                      "修改左侧配置后自动更新估算，不产生任何网络请求或费用。",
-                      "Updates automatically as you adjust settings — zero requests or spend until launch.",
+                      "修改左侧配置后自动更新估算。预估不会向模型发送推理请求。",
+                      "Estimates update automatically without requesting model inference.",
                     )}
                   </p>
                 </div>
@@ -460,7 +447,24 @@ export function WorkbenchView({
 
               {planError && (
                 <AlertBanner variant="warn" className="mt-sm">
-                  {planError}
+                  {stale
+                    ? t(
+                        "渠道或测试方案已变更。请刷新配置，核对地址、检测范围和预算后再启动。",
+                        "The channel or playbook changed. Refresh and review the address, scope and budget before launching.",
+                      )
+                    : toErrorMessage(planError.error)}{" "}
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={async () => {
+                      if (stale) await onRefreshConfiguration();
+                      setRevision((n) => n + 1);
+                    }}
+                  >
+                    {stale
+                      ? t("刷新配置并重新预估", "Refresh and recalculate")
+                      : t("重新预估", "Recalculate")}
+                  </button>
                 </AlertBanner>
               )}
 
@@ -493,13 +497,13 @@ export function WorkbenchView({
                     </div>
                     <div className="inset-tile">
                       <div className="inset-tile-label">
-                        {t("预算熔断", "Hard Cap")}
+                        {t("预算阈值", "Budget")}
                       </div>
                       <div className="inset-tile-value mono">
                         ${planned.budgetLimitUsd}
                       </div>
                       <div className="inset-tile-sub">
-                        {t("超额自动止损", "Auto-stops at cap")}
+                        {t("在途请求可能超额", "In-flight costs may exceed it")}
                       </div>
                     </div>
                   </div>
@@ -542,14 +546,16 @@ export function WorkbenchView({
                       className="btn btn-primary flex-1"
                       style={{ height: 42, fontSize: 14 }}
                       onClick={() => void handleLaunch()}
-                      disabled={!readyToPlan || Boolean(activeRunId)}
+                      disabled={launching}
                     >
                       <Icons.Play size={14} />
                       <span>
-                        {t(
-                          `启动实时体检（预计 $${planned.estimatedTotalUsd.toFixed(3)}）`,
-                          `Launch Audit (~$${planned.estimatedTotalUsd.toFixed(3)})`,
-                        )}
+                        {launching
+                          ? t("正在启动…", "Launching…")
+                          : t(
+                              `启动实时体检（预计 $${planned.estimatedTotalUsd.toFixed(3)}）`,
+                              `Launch Audit (~$${planned.estimatedTotalUsd.toFixed(3)})`,
+                            )}
                       </span>
                       <Icons.ArrowRight size={14} />
                     </button>
@@ -571,27 +577,40 @@ export function WorkbenchView({
                     <button
                       type="button"
                       className="btn-link-muted"
-                      onClick={() => void handleManualPlan()}
+                      disabled={launching}
+                      onClick={() => {
+                        setRevision((n) => n + 1);
+                        setShowDetailedPlan(true);
+                      }}
                     >
                       {t("重新预估", "Recalculate")}
                     </button>
                   </div>
                 </>
+              ) : missingTestSet ? (
+                <AlertBanner variant="warn">
+                  {t(
+                    "所选测试方案已不可用，请重新选择方案或内置档位。",
+                    "Selected playbook unavailable. Choose another playbook or a built-in preset.",
+                  )}
+                </AlertBanner>
               ) : (
-                <div className="inset-tile mt-sm">
-                  <div className="fw-semibold">
-                    {t(
-                      "填写左侧目标与模型即可预览体检清单",
-                      "Select a target & model to preview scope",
-                    )}
+                !readyToPlan && (
+                  <div className="inset-tile mt-sm">
+                    <div className="fw-semibold">
+                      {t(
+                        "填写左侧目标与模型即可预览体检清单",
+                        "Select a target & model to preview scope",
+                      )}
+                    </div>
+                    <p className="muted text-sm mt-xs mb-0">
+                      {t(
+                        "我们会在你点击开始前自动计算请求数与预算，全程本地抓包并脱敏 API Key。",
+                        "We estimate request count and cost locally before sending any live traffic.",
+                      )}
+                    </p>
                   </div>
-                  <p className="muted text-sm mt-xs mb-0">
-                    {t(
-                      "我们会在你点击开始前自动计算请求数与预算，全程本地抓包并脱敏 API Key。",
-                      "We estimate request count and cost locally before sending any live traffic.",
-                    )}
-                  </p>
-                </div>
+                )
               )}
             </section>
           )}

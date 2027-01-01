@@ -1,5 +1,8 @@
-import type { UsageMetrics } from "@llmcheck/spec";
-import { joinRelayUrl } from "@llmcheck/wire-proxy";
+import {
+  RESPONSES_MIN_OUTPUT_TOKENS,
+  isProtocolError,
+  type UsageMetrics,
+} from "@llmcheck/spec";
 import { parseJsonObject, parseToolArguments } from "../json.ts";
 import type {
   NormalizedCitation,
@@ -23,6 +26,7 @@ import type {
 import {
   asRecord,
   buildAuthHeaders,
+  probeUrl,
   buildErrorResponse,
   computeCappedTokenLimit,
   computeFramingTokens,
@@ -30,6 +34,7 @@ import {
   EMPTY_STREAM_FRAME_CLASSIFICATION,
   finalizeSseViolations,
   hasAnyUsageField,
+  isHttpSuccess,
 } from "./helpers.ts";
 import { readSseFrame } from "./sse-frame.ts";
 
@@ -116,7 +121,10 @@ export function buildOpenAiResponsesRequest(
   apiKey: string,
   req: NormalizedRequest,
 ): BuiltHttpRequest {
-  const url = joinRelayUrl(baseUrl, "/v1/responses");
+  const url = probeUrl(
+    { baseUrl, apiKey, authScheme: req.authScheme },
+    "/v1/responses",
+  );
   const headers = buildAuthHeaders(apiKey, req.authScheme, "bearer", {
     "content-type": "application/json",
     ...(req.headers ?? {}),
@@ -283,7 +291,9 @@ function mapStatusToFinish(
   status: string | undefined,
   incompleteReason: string | undefined,
   hasToolCalls: boolean,
+  refusal?: string,
 ): NormalizedResponse["finishReason"] {
+  if (refusal) return "content_filter";
   if (status === "incomplete" && incompleteReason === "max_output_tokens") {
     return "length";
   }
@@ -303,40 +313,9 @@ function isServerToolCallType(type: unknown): type is string {
   );
 }
 
-export function parseOpenAiResponsesJson(
-  statusCode: number,
-  rawBodyText: string,
-  headers: Record<string, string>,
-  timings: RawTimings,
-): NormalizedResponse {
-  const parsed = parseJsonObject(rawBodyText);
-  if (!parsed) {
-    return buildErrorResponse({
-      protocol: "openai-responses",
-      statusCode,
-      errorBody: rawBodyText,
-      rawBodyText,
-      headers,
-      timings,
-    });
-  }
-
-  if (
-    statusCode >= 400 ||
-    parsed.error ||
-    ["failed", "cancelled", "canceled"].includes(String(parsed.status))
-  ) {
-    return buildErrorResponse({
-      protocol: "openai-responses",
-      statusCode,
-      errorBody: parsed.error ?? parsed,
-      rawBodyText,
-      headers,
-      timings,
-    });
-  }
-
+function responseOutput(parsed: Record<string, unknown>) {
   const output = Array.isArray(parsed.output) ? parsed.output : [];
+  let refusal: string | undefined;
   const textParts: string[] = [];
   const thinkingParts: string[] = [];
   const toolCalls: NormalizedToolCall[] = [];
@@ -374,6 +353,11 @@ export function parseOpenAiResponsesJson(
       for (const c of item.content) {
         const part = asRecord(c);
         if (!part) continue;
+        if (part.type === "refusal") {
+          if (typeof part.refusal === "string")
+            refusal = (refusal ?? "") + part.refusal;
+          continue;
+        }
         if (typeof part.text === "string") textParts.push(part.text);
         if (Array.isArray(part.annotations)) {
           for (const ann of part.annotations) {
@@ -442,6 +426,50 @@ export function parseOpenAiResponsesJson(
     }
   }
 
+  return {
+    text: textParts.length ? textParts.join("") : undefined,
+    refusal,
+    thinkingText:
+      thinkingParts.length > 0 ? thinkingParts.join("\n") : undefined,
+    thinkingSignature: encryptedReasoning?.encryptedContent,
+    encryptedReasoning,
+    toolCalls,
+    ...(serverToolUses.length > 0 ? { serverToolUses } : {}),
+    ...(citations.length > 0 ? { citations } : {}),
+    ...(logprobs.length > 0 ? { logprobs } : {}),
+  };
+}
+
+export function parseOpenAiResponsesJson(
+  statusCode: number,
+  rawBodyText: string,
+  headers: Record<string, string>,
+  timings: RawTimings,
+): NormalizedResponse {
+  const parsed = parseJsonObject(rawBodyText);
+  if (!parsed) {
+    return buildErrorResponse({
+      protocol: "openai-responses",
+      statusCode,
+      errorBody: rawBodyText,
+      rawBodyText,
+      headers,
+      timings,
+    });
+  }
+
+  if (!isHttpSuccess(statusCode) || isProtocolError(parsed)) {
+    return buildErrorResponse({
+      protocol: "openai-responses",
+      statusCode,
+      errorBody: parsed.error ?? parsed,
+      rawBodyText,
+      headers,
+      timings,
+    });
+  }
+
+  const output = responseOutput(parsed);
   const rawStatus =
     typeof parsed.status === "string" ? parsed.status : undefined;
   const incompleteDetails = asRecord(parsed.incomplete_details);
@@ -456,19 +484,13 @@ export function parseOpenAiResponsesJson(
     ok: true,
     responseId: typeof parsed.id === "string" ? parsed.id : undefined,
     echoedModel: typeof parsed.model === "string" ? parsed.model : undefined,
-    text: textParts.join(""),
-    thinkingText:
-      thinkingParts.length > 0 ? thinkingParts.join("\n") : undefined,
-    thinkingSignature: encryptedReasoning?.encryptedContent,
-    encryptedReasoning,
-    toolCalls,
-    ...(serverToolUses.length > 0 ? { serverToolUses } : {}),
-    ...(citations.length > 0 ? { citations } : {}),
-    ...(logprobs.length > 0 ? { logprobs } : {}),
+    ...output,
+    text: output.text ?? "",
     finishReason: mapStatusToFinish(
       rawStatus,
       incompleteReason,
-      toolCalls.length > 0,
+      output.toolCalls.length > 0,
+      output.refusal,
     ),
     rawFinishReason: incompleteReason ?? rawStatus,
     usage: parseResponsesUsage(asRecord(parsed.usage)),
@@ -478,6 +500,37 @@ export function parseOpenAiResponsesJson(
     totalMs: timings.totalMs,
     aborted: false,
   };
+}
+
+// Deltas from different output items may interleave. Final summaries describe
+// the same content again, so replace each indexed part instead of appending it.
+function responseParts(violations: string[]) {
+  const parts = new Map<
+    string,
+    { output: number; content: number; text: string; done: boolean }
+  >();
+  function add(output: number, content: number, value: unknown, done: boolean) {
+    if (typeof value !== "string") return;
+    const key = output + ":" + content;
+    const part = parts.get(key) ?? { output, content, text: "", done: false };
+    if (part.done && !done)
+      violations.push("Received a delta after its content part finished");
+    if (done && part.text && part.text !== value)
+      violations.push("Final content disagrees with streamed output");
+    part.text = done ? value : part.text + value;
+    part.done = done;
+    parts.set(key, part);
+  }
+  function finish(snapshot?: string) {
+    const text = [...parts.values()]
+      .sort((a, b) => a.output - b.output || a.content - b.content)
+      .map((p) => p.text)
+      .join("");
+    if (parts.size && snapshot !== undefined && text !== snapshot)
+      violations.push("Terminal response disagrees with streamed output");
+    return snapshot ?? text;
+  }
+  return { add, finish };
 }
 
 export function parseOpenAiResponsesSse(params: {
@@ -495,7 +548,16 @@ export function parseOpenAiResponsesSse(params: {
   let echoedModel: string | undefined;
   let usage: UsageMetrics = {};
   let encryptedReasoning: { id?: string; encryptedContent: string } | undefined;
-  const textParts: string[] = [];
+  const violations: string[] = [];
+  const textParts = responseParts(violations);
+  const refusalParts = responseParts(violations);
+  function finishPart(output: number, index: number, value: unknown) {
+    const part = asRecord(value);
+    if (part?.type === "refusal")
+      refusalParts.add(output, index, part.refusal, true);
+    else textParts.add(output, index, part?.text, true);
+  }
+  let terminal: ReturnType<typeof responseOutput> | undefined;
   const thinkingParts: string[] = [];
   const serverToolUses: NormalizedServerToolUse[] = [];
   const citations: NormalizedCitation[] = [];
@@ -510,7 +572,6 @@ export function parseOpenAiResponsesSse(params: {
     if (callId) toolKeyAlias.set(callId, key);
     return key;
   };
-  const violations: string[] = [];
   let sawCreated = false;
   let sawTerminal = false;
   let rawStatus: string | undefined;
@@ -523,15 +584,29 @@ export function parseOpenAiResponsesSse(params: {
     if (!payload) continue;
     const eventType =
       typeof payload.type === "string" ? payload.type : (frame.event ?? "");
+    if (
+      !sawCreated &&
+      eventType.startsWith("response.") &&
+      eventType !== "response.created"
+    ) {
+      violations.push("Received data before response.created");
+    }
+    if (sawTerminal) {
+      violations.push("Received data after terminal Responses event");
+      continue;
+    }
+    const outputIndex =
+      typeof payload.output_index === "number" ? payload.output_index : 0;
+    const contentIndex =
+      typeof payload.content_index === "number" ? payload.content_index : 0;
     if (eventType === "response.created") {
+      if (sawCreated) violations.push("Duplicate response.created event");
       sawCreated = true;
       const resp = asRecord(payload.response);
       if (typeof resp?.id === "string") responseId = resp.id;
       if (typeof resp?.model === "string") echoedModel = resp.model;
     } else if (eventType === "response.output_text.delta") {
-      if (typeof payload.delta === "string" && payload.delta.length > 0) {
-        textParts.push(payload.delta);
-      }
+      textParts.add(outputIndex, contentIndex, payload.delta, false);
       if (Array.isArray(payload.logprobs)) {
         for (const lp of payload.logprobs) {
           const entry = asRecord(lp);
@@ -544,6 +619,14 @@ export function parseOpenAiResponsesSse(params: {
           }
         }
       }
+    } else if (eventType === "response.content_part.done") {
+      finishPart(outputIndex, contentIndex, payload.part);
+    } else if (eventType === "response.output_text.done") {
+      textParts.add(outputIndex, contentIndex, payload.text, true);
+    } else if (eventType === "response.refusal.delta") {
+      refusalParts.add(outputIndex, contentIndex, payload.delta, false);
+    } else if (eventType === "response.refusal.done") {
+      refusalParts.add(outputIndex, contentIndex, payload.refusal, true);
     } else if (eventType === "response.reasoning_summary_text.delta") {
       if (typeof payload.delta === "string" && payload.delta.length > 0) {
         thinkingParts.push(payload.delta);
@@ -553,7 +636,15 @@ export function parseOpenAiResponsesSse(params: {
       eventType === "response.output_item.done"
     ) {
       const item = asRecord(payload.item);
-      if (item?.type === "function_call") {
+      if (
+        eventType === "response.output_item.done" &&
+        item?.type === "message" &&
+        Array.isArray(item.content)
+      ) {
+        for (const [index, value] of item.content.entries()) {
+          finishPart(outputIndex, index, value);
+        }
+      } else if (item?.type === "function_call") {
         const itemId = typeof item.id === "string" ? item.id : undefined;
         const callId =
           typeof item.call_id === "string" ? item.call_id : undefined;
@@ -651,40 +742,24 @@ export function parseOpenAiResponsesSse(params: {
     ) {
       sawTerminal = true;
       const resp = asRecord(payload.response);
-      if (
-        eventType === "response.failed" ||
-        resp?.error ||
-        ["failed", "cancelled", "canceled"].includes(String(resp?.status))
-      ) {
-        embeddedError = resp?.error ??
-          payload.error ?? { message: "response.failed" };
-        violations.push(
-          "Received terminal response.failed event in Responses SSE stream",
-        );
-      }
       if (resp) {
-        if (typeof resp.id === "string") responseId = resp.id;
+        if (typeof resp.id === "string") {
+          if (responseId && responseId !== resp.id)
+            violations.push("Response ID changed during stream");
+          responseId = resp.id;
+        }
         if (typeof resp.model === "string") echoedModel = resp.model;
         if (typeof resp.status === "string") rawStatus = resp.status;
         const inc = asRecord(resp.incomplete_details);
         if (typeof inc?.reason === "string") incompleteReason = inc.reason;
         const usageRec = asRecord(resp.usage);
         if (usageRec) usage = parseResponsesUsage(usageRec);
-        if (Array.isArray(resp.output)) {
-          for (const rawItem of resp.output) {
-            const item = asRecord(rawItem);
-            if (
-              item?.type === "reasoning" &&
-              typeof item.encrypted_content === "string" &&
-              item.encrypted_content.length > 0
-            ) {
-              encryptedReasoning = {
-                id: typeof item.id === "string" ? item.id : undefined,
-                encryptedContent: item.encrypted_content,
-              };
-            }
-          }
-        }
+        if (rawStatus && eventType !== "response." + rawStatus)
+          violations.push(
+            "Responses terminal event disagrees with response status",
+          );
+        terminal = responseOutput(resp);
+        encryptedReasoning = terminal.encryptedReasoning ?? encryptedReasoning;
       }
     }
   }
@@ -698,20 +773,22 @@ export function parseOpenAiResponsesSse(params: {
     );
   }
 
-  const toolCalls: NormalizedToolCall[] = Array.from(toolAcc.entries()).map(
-    ([key, tc]) => {
-      const { parsed: argsParsed, jsonValid } = parseToolArguments(tc.args);
-      return {
-        id: tc.id || key,
-        ...(!tc.id ? { missingCallId: true } : {}),
-        name: tc.name,
-        argumentsRaw: tc.args,
-        argumentsParsed: argsParsed,
-        jsonValid,
-      };
-    },
-  );
+  const toolCalls: NormalizedToolCall[] = terminal?.toolCalls.length
+    ? terminal.toolCalls
+    : Array.from(toolAcc.entries()).map(([key, tc]) => {
+        const { parsed: argsParsed, jsonValid } = parseToolArguments(tc.args);
+        return {
+          id: tc.id || key,
+          ...(!tc.id ? { missingCallId: true } : {}),
+          name: tc.name,
+          argumentsRaw: tc.args,
+          argumentsParsed: argsParsed,
+          jsonValid,
+        };
+      });
 
+  const refusal = refusalParts.finish(terminal?.refusal) || undefined;
+  const text = textParts.finish(terminal?.text);
   const toolCallJsonBroken = toolCalls.some((tc) => !tc.jsonValid);
   const streamValidation = finalizeSseViolations({
     violations,
@@ -728,21 +805,28 @@ export function parseOpenAiResponsesSse(params: {
   return {
     protocol: "openai-responses",
     statusCode: params.statusCode,
-    ok: params.statusCode < 400 && !embeddedError,
+    ok: isHttpSuccess(params.statusCode) && !embeddedError,
     responseId,
     echoedModel,
-    text: textParts.join(""),
-    thinkingText: thinkingParts.length > 0 ? thinkingParts.join("") : undefined,
+    text,
+    refusal,
+    thinkingText:
+      thinkingParts.length > 0
+        ? thinkingParts.join("")
+        : terminal?.thinkingText,
     thinkingSignature: encryptedReasoning?.encryptedContent,
     encryptedReasoning,
     toolCalls,
-    ...(serverToolUses.length > 0 ? { serverToolUses } : {}),
-    ...(citations.length > 0 ? { citations } : {}),
-    ...(logprobs.length > 0 ? { logprobs } : {}),
+    serverToolUses: serverToolUses.length
+      ? serverToolUses
+      : terminal?.serverToolUses,
+    citations: citations.length ? citations : terminal?.citations,
+    logprobs: terminal?.logprobs ?? (logprobs.length ? logprobs : undefined),
     finishReason: mapStatusToFinish(
       rawStatus,
       incompleteReason,
       toolCalls.length > 0,
+      refusal,
     ),
     rawFinishReason: incompleteReason ?? rawStatus,
     usage,
@@ -782,6 +866,7 @@ function classifyResponsesStreamFrame(
   }
   if (
     (evType === "response.output_text.delta" ||
+      evType === "response.refusal.delta" ||
       evType === "response.function_call_arguments.delta") &&
     deltaStr.length > 0
   ) {
@@ -791,16 +876,30 @@ function classifyResponsesStreamFrame(
       outputChars: deltaStr.length,
     };
   }
-  const item = asRecord(obj.item);
-  if (
-    evType === "response.output_item.done" &&
-    item?.type === "function_call"
+  let summary: unknown;
+  if (evType === "response.refusal.done") summary = obj.refusal;
+  else if (evType === "response.output_text.done") summary = obj.text;
+  else if (evType === "response.content_part.done") {
+    const part = asRecord(obj.part);
+    summary = part?.type === "refusal" ? part.refusal : part?.text;
+  } else if (
+    evType === "response.output_item.done" ||
+    evType === "response.completed" ||
+    evType === "response.incomplete"
   ) {
+    const output = responseOutput(
+      evType === "response.output_item.done"
+        ? { output: [obj.item] }
+        : (asRecord(obj.response) ?? {}),
+    );
+    summary =
+      output.text || output.refusal || output.toolCalls[0]?.argumentsRaw;
+  }
+  if (typeof summary === "string" && summary) {
     return {
       hasReasoning: false,
       hasVisible: true,
-      outputChars:
-        typeof item.arguments === "string" ? item.arguments.length : 0,
+      outputChars: summary.length,
       onlyIfFirstVisible: true,
     };
   }
@@ -829,7 +928,11 @@ function capResponsesOutputTokens(
   body: Record<string, unknown>,
   limit: number,
 ): Record<string, unknown> | "conflict" {
-  const cap = computeCappedTokenLimit(body.max_output_tokens, limit, 16);
+  const cap = computeCappedTokenLimit(
+    body.max_output_tokens,
+    limit,
+    RESPONSES_MIN_OUTPUT_TOKENS,
+  );
   if (cap === "conflict") return "conflict";
   return { ...body, max_output_tokens: cap };
 }

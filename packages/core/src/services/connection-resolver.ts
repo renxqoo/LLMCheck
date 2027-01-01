@@ -2,6 +2,7 @@ import {
   LLMCheckError,
   type AuthScheme,
   type ProtocolId,
+  type TargetConnection,
 } from "@llmcheck/spec";
 import {
   collectHeaderSecrets,
@@ -11,16 +12,14 @@ import {
 import { aadForTargetKey, resolveApiKeyRef } from "../secrets.ts";
 import type { RelayStore } from "../storage/interfaces.ts";
 
-export interface ConnectionInputs {
-  readonly targetName?: string;
-  readonly baseUrl?: string;
-  readonly apiKey?: string;
+export interface ConnectionInputs extends Readonly<TargetConnection> {
   readonly headers?: Record<string, string>;
   readonly queryParams?: Record<string, string>;
 }
 
 export interface ResolvedConnection {
   readonly targetId: string | null;
+  readonly targetUpdatedAt?: string;
   readonly targetName: string;
   readonly baseUrl: string;
   readonly apiKey: string;
@@ -118,6 +117,27 @@ function mergeHeadersCaseInsensitive(
   return merged;
 }
 
+export function getSavedTarget(
+  store: Pick<RelayStore, "getTargetByName">,
+  name: string,
+  expected?: TargetConnection["expectedTarget"],
+) {
+  const target = store.getTargetByName(name);
+  if (
+    expected &&
+    (target?.id !== expected.id || target.updatedAt !== expected.updatedAt)
+  ) {
+    throw new LLMCheckError(
+      "RUN_CONFLICT",
+      "The selected channel changed. Refresh the configuration and review the new estimate.",
+    );
+  }
+  if (!target) {
+    throw new LLMCheckError("TARGET_NOT_FOUND", `Target "${name}" not found`);
+  }
+  return target;
+}
+
 export function resolveConnectionInputs(
   config: ConnectionResolverConfig,
   input: ConnectionInputs,
@@ -139,13 +159,11 @@ export function resolveConnectionInputs(
     });
 
   if (input.targetName) {
-    const target = config.store.getTargetByName(input.targetName);
-    if (!target) {
-      throw new LLMCheckError(
-        "TARGET_NOT_FOUND",
-        `Target "${input.targetName}" not found`,
-      );
-    }
+    const target = getSavedTarget(
+      config.store,
+      input.targetName,
+      input.expectedTarget,
+    );
 
     // Credential-origin binding (INV-04): never forward a saved target's stored
     // API key, custom headers, or query params to a different baseUrl.
@@ -171,6 +189,7 @@ export function resolveConnectionInputs(
 
     return {
       targetId: target.id,
+      targetUpdatedAt: target.updatedAt,
       targetName: target.name,
       baseUrl: input.baseUrl ?? target.baseUrl,
       apiKey,

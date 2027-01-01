@@ -4,6 +4,7 @@ export * from "./sandbox/templates.ts";
 export * from "./shared/agent-helpers.ts";
 export * from "./raw-driver.ts";
 export * from "./core/sdk-stream.ts";
+export { sdkErrorResponse } from "./core/sdk-request.ts";
 export * from "./core/openai-sdk.ts";
 export * from "./core/anthropic-sdk.ts";
 export * from "./core/gemini-sdk.ts";
