@@ -37,9 +37,9 @@ if (!isLoopbackHost && !apiToken) {
 
 const allowCustomSandbox = process.env.LLMCHECK_ALLOW_CUSTOM_SANDBOX === "1";
 
-const rawSlots = process.env.LLMCHECK_MAX_CONCURRENT_RUNS;
+const rawSlots = process.env.LLMCHECK_MAX_CONCURRENT_RUNS?.trim();
 const engine = new RelayAuditEngine({
-  maxConcurrentRuns: rawSlots === undefined ? undefined : Number(rawSlots),
+  maxConcurrentRuns: rawSlots ? Number(rawSlots) : undefined,
   blockPrivateNetwork,
   allowEnvRefs: false,
   allowStoredEnvRefs: true,

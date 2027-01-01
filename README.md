@@ -93,9 +93,13 @@ bun run start
 
 Open `http://127.0.0.1:4318` to access the Workbench, Channel Acceptance comparison, Model Authenticity Detector, Runs & Forensics inspector, Monitors, Targets, and Standards catalog.
 
-Choose multiple models in the catalog or enter comma-separated IDs. Select all applies to the filtered list. Quick Authenticity checks up to three models at once, with separate results and retries. Home, Workbench and Deep Forensics each submit the selected models as one run with a shared budget.
+Select multiple models in the catalog or enter comma-separated IDs. Select all applies to the filtered list. Enter a positive integer in **Concurrency**. The browser remembers it across pages. Clear the field to use the selected playbook's default or 3 when no playbook is selected. Changing the setting leaves active tasks and existing monitors unchanged.
 
-Monitors create a separate schedule per model. Calibration runs up to three jobs at once. Keep the page open until the queue has been submitted. Enrollment processes one model at a time because each update retrains the same bank.
+- Quick Authenticity, enrollment and calibration run up to the selected number of models at once. Quick Authenticity returns individual results and supports retries. Keep the calibration page open until all jobs have been submitted.
+- Channel Acceptance limits parallel channel–model pairs per round. Home, Workbench and Deep Forensics rotate through models within one run and share its budget. Here the setting limits concurrent cases. For stress tests, specify concurrency per case or enter ramp-up steps separated by commas. Requests per wave or step control the workload independently.
+- Each model gets its own monitor. The selection controls parallel monitor creation and concurrent cases within each scheduled run.
+
+The server has no preset concurrency ceiling. Operators can set `LLMCHECK_MAX_CONCURRENT_RUNS` to share a pool of slots across runs and model jobs. Batch jobs then wait for free slots. Actual parallelism depends on available work, local resources and provider limits. A case may issue multiple requests, and in-flight requests may still incur charges after cancellation.
 
 When editing a saved channel, leave the key blank to keep it. Changing the base URL requires a new key and clears the previous headers and query parameters. If another editor has saved changes, reopen the channel before saving.
 

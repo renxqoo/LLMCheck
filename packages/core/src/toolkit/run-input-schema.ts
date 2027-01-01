@@ -1,5 +1,6 @@
 import { z } from "zod";
 import {
+  ConcurrencySchema,
   DriverIdSchema,
   HttpUrlSchema,
   LongTaskTemplateSchema,
@@ -63,7 +64,7 @@ export const runInputSchema = z.object({
     "Scenario tools and cases for plan and run",
   ),
   suites: z.string().optional().describe("Comma-separated suites override"),
-  concurrency: z.number().int().min(1).max(20).optional(),
+  concurrency: ConcurrencySchema.optional(),
   maxBudgetUsd: z.number().positive().optional(),
   priceMultiplier: z
     .number()

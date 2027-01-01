@@ -2,9 +2,9 @@ import { randomUUID } from "node:crypto";
 import type { DriverAvailability } from "@llmcheck/drivers";
 import {
   ChannelCheckSchema,
+  ConcurrencySchema,
   forEachConcurrent,
   LLMCheckError,
-  MAX_CONCURRENCY,
   type ChannelCheckInput,
   type ChannelCheckLevel,
   type ChannelReport,
@@ -26,14 +26,13 @@ import type { RunHandle } from "./run-orchestrator.ts";
 export { channelPlan, rankChannels, recordCheck };
 
 export interface ChannelCheckEnginePort {
-  getRuntimeInfo?(): { maxConcurrentRuns: number };
   listTargets(): TargetSummary[];
   listDrivers(): Promise<DriverAvailability[]>;
   getTestSet(idOrName: string): Pick<TestSetRecord, "id" | "version"> | null;
   plan(input: RunRequest): Promise<PlannedRun>;
   startRun(
     input: RunRequest,
-    opts?: { allowEnvRefs?: boolean },
+    opts?: { allowEnvRefs?: boolean; waitForSlot?: AbortSignal },
   ): Promise<RunHandle>;
   getRun(runId: string): RunDetail | null;
 }
@@ -61,11 +60,10 @@ export interface ChannelCheckServiceOptions {
 interface ActiveChannelBatch {
   readonly report: ChannelReport;
   readonly handles: Set<RunHandle>;
-  readonly cancelled: ReturnType<typeof Promise.withResolvers<void>>;
+  readonly cancelled: AbortController;
   done: Promise<void>;
 }
 
-const DEFAULT_MAX_CONCURRENT_BATCHES = 2;
 const DEFAULT_MAX_RETAINED_BATCHES = 32;
 
 async function watchProgress(
@@ -98,11 +96,10 @@ async function watchProgress(
 
 export class ChannelCheckService {
   private readonly batches = new Map<string, ActiveChannelBatch>();
+  private readonly finishedBatchIds: string[] = [];
   private readonly allowEnvRefs: boolean;
-  private readonly maxConcurrentBatches: number;
+  private readonly maxConcurrentBatches?: number;
   private readonly maxRetainedBatches: number;
-  private readonly maxConcurrentRuns: number;
-  private readonly runningJobs = new Set<Promise<void>>();
   private activeBatchSlots = 0;
   private closed = false;
 
@@ -111,12 +108,11 @@ export class ChannelCheckService {
     options: ChannelCheckServiceOptions = {},
   ) {
     this.allowEnvRefs = options.allowEnvRefs ?? false;
-    this.maxConcurrentBatches =
-      options.maxConcurrentBatches ?? DEFAULT_MAX_CONCURRENT_BATCHES;
+    this.maxConcurrentBatches = ConcurrencySchema.optional().parse(
+      options.maxConcurrentBatches,
+    );
     this.maxRetainedBatches =
       options.maxRetainedBatches ?? DEFAULT_MAX_RETAINED_BATCHES;
-    this.maxConcurrentRuns =
-      engine.getRuntimeInfo?.().maxConcurrentRuns ?? MAX_CONCURRENCY;
   }
 
   async plan(body: unknown): Promise<ChannelCheckPlanPreview> {
@@ -145,12 +141,13 @@ export class ChannelCheckService {
 
     // Reserve concurrency slot synchronously BEFORE any `await` to eliminate
     // race windows where concurrent requests slip past `maxConcurrentBatches`.
-    if (this.activeBatchSlots >= this.maxConcurrentBatches) {
+    if (
+      this.maxConcurrentBatches !== undefined &&
+      this.activeBatchSlots >= this.maxConcurrentBatches
+    ) {
       throw new LLMCheckError(
         "RATE_LIMITED",
-        this.maxConcurrentBatches === 2
-          ? "Two checks are already running"
-          : `Maximum concurrent checks (${this.maxConcurrentBatches}) reached`,
+        `Maximum concurrent checks (${this.maxConcurrentBatches}) reached`,
       );
     }
     this.activeBatchSlots += 1;
@@ -167,8 +164,6 @@ export class ChannelCheckService {
       throw err;
     }
 
-    this.evictFinishedBatches();
-
     const id = randomUUID();
     const samples: CheckSample[] = [];
     const batch: ActiveChannelBatch = {
@@ -184,7 +179,7 @@ export class ChannelCheckService {
         rankings: [],
       },
       handles: new Set(),
-      cancelled: Promise.withResolvers<void>(),
+      cancelled: new AbortController(),
       done: Promise.resolve(),
     };
     this.batches.set(id, batch);
@@ -214,11 +209,11 @@ export class ChannelCheckService {
           jobs.push(async () => {
             let handle: RunHandle | undefined;
             try {
-              sample.state = "running";
               handle = await this.engine.startRun(
                 channelPlan(input, c, model),
-                { allowEnvRefs },
+                { allowEnvRefs, waitForSlot: batch.cancelled.signal },
               );
+              sample.state = "running";
               batch.handles.add(handle);
               sample.runId = handle.runId;
               if (isBatchCancelled()) {
@@ -230,6 +225,10 @@ export class ChannelCheckService {
                 recordCheck(sample, detail);
               }
             } catch (e) {
+              if (isBatchCancelled()) {
+                sample.state = "cancelled";
+                return;
+              }
               sample.state = "failed";
               sample.reason =
                 e instanceof LLMCheckError ? e.code : "运行未完成";
@@ -246,11 +245,13 @@ export class ChannelCheckService {
 
     batch.done = (async () => {
       try {
-        const concurrency = Math.min(input.concurrency, this.maxConcurrentRuns);
         for (const jobs of rounds) {
           if (batch.report.status === "cancelled") break;
-          await forEachConcurrent(jobs, concurrency, (job) =>
-            this.dispatch(batch, job),
+          await forEachConcurrent(
+            jobs,
+            input.concurrency,
+            (job) => job(),
+            batch.cancelled.signal,
           );
         }
         if (batch.report.status === "running") {
@@ -258,28 +259,15 @@ export class ChannelCheckService {
         }
       } finally {
         this.activeBatchSlots = Math.max(0, this.activeBatchSlots - 1);
+        // Only completed or fully drained batches count toward history retention.
+        this.finishedBatchIds.push(id);
+        if (this.finishedBatchIds.length > this.maxRetainedBatches) {
+          this.batches.delete(this.finishedBatchIds.shift()!);
+        }
       }
     })();
 
     return this.report(id);
-  }
-
-  // Two batches can fill the same engine. Wait for a free slot without
-  // tying cancellation to the completion of an unrelated batch.
-  private async dispatch(batch: ActiveChannelBatch, job: () => Promise<void>) {
-    while (batch.report.status === "running") {
-      if (this.runningJobs.size < this.maxConcurrentRuns) {
-        const running = job();
-        this.runningJobs.add(running);
-        try {
-          await running;
-        } finally {
-          this.runningJobs.delete(running);
-        }
-        return;
-      }
-      await Promise.race([...this.runningJobs, batch.cancelled.promise]);
-    }
   }
 
   report(id: string): ChannelReport {
@@ -307,6 +295,7 @@ export class ChannelCheckService {
     const snapshot = [...this.batches.values()];
     await Promise.all(snapshot.map((b) => this.cancelBatch(b)));
     this.batches.clear();
+    this.finishedBatchIds.length = 0;
   }
 
   private buildReport(r: ChannelReport): ChannelReport {
@@ -316,7 +305,7 @@ export class ChannelCheckService {
   private async cancelBatch(batch: ActiveChannelBatch): Promise<void> {
     if (batch.report.status === "running") {
       batch.report.status = "cancelled";
-      batch.cancelled.resolve();
+      batch.cancelled.abort();
       for (const s of batch.report.samples) {
         if (s.state === "pending") s.state = "cancelled";
       }
@@ -401,15 +390,5 @@ export class ChannelCheckService {
       counts.set(model, plan.caseCount);
     }
     return counts;
-  }
-
-  private evictFinishedBatches(): void {
-    while (this.batches.size >= this.maxRetainedBatches) {
-      const old = [...this.batches.values()].find(
-        (b) => b.report.status !== "running",
-      );
-      if (!old) break;
-      this.batches.delete(old.report.id);
-    }
   }
 }

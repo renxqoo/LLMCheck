@@ -157,7 +157,11 @@ export function ChannelResults({
   const [protocol, setProtocol] = useState<ProtocolId>("openai-chat");
   const [interval, setIntervalSec] = useState(300);
   const [saving, setSaving] = useState(false);
-  const { field, override } = useConcurrency({
+  const {
+    field,
+    override,
+    valid: concurrencyValid,
+  } = useConcurrency({
     scope: "cases",
     disabled: saving,
   });
@@ -841,6 +845,7 @@ export function ChannelResults({
               type="button"
               disabled={
                 saving ||
+                !concurrencyValid ||
                 !Number.isInteger(interval) ||
                 interval < 15 ||
                 interval > 86400

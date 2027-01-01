@@ -117,7 +117,12 @@ export function CreateMonitorCard({
 
   const effectiveTargetName = resolveSelectedTargetName(targetName, targets);
   const testSet = testSets.find((ts) => ts.name === testSetName);
-  const { concurrency, field, override } = useConcurrency({
+  const {
+    concurrency,
+    field,
+    override,
+    valid: concurrencyValid,
+  } = useConcurrency({
     scope: "cases",
     disabled: submitting,
     defaultValue: testSet?.defaultConcurrency,
@@ -503,7 +508,7 @@ export function CreateMonitorCard({
           type="button"
           className="btn btn-primary"
           onClick={() => void handleCreate()}
-          disabled={submitting || !canSubmit}
+          disabled={submitting || !concurrencyValid || !canSubmit}
         >
           <span>
             {submitting

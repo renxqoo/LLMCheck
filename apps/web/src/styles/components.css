@@ -2503,13 +2503,15 @@ textarea:disabled {
 }
 .concurrency-field label {
   display: inline-flex;
+  flex-wrap: wrap;
   gap: 10px;
   align-items: center;
   font-weight: 600;
   font-size: 12.5px;
 }
-.concurrency-field select {
-  width: auto;
+.concurrency-field input[type="number"] {
+  width: 146px;
+  max-width: 100%;
   height: 32px;
   padding-block: 0;
   font-variant-numeric: tabular-nums;

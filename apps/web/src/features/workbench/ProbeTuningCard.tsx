@@ -6,6 +6,7 @@ import {
   type CursorDriver,
   type ThinkingEffort,
 } from "@llmcheck/spec";
+import { StabilityFields } from "../../shared/ui/StabilityFields.tsx";
 import { formatContextProfileLabel } from "../../shared/constants/context-depths.ts";
 import {
   formatModality,
@@ -22,7 +23,6 @@ import {
   THINKING_EFFORT_OPTIONS,
   isCursorChainActive,
   matchesCursorPreset,
-  type StabilityStressMode,
   type WorkbenchAction,
   type WorkbenchFormState,
 } from "./buildRunPayload.ts";
@@ -161,7 +161,13 @@ export function ProbeTuningCard({ state, dispatch }: ProbeTuningCardProps) {
           </span>
         </summary>
         <div className="fold-panel-body">
-          <div className="field-row">
+          <StabilityFields
+            value={state.stability}
+            onChange={(stability) =>
+              dispatch({ type: "PATCH", patch: { stability } })
+            }
+          />
+          <div className="field-row-3">
             <label className="field">
               {t("指纹上下文深度档位", "Fingerprint Context Profile")}
               <select
@@ -180,33 +186,6 @@ export function ProbeTuningCard({ state, dispatch }: ProbeTuningCardProps) {
                 ))}
               </select>
             </label>
-            <label className="field">
-              {t("稳定性压测模式", "Stability Stress Mode")}
-              <select
-                value={state.stabilityMode}
-                onChange={(e) =>
-                  dispatch({
-                    type: "PATCH",
-                    patch: {
-                      stabilityMode: e.target.value as StabilityStressMode,
-                    },
-                  })
-                }
-              >
-                <option value="waves">
-                  {t("并发波次 (Concurrent Waves)", "Concurrent Waves")}
-                </option>
-                <option value="ramp-up">
-                  {t("阶梯加压拐点检测 (Ramp-Up)", "Step-Up Ramp-Up (Knee)")}
-                </option>
-                <option value="soak">
-                  {t("持续浸泡漂移 (Soak Drift)", "Sustained Soak Drift")}
-                </option>
-              </select>
-            </label>
-          </div>
-
-          <div className="field-row">
             <label className="field">
               {t("思考强度 (Thinking Effort)", "Thinking Effort")}
               <select

@@ -1,3 +1,4 @@
+import { fetchProbe } from "@llmcheck/wire-proxy";
 import type { AuthScheme, ProtocolId, UsageMetrics } from "@llmcheck/spec";
 import { asRecord, buildAuthHeaders, probeUrl } from "../adapters/helpers.ts";
 import { parseJsonObject } from "../json.ts";
@@ -120,7 +121,7 @@ export async function callEmbeddings(params: {
     };
   }
 
-  const resp = await fetch(url, {
+  const resp = await fetchProbe(url, {
     method: "POST",
     headers,
     body: JSON.stringify(body),

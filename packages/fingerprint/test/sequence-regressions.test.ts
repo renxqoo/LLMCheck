@@ -582,31 +582,38 @@ describe("@llmcheck/fingerprint sequence detector & bank sync regressions", () =
   });
 });
 
-test("a cancelled model observes sequence and companion rejections in any completion order",async()=>{
-  const dir=mkdtempSync(join(tmpdir(),"llmcheck-parallel-abort-"));
-  try{
-    for (const first of [0,1,2]){
-      const ac=new AbortController();
-      const gates=Array.from({length:3},()=>Promise.withResolvers<never>());
-      const started=Promise.withResolvers<void>();
-      let calls=0;
-      const result=runAdaptiveSequenceProbes({
-        protocol:"openai-chat",claimedModel:"fixture",dataDir:dir,
-        includeAbilityQuickCheck:true,signal:ac.signal,
-        send:()=>{
-          const gate=gates[calls++]!;
-          if(calls===gates.length)started.resolve();
+test("a cancelled model observes sequence and companion rejections in any completion order", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "llmcheck-parallel-abort-"));
+  try {
+    for (const first of [0, 1, 2]) {
+      const ac = new AbortController();
+      const gates = Array.from({ length: 3 }, () =>
+        Promise.withResolvers<never>(),
+      );
+      const started = Promise.withResolvers<void>();
+      let calls = 0;
+      const result = runAdaptiveSequenceProbes({
+        protocol: "openai-chat",
+        claimedModel: "fixture",
+        dataDir: dir,
+        includeAbilityQuickCheck: true,
+        signal: ac.signal,
+        send: () => {
+          const gate = gates[calls++]!;
+          if (calls === gates.length) started.resolve();
           return gate.promise;
         },
       });
-      const done=result.catch(e=>e);
+      const done = result.catch((e) => e);
       await started.promise;
       ac.abort();
       gates[first]!.reject(ac.signal.reason);
       await Bun.sleep(0);
-      for(const gate of gates)gate.reject(ac.signal.reason);
+      for (const gate of gates) gate.reject(ac.signal.reason);
       expect(await done).toBe(ac.signal.reason);
       expect(calls).toBe(3);
     }
-  }finally{rmSync(dir,{recursive:true,force:true});}
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

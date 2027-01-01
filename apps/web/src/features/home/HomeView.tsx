@@ -237,7 +237,11 @@ export function HomeView({
   const [quickDepth, setQuickDepth] = useState<"smoke" | "standard">("smoke");
   const maxUsd = quickDepth === "smoke" ? 0.3 : 1;
   const [launching, setLaunching] = useState(false);
-  const { concurrency, field } = useConcurrency({
+  const {
+    concurrency,
+    field,
+    valid: concurrencyValid,
+  } = useConcurrency({
     scope: "cases",
     disabled: launching,
   });
@@ -254,6 +258,7 @@ export function HomeView({
     activeTargetObj?.protocols[0] ?? directProtocol;
 
   const canLaunch =
+    concurrencyValid &&
     models.length > 0 &&
     (selectedTarget
       ? Boolean(activeTargetObj)

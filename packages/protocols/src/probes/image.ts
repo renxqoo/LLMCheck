@@ -1,3 +1,4 @@
+import { fetchProbe } from "@llmcheck/wire-proxy";
 import type { AuthScheme, ProtocolId } from "@llmcheck/spec";
 import { asRecord, buildAuthHeaders, probeUrl } from "../adapters/helpers.ts";
 import { safeDownloadUrl } from "../http/transport.ts";
@@ -141,7 +142,7 @@ export async function callImageGeneration(params: {
       "x-goog-api-key",
       { "content-type": "application/json" },
     );
-    const resp = await fetch(url, {
+    const resp = await fetchProbe(url, {
       method: "POST",
       headers,
       body: JSON.stringify({
@@ -190,7 +191,7 @@ export async function callImageGeneration(params: {
   }
 
   const url = probeUrl(params, "/v1/images/generations");
-  const resp = await fetch(url, {
+  const resp = await fetchProbe(url, {
     method: "POST",
     headers: buildAuthHeaders(params.apiKey, params.authScheme, "bearer", {
       "content-type": "application/json",
@@ -238,7 +239,7 @@ export async function callImageEdit(params: {
     new Blob([Buffer.from(params.imageBytes)], { type: "image/png" }),
     "source.png",
   );
-  const resp = await fetch(url, {
+  const resp = await fetchProbe(url, {
     method: "POST",
     headers: buildAuthHeaders(params.apiKey, params.authScheme, "bearer"),
     body: form,

@@ -6,6 +6,7 @@ import { parseCsvModels } from "../../shared/utils/collections.ts";
 import {
   ALL_PROTOCOLS,
   DEFAULT_CONCURRENCY,
+  type StabilityOptions,
   CURSOR_PROTOCOL,
   ContextProfileSchema,
   CursorTemplateSchema,
@@ -56,8 +57,6 @@ export const TRACE_MODE_OPTIONS: readonly TraceMode[] = TraceModeSchema.options;
 export const CONTEXT_PROFILE_OPTIONS: readonly ContextProfile[] =
   ContextProfileSchema.options;
 
-export type StabilityStressMode = "waves" | "ramp-up" | "soak";
-
 export const DEFAULT_SCENARIO_JSON = JSON.stringify(
   {
     cases: [
@@ -93,7 +92,7 @@ export interface WorkbenchFormState {
   templates: LongTaskTemplate[];
   contextPressure: number;
   contextProfile: ContextProfile;
-  stabilityMode: StabilityStressMode;
+  stability: Partial<StabilityOptions>;
   thinkingEffort: ThinkingEffort;
   thinkingBudget: number;
   modalities: ModalityId[];
@@ -123,7 +122,7 @@ export function createInitialWorkbenchState(
     templates: ["deterministic-chain", "repo-bugfix"],
     contextPressure: 0,
     contextProfile: "standard",
-    stabilityMode: "waves",
+    stability: { mode: "waves", requestsPerWave: 8 },
     thinkingEffort: "high",
     thinkingBudget: 2048,
     modalities: ["image-vision", "image-gen", "audio-tts", "video-gen"],
@@ -195,7 +194,7 @@ export function buildRunPayload(
     return {
       ...connection,
       models,
-      ...(concurrency === undefined ? {} : {concurrency}),
+      ...(concurrency === undefined ? {} : { concurrency }),
       testSetName: activeTestSet.name,
       expectedTestSet: { id: activeTestSet.id, version: activeTestSet.version },
     };
@@ -244,13 +243,7 @@ export function buildRunPayload(
       contextDepths: getContextDepths(state.contextProfile),
       batchConsistencyRuns: 4,
     },
-    stability: {
-      mode: state.stabilityMode,
-      concurrency: 4,
-      requestsPerWave: 8,
-      waves: 1,
-      maxP95TtftMs: 5000,
-    },
+    stability: state.stability,
     multimodal: {
       modalities: state.modalities,
       pollIntervalMs: 300,

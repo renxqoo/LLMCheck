@@ -66,6 +66,9 @@ const ALL_STAGES: readonly CalibrationStageId[] = [
   "crypto_signature",
 ];
 const MAX_STORED_JOBS = 40;
+// The UI reconnects its shared stream as the set of running jobs changes.
+// Allow time for the reconnect backoff even when a whole batch finishes at once.
+const REPLAY_WINDOW_MS = 30_000;
 
 function createInitialStages(): CalibrationJobStageState[] {
   return ALL_STAGES.map((stage) => ({
@@ -122,6 +125,10 @@ export class CalibrationJobManager {
   private readonly historyFilePath: string | null;
   private readonly activeJobs = new Map<string, ActiveJobEntry>();
   private history: CalibrationJobRecord[] = [];
+  private readonly replay = new Map<
+    string,
+    { job: CalibrationJobRecord; timer: ReturnType<typeof setTimeout> }
+  >();
   private disposed = false;
 
   constructor(dataDir?: string) {
@@ -180,6 +187,30 @@ export class CalibrationJobManager {
     }
   }
 
+  private finish(record: CalibrationJobRecord): void {
+    this.activeJobs.delete(record.id);
+    this.history.unshift(record);
+    if (this.history.length > MAX_STORED_JOBS) {
+      const oldest = this.history.pop()!;
+      const remaining =
+        Date.parse(oldest.finishedAt ?? oldest.createdAt) +
+        REPLAY_WINDOW_MS -
+        Date.now();
+      if (!this.disposed && remaining > 0) {
+        const { id } = oldest;
+        const timer = setTimeout(() => this.replay.delete(id), remaining);
+        timer.unref();
+        this.replay.set(id, { job: oldest, timer });
+      }
+    }
+    this.saveHistory();
+  }
+
+  private clearReplay() {
+    for (const { timer } of this.replay.values()) clearTimeout(timer);
+    this.replay.clear();
+  }
+
   listJobs(): CalibrationJobRecord[] {
     const active = Array.from(this.activeJobs.values()).map((e) => ({
       ...e.record,
@@ -204,7 +235,7 @@ export class CalibrationJobManager {
         ),
       };
     }
-    return this.history.find((j) => j.id === id);
+    return this.replay.get(id)?.job ?? this.history.find((j) => j.id === id);
   }
 
   startJob(
@@ -308,13 +339,7 @@ export class CalibrationJobManager {
           ),
           signals: extractSignals(profile),
         };
-        entry.record = finishedRecord;
-        this.activeJobs.delete(id);
-        this.history = [
-          finishedRecord,
-          ...this.history.filter((j) => j.id !== id),
-        ].slice(0, MAX_STORED_JOBS);
-        this.saveHistory();
+        this.finish(finishedRecord);
         broadcast({ type: "completed", job: finishedRecord, profile });
       } catch (err) {
         const cancelled = entry.abortController.signal.aborted;
@@ -333,13 +358,7 @@ export class CalibrationJobManager {
           ),
           errorMessage: message,
         };
-        entry.record = finishedRecord;
-        this.activeJobs.delete(id);
-        this.history = [
-          finishedRecord,
-          ...this.history.filter((j) => j.id !== id),
-        ].slice(0, MAX_STORED_JOBS);
-        this.saveHistory();
+        this.finish(finishedRecord);
         if (cancelled) {
           broadcast({ type: "cancelled", job: finishedRecord });
         } else {
@@ -373,7 +392,7 @@ export class CalibrationJobManager {
       };
     }
 
-    const done = this.history.find((j) => j.id === id);
+    const done = this.getJob(id);
     if (!done) return null;
     listener({ type: "snapshot", job: done });
     if (done.status === "completed") {
@@ -395,7 +414,7 @@ export class CalibrationJobManager {
   cancelJob(id: string): CalibrationJobRecord | undefined {
     const active = this.activeJobs.get(id);
     if (!active) {
-      return this.history.find((j) => j.id === id);
+      return this.getJob(id);
     }
     if (!active.abortController.signal.aborted) {
       active.abortController.abort(new Error("Calibration cancelled"));
@@ -412,6 +431,11 @@ export class CalibrationJobManager {
 
   deleteJob(id: string): boolean {
     if (this.activeJobs.has(id)) return false;
+    const recent = this.replay.get(id);
+    if (recent) {
+      clearTimeout(recent.timer);
+      return this.replay.delete(id);
+    }
     const before = this.history.length;
     this.history = this.history.filter((j) => j.id !== id);
     if (this.history.length !== before) {
@@ -422,7 +446,8 @@ export class CalibrationJobManager {
   }
 
   clearHistory(): number {
-    const removed = this.history.length;
+    const removed = this.history.length + this.replay.size;
+    this.clearReplay();
     this.history = [];
     this.saveHistory();
     return removed;
@@ -430,6 +455,7 @@ export class CalibrationJobManager {
 
   async dispose(): Promise<void> {
     this.disposed = true;
+    this.clearReplay();
     const entries = Array.from(this.activeJobs.values());
     for (const entry of entries) {
       if (!entry.abortController.signal.aborted) {

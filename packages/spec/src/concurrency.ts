@@ -1,23 +1,58 @@
 import { z } from "zod";
 
 export const DEFAULT_CONCURRENCY = 3;
-export const MAX_CONCURRENCY = 20;
-export const ConcurrencySchema = z.number().int().min(1).max(MAX_CONCURRENCY);
+export const ConcurrencySchema = z.number().int().positive();
 
-/** Each worker claims its next item synchronously, then waits for it to finish. */
-export async function forEachConcurrent<T>(
+export function forEachConcurrent<T>(
   items: readonly T[],
   concurrency: number,
   execute: (item: T) => Promise<void>,
   signal?: AbortSignal,
 ): Promise<void> {
-  const limit = ConcurrencySchema.parse(concurrency);
-  const queue = items.values();
+  return forEachConcurrentIndex(
+    items.length,
+    concurrency,
+    (index) => execute(items[index]!),
+    signal,
+  );
+}
+
+/** A worker claims its index synchronously and waits before claiming another.
+ * Generate indices on demand, even for a stress test with a large request count.
+ */
+export async function forEachConcurrentIndex(
+  count: number,
+  concurrency: number,
+  execute: (index: number) => Promise<void>,
+  signal?: AbortSignal,
+): Promise<void> {
+  ConcurrencySchema.parse(concurrency);
+  if (!Number.isSafeInteger(count) || count < 0)
+    throw new RangeError("Invalid task count");
+  let next = 0;
+  let failed: { reason: unknown } | undefined;
+  const canStart = () => next < count && !signal?.aborted && !failed;
   async function worker() {
-    for (const item of queue) {
-      if (signal?.aborted) return;
-      await execute(item);
+    while (canStart()) {
+      try {
+        await execute(next++);
+      } catch (reason) {
+        // An uncaught error stops dispatch. Drain all in-flight work before returning.
+        failed ??= { reason };
+      }
     }
   }
-  await Promise.all(Array.from({ length: Math.min(items.length, limit) }, worker));
+  const workers: Promise<void>[] = [];
+  while (workers.length < concurrency && canStart()) {
+    workers.push(worker());
+    // Let cancellation and network completions run during a very large launch.
+    if (
+      workers.length % 256 === 0 &&
+      workers.length < concurrency &&
+      canStart()
+    )
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+  }
+  await Promise.all(workers);
+  if (failed) throw failed.reason;
 }

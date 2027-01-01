@@ -127,14 +127,18 @@ export function ApiDetectTab({
   } = useRunStream();
 
   const busy = quickDetecting || launchingForensic || Boolean(activeRunId);
-  const { concurrency, field } = useConcurrency({
+  const {
+    concurrency,
+    field,
+    valid: concurrencyValid,
+  } = useConcurrency({
     scope: checkTier === "quick" ? "operations" : "cases",
     disabled: busy,
   });
   const missingEndpoint = targetName
     ? !activeTarget
     : !baseUrl.trim() || !apiKey.trim();
-  const ready = !missingEndpoint && models.length > 0;
+  const ready = concurrencyValid && !missingEndpoint && models.length > 0;
   const canRetry = ready && !busy && current && models.includes(current.model);
   const reattachedRunIdRef = useRef<string | null>(null);
   const onStatusRef = useRef(onStatus);
@@ -671,7 +675,7 @@ export function ApiDetectTab({
             </button>
           )}
         </div>
-        {!ready && (
+        {concurrencyValid && !ready && (
           <p className="form-hint-inline warn mt-xs mb-0">
             {missingEndpoint
               ? t(

@@ -151,31 +151,34 @@ export async function runAdaptiveSequenceProbes(
   };
 
   const runSequence = async () => {
-  await runProbe(0);
-  await runProbe(1);
+    await runProbe(0);
+    await runProbe(1);
 
-  let analysis = scoreOutputs(outputs);
+    let analysis = scoreOutputs(outputs);
 
-  const shouldRunThird =
-    !options.signal?.aborted &&
-    outputs.length > 0 &&
-    analysis.decision !== "not_model" &&
-    (options.forceThirdProbe || analysis.followup.recommended) &&
-    challenge.questions.length >= 3;
+    const shouldRunThird =
+      !options.signal?.aborted &&
+      outputs.length > 0 &&
+      analysis.decision !== "not_model" &&
+      (options.forceThirdProbe || analysis.followup.recommended) &&
+      challenge.questions.length >= 3;
 
-  if (shouldRunThird) {
-    await runProbe(2);
-    analysis = scoreOutputs(outputs);
-  }
+    if (shouldRunThird) {
+      await runProbe(2);
+      analysis = scoreOutputs(outputs);
+    }
 
     return analysis;
   };
 
   // Cancellation can reject both branches in the same turn. Observe them
   // together and keep the model slot until both branches have settled.
-  const [sequence, ability] = await Promise.allSettled([runSequence(), abilityPromise]);
-  if (sequence.status==="rejected") throw sequence.reason;
-  if (ability.status==="rejected") throw ability.reason;
+  const [sequence, ability] = await Promise.allSettled([
+    runSequence(),
+    abilityPromise,
+  ]);
+  if (sequence.status === "rejected") throw sequence.reason;
+  if (ability.status === "rejected") throw ability.reason;
   return {
     protocol: seqProtocol,
     challenge,

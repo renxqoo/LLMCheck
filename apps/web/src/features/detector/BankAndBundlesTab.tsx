@@ -95,7 +95,11 @@ export function BankAndBundlesTab({
   const enrolling = [...enrollments.values()].some(
     ({ status }) => status === "pending" || status === "running",
   );
-  const { concurrency, field } = useConcurrency({
+  const {
+    concurrency,
+    field,
+    valid: concurrencyValid,
+  } = useConcurrency({
     scope: "operations",
     disabled: enrolling || syncingBank,
   });
@@ -553,7 +557,12 @@ export function BankAndBundlesTab({
           <button
             type="button"
             className="btn btn-primary"
-            disabled={enrolling || syncingBank || !enrollModels.length}
+            disabled={
+              !concurrencyValid ||
+              enrolling ||
+              syncingBank ||
+              !enrollModels.length
+            }
             onClick={() => void handleEnroll()}
           >
             <span>
@@ -566,7 +575,7 @@ export function BankAndBundlesTab({
             <button
               className="btn btn-secondary"
               type="button"
-              disabled={syncingBank}
+              disabled={syncingBank || !concurrencyValid}
               onClick={() => void handleEnroll(true)}
             >
               {t(

@@ -88,7 +88,16 @@ test("one monitor per model, retrying only failed models with the same names and
 test("monitor creation uses the requested batch width even when individual monitors inherit their plan", async () => {
   const models = Array.from({ length: 8 }, (_, i) => "model-" + i);
   const tasks = planMonitors("batch", models);
-  for (const concurrency of [1, 2, 5, 8, 20]) {
+  for (const concurrency of [
+    1,
+    2,
+    5,
+    8,
+    20,
+    21,
+    101,
+    Number.MAX_SAFE_INTEGER,
+  ]) {
     for (const override of [undefined, concurrency]) {
       let active = 0,
         peak = 0;

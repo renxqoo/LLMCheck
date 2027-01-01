@@ -1,4 +1,9 @@
-import { countCaseMatrixVariants, DEFAULT_CONCURRENCY } from "@llmcheck/spec";
+import {
+  countCaseMatrixVariants,
+  DEFAULT_CONCURRENCY,
+  ConcurrencySchema,
+  StabilityOptionsSchema,
+} from "@llmcheck/spec";
 import type {
   EvaluationRule,
   MetricCatalogEntry,
@@ -910,6 +915,30 @@ export function analyzeTestSetReadiness(
   const enabledProbes = def.probes.filter((p) => p.enabled !== false);
   const enabledSuites = new Set(enabledProbes.map((p) => p.suite));
 
+  if (!ConcurrencySchema.safeParse(def.defaults.concurrency).success) {
+    issues.push({
+      id: "concurrency",
+      severity: "error",
+      targetTab: "settings",
+      messageZh: "方案默认并发数必须为正整数。",
+      messageEn: "Enter a positive integer for default concurrency.",
+    });
+  }
+  if (
+    def.probes.some(
+      (p) =>
+        p.options?.stability &&
+        !StabilityOptionsSchema.safeParse(p.options.stability).success,
+    )
+  ) {
+    issues.push({
+      id: "stability",
+      severity: "error",
+      targetTab: "probes",
+      messageZh: "请检查压测探针的并发数与请求数。",
+      messageEn: "Check stress probe concurrency and request counts.",
+    });
+  }
   if (!draft.title.trim()) {
     issues.push({
       id: "missing-title",

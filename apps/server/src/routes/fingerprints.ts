@@ -62,9 +62,14 @@ export function createFingerprintRoutes(deps: FingerprintRoutesDeps): Hono {
 
   routes.post("/calibrations", async (c) => {
     const body = CalibrateInputSchema.parse(await parseJsonObject(c));
-    const job = engine.startCalibrationJob(body, {
-      allowEnvRefs: allowRemoteEnvRefs,
-    });
+    const launch = () =>
+      engine.startCalibrationJob(body, {
+        allowEnvRefs: allowRemoteEnvRefs,
+      });
+    const job =
+      c.req.query("wait") === "1"
+        ? await engine.whenAvailable(c.req.raw.signal, launch)
+        : launch();
     return c.json({ job }, 202);
   });
 

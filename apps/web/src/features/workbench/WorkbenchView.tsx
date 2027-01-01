@@ -218,7 +218,11 @@ export function WorkbenchView({
     ? (testSets.find((ts) => ts.name === state.testSetName.trim()) ?? null)
     : null;
 
-  const { override, field } = useConcurrency({
+  const {
+    override,
+    field,
+    valid: concurrencyValid,
+  } = useConcurrency({
     scope: "cases",
     disabled: launching || Boolean(activeRunId),
     defaultValue: activeTestSet?.defaultConcurrency,
@@ -230,11 +234,13 @@ export function WorkbenchView({
     : Boolean(state.baseUrl.trim()) && Boolean(state.apiKey.trim());
   const missingTestSet = Boolean(state.testSetName && !activeTestSet);
   const readyToPlan =
+    concurrencyValid &&
     !missingTestSet &&
     hasEndpoint &&
     parseCsvModels(state.modelsText).length > 0;
   // Invalidate the displayed estimate immediately when a selected record changes.
   const result =
+    concurrencyValid &&
     estimate?.state === state &&
     estimate.concurrency === override &&
     estimate.testSet === activeTestSet &&
@@ -647,6 +653,7 @@ export function WorkbenchView({
                   )}
                 </AlertBanner>
               ) : (
+                concurrencyValid &&
                 !readyToPlan && (
                   <div className="inset-tile mt-sm">
                     <div className="fw-semibold">

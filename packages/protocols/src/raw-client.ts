@@ -1,4 +1,4 @@
-import { SseStreamInspector } from "@llmcheck/wire-proxy";
+import { fetchProbe, SseStreamInspector } from "@llmcheck/wire-proxy";
 import { getProtocolAdapter } from "./adapters/registry.ts";
 import { diagnoseResponseIssue } from "./diagnostics.ts";
 import { createLinkedAbortController } from "./http/transport.ts";
@@ -74,7 +74,7 @@ export async function executeRawProtocolRequest(
   );
 
   try {
-    const response = await fetch(built.url, {
+    const response = await fetchProbe(built.url, {
       method: "POST",
       headers: built.headers,
       body: JSON.stringify(built.body),
@@ -252,7 +252,7 @@ export async function executeRawProtocolPayload(
   );
 
   try {
-    const resp = await fetch(built.url, {
+    const resp = await fetchProbe(built.url, {
       method: "POST",
       headers: built.headers,
       body: rawBody,
@@ -302,7 +302,7 @@ export async function executeAbortableStreamProbe(
   let chunksReceived = 0;
 
   try {
-    const resp = await fetch(built.url, {
+    const resp = await fetchProbe(built.url, {
       method: "POST",
       headers: built.headers,
       body: JSON.stringify(built.body),

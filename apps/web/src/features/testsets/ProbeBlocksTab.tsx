@@ -14,6 +14,7 @@ import {
   useI18n,
 } from "../../shared/i18n/index.tsx";
 import { toggleItem } from "../../shared/utils/collections.ts";
+import { StabilityFields } from "../../shared/ui/StabilityFields.tsx";
 import { CsvInput } from "./CsvInput.tsx";
 import {
   CORE_PROBE_SUITES,
@@ -512,81 +513,42 @@ export function ProbeBlocksTab({
                 )}
 
                 {probe.suite === "stability" && (
-                  <div className="inset-tile field-row-3 mb-0">
-                    <label className="field">
-                      {t("压测模式", "Stress Mode")}
-                      <select
-                        disabled={readOnly}
-                        value={stabOpts?.mode ?? "waves"}
-                        onChange={(e) =>
-                          updateProbe(idx, {
-                            options: {
-                              ...probe.options,
-                              stability: {
-                                ...stabOpts,
-                                mode: e.target.value as
-                                  "waves" | "ramp-up" | "soak",
+                  <div className="inset-tile">
+                    <StabilityFields
+                      value={stabOpts}
+                      disabled={readOnly}
+                      onChange={(stability) =>
+                        updateProbe(idx, {
+                          options: { ...probe.options, stability },
+                        })
+                      }
+                    />
+                    {(stabOpts?.mode ?? "waves") === "waves" && (
+                      <label className="field">
+                        {t("波次数", "Waves")}
+                        <input
+                          type="number"
+                          min={1}
+                          max={10}
+                          disabled={readOnly}
+                          value={stabOpts?.waves ?? 1}
+                          onChange={(e) =>
+                            updateProbe(idx, {
+                              options: {
+                                ...probe.options,
+                                stability: {
+                                  ...stabOpts,
+                                  waves: Math.max(
+                                    1,
+                                    Number(e.target.value) || 1,
+                                  ),
+                                },
                               },
-                            },
-                          })
-                        }
-                      >
-                        <option value="waves">
-                          {t("多波次脉冲 (waves)", "waves")}
-                        </option>
-                        <option value="ramp-up">
-                          {t("阶梯加压 (ramp-up)", "ramp-up")}
-                        </option>
-                        <option value="soak">
-                          {t("持续浸泡 (soak)", "soak")}
-                        </option>
-                      </select>
-                    </label>
-                    <label className="field">
-                      {t("并发请求数", "Concurrency")}
-                      <input
-                        type="number"
-                        min={1}
-                        max={50}
-                        disabled={readOnly}
-                        value={stabOpts?.concurrency ?? 4}
-                        onChange={(e) =>
-                          updateProbe(idx, {
-                            options: {
-                              ...probe.options,
-                              stability: {
-                                ...stabOpts,
-                                concurrency: Math.max(
-                                  1,
-                                  Number(e.target.value) || 4,
-                                ),
-                              },
-                            },
-                          })
-                        }
-                      />
-                    </label>
-                    <label className="field">
-                      {t("波次数", "Waves")}
-                      <input
-                        type="number"
-                        min={1}
-                        max={10}
-                        disabled={readOnly}
-                        value={stabOpts?.waves ?? 1}
-                        onChange={(e) =>
-                          updateProbe(idx, {
-                            options: {
-                              ...probe.options,
-                              stability: {
-                                ...stabOpts,
-                                waves: Math.max(1, Number(e.target.value) || 1),
-                              },
-                            },
-                          })
-                        }
-                      />
-                    </label>
+                            })
+                          }
+                        />
+                      </label>
+                    )}
                   </div>
                 )}
 

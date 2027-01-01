@@ -8,6 +8,7 @@ import {
 } from "@llmcheck/protocols";
 import {
   ALL_PROTOCOLS,
+  forEachConcurrent,
   hasReplayablePlan,
   LLMCheckError,
   RunPlanInputSchema,
@@ -30,6 +31,7 @@ import {
   buildSuiteCases,
   resolveStandardRubric,
   resolveSuitesForPlan,
+  type SuiteCaseDefinition,
 } from "@llmcheck/suites";
 import {
   redactHeaders,
@@ -137,6 +139,32 @@ function caseIdentity(
   c: Pick<CaseResult, "suiteId" | "caseId" | "model" | "driver" | "protocol">,
 ): string {
   return JSON.stringify([c.suiteId, c.caseId, c.model, c.driver, c.protocol]);
+}
+
+// The planner groups cases by model. Rotate their indices for dispatch only,
+// keeping each model's case order and the original sequence for reports.
+function caseDispatchOrder(
+  cases: readonly SuiteCaseDefinition[],
+  { concurrency, models }: RunPlanInput,
+) {
+  if (concurrency === 1 || models.length === 1) {
+    return [...cases.keys()];
+  }
+
+  const counts = new Map(models.map((model) => [model, 0]));
+  const rounds: number[][] = [];
+  const shared: number[] = [];
+  for (const [seq, { model }] of cases.entries()) {
+    const round = counts.get(model);
+    if (round === undefined) {
+      // Shared probes can use a separate model, e.g. embeddings.
+      shared.push(seq);
+    } else {
+      (rounds[round] ??= []).push(seq);
+      counts.set(model, round + 1);
+    }
+  }
+  return rounds.flat().concat(shared);
 }
 
 export class RunOrchestrator {
@@ -530,7 +558,6 @@ export class RunOrchestrator {
         const results: CaseResult[] = [];
         const fingerprintReports: FingerprintReport[] = [];
         const judgeTotals = { costUsd: 0, inputTokens: 0, outputTokens: 0 };
-        let caseSeq = 0;
         let finalized = false;
         let finalizedSummary: RunSummary | undefined;
 
@@ -627,25 +654,16 @@ export class RunOrchestrator {
             })),
           });
 
-          let cursor = 0;
-          let hasFatalWorkerError = false;
-          let fatalWorkerError: unknown;
-          const workerCount = Math.max(
-            1,
-            Math.min(input.concurrency, caseDefs.length),
-          );
-          const workers = Array.from({ length: workerCount }, async () => {
-            try {
-              while (
-                cursor < caseDefs.length &&
-                !abortController.signal.aborted
-              ) {
-                const def = caseDefs[cursor++];
-                if (!def) break;
+          let fatal = false;
+          await forEachConcurrent(
+            caseDispatchOrder(caseDefs, input),
+            input.concurrency,
+            async (seq) => {
+              try {
                 const caseResult = await executeSingleCase({
                   runId,
-                  seq: caseSeq++,
-                  def,
+                  seq,
+                  def: caseDefs[seq]!,
                   input,
                   conn,
                   knownSecrets,
@@ -679,7 +697,7 @@ export class RunOrchestrator {
                   onFingerprintReport: (report) =>
                     fingerprintReports.push(report),
                 });
-                if (hasFatalWorkerError) break;
+                if (fatal) return;
                 results.push(caseResult);
                 this.store.insertCaseResult(caseResult);
                 emitEvent({
@@ -689,28 +707,14 @@ export class RunOrchestrator {
                   type: "case.finished",
                   result: caseResult,
                 });
+              } catch (error) {
+                fatal = true;
+                abortController.abort(error);
+                throw error;
               }
-            } catch (workerErr) {
-              if (!hasFatalWorkerError) {
-                hasFatalWorkerError = true;
-                fatalWorkerError = workerErr;
-              }
-              if (!abortController.signal.aborted) {
-                abortController.abort(workerErr);
-              }
-              throw workerErr;
-            }
-          });
-          const settled = await Promise.allSettled(workers);
-          if (hasFatalWorkerError) {
-            throw fatalWorkerError;
-          }
-          const firstRejected = settled.find(
-            (r): r is PromiseRejectedResult => r.status === "rejected",
+            },
+            abortController.signal,
           );
-          if (firstRejected) {
-            throw firstRejected.reason;
-          }
 
           const scorecard = computeScorecard(
             results,

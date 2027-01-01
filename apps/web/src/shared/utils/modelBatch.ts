@@ -7,13 +7,18 @@ export async function runModelBatch<T>(
   onResult: (model: string, result: PromiseSettledResult<T>) => void,
   { concurrency, signal }: { concurrency: number; signal?: AbortSignal },
 ): Promise<void> {
-  await forEachConcurrent([...new Set(models)],concurrency,async model=>{
-    let result: PromiseSettledResult<T>;
-    try {
-      result = { status: "fulfilled", value: await execute(model) };
-    } catch (reason) {
-      result = { status: "rejected", reason };
-    }
-    if (!signal?.aborted) onResult(model, result);
-  },signal);
+  await forEachConcurrent(
+    [...new Set(models)],
+    concurrency,
+    async (model) => {
+      let result: PromiseSettledResult<T>;
+      try {
+        result = { status: "fulfilled", value: await execute(model) };
+      } catch (reason) {
+        result = { status: "rejected", reason };
+      }
+      if (!signal?.aborted) onResult(model, result);
+    },
+    signal,
+  );
 }

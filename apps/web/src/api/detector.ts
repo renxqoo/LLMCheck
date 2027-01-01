@@ -134,11 +134,14 @@ export const detectorApi = {
     ),
 
   startCalibrationJob: (input: CalibrateInput, signal?: AbortSignal) =>
-    reqJson<{ job: CalibrationJobRecord }>("/api/fingerprints/calibrations", {
-      method: "POST",
-      body: JSON.stringify(input),
-      ...(signal ? { signal } : {}),
-    }),
+    reqJson<{ job: CalibrationJobRecord }>(
+      "/api/fingerprints/calibrations?wait=1",
+      {
+        method: "POST",
+        body: JSON.stringify(input),
+        ...(signal ? { signal } : {}),
+      },
+    ),
 
   cancelCalibrationJob: (id: string) =>
     reqJson<{ job: CalibrationJobRecord }>(

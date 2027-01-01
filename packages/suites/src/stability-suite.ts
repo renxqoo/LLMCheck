@@ -1,5 +1,9 @@
 import {
+  DEFAULT_RAMP_CONCURRENCY_STEPS,
+  DEFAULT_STABILITY_CONCURRENCY,
+  forEachConcurrentIndex,
   mergeUsage,
+  resolveStabilityRequestsPerWave,
   type AssertionResult,
   type ErrorDiagnostic,
   type ProtocolId,
@@ -53,10 +57,10 @@ async function runConcurrentBatch(params: {
   const sampleDiagnostics: ErrorDiagnostic[] = [];
   const seenDiagCats = new Set<string>();
 
-  let nextIdx = 0;
-  const worker = async () => {
-    while (nextIdx < requestCount && !effSignal.aborted) {
-      const idx = nextIdx++;
+  await forEachConcurrentIndex(
+    requestCount,
+    concurrency,
+    async (idx) => {
       total += 1;
       try {
         const resp = await sendRaw(
@@ -96,7 +100,7 @@ async function runConcurrentBatch(params: {
       } catch (err) {
         if (effSignal.aborted) {
           total = Math.max(0, total - 1);
-          break;
+          return;
         }
         statusCounts.ERR = (statusCounts.ERR ?? 0) + 1;
         const errMsg = err instanceof Error ? err.message : String(err);
@@ -111,14 +115,8 @@ async function runConcurrentBatch(params: {
           sampleDiagnostics.push(diag);
         }
       }
-    }
-  };
-
-  await Promise.all(
-    Array.from(
-      { length: Math.min(concurrency, Math.max(1, requestCount)) },
-      () => worker(),
-    ),
+    },
+    effSignal,
   );
 
   return {
@@ -152,24 +150,20 @@ function estimateStabilityTokens(plan?: RunPlanInput): {
   const pressure = opts?.contextPressureTokens ?? 0;
   let totalReqs: number;
   if (mode === "ramp-up") {
-    const steps =
-      opts?.rampConcurrencySteps && opts.rampConcurrencySteps.length > 0
-        ? opts.rampConcurrencySteps
-        : [2, 4, 8, 16];
+    const steps = opts?.rampConcurrencySteps ?? DEFAULT_RAMP_CONCURRENCY_STEPS;
     totalReqs = steps.reduce(
-      (sum, c) => sum + Math.max(c, opts?.requestsPerWave ?? c * 2),
+      (sum, c) => sum + resolveStabilityRequestsPerWave(opts, c),
       0,
     );
   } else if (mode === "soak") {
-    const concurrency = opts?.concurrency ?? 4;
-    const perWave = Math.max(concurrency, opts?.requestsPerWave ?? 4);
+    const perWave = resolveStabilityRequestsPerWave(opts);
     const estWaves = Math.max(
       1,
       Math.ceil((opts?.soakDurationMs ?? 3000) / 1000),
     );
     totalReqs = perWave * estWaves;
   } else {
-    totalReqs = (opts?.requestsPerWave ?? 6) * (opts?.waves ?? 1);
+    totalReqs = resolveStabilityRequestsPerWave(opts) * (opts?.waves ?? 1);
   }
   const perReqIn = 40 + pressure;
   const perReqOut = Math.min(plan?.modelParams?.maxTokens ?? 128, 128);
@@ -226,8 +220,8 @@ export function buildStabilitySuiteCases(params: {
           okCount += b.ok;
           totalCount += b.total;
           totalUsage = mergeUsage(totalUsage, b.usage, ctx.protocol);
-          ttfts.push(...b.ttfts);
-          latencies.push(...b.latencies);
+          for (const sample of b.ttfts) ttfts.push(sample);
+          for (const sample of b.latencies) latencies.push(sample);
           mergeCounts(statusCounts, b.statusCounts);
           mergeCounts(errorBreakdown, b.errorBreakdown);
           for (const d of b.sampleDiagnostics) {
@@ -251,14 +245,13 @@ export function buildStabilitySuiteCases(params: {
 
         if (mode === "ramp-up") {
           const steps =
-            opts?.rampConcurrencySteps && opts.rampConcurrencySteps.length > 0
-              ? opts.rampConcurrencySteps
-              : [2, 4, 8, 16];
+            opts?.rampConcurrencySteps ?? DEFAULT_RAMP_CONCURRENCY_STEPS;
           let baselineP95: number | undefined;
-          for (let sIdx = 0; sIdx < steps.length; sIdx++) {
+          for (const step of steps) {
             if (ctx.signal.aborted) break;
-            const cLevel = steps[sIdx]!;
-            const reqs = Math.max(cLevel, opts?.requestsPerWave ?? cLevel * 2);
+            const reqs = resolveStabilityRequestsPerWave(opts, step);
+            // Never report a saturation knee at a level the wave couldn't reach.
+            const cLevel = Math.min(step, reqs);
             const batch = await runConcurrentBatch({
               concurrency: cLevel,
               requestCount: reqs,
@@ -310,7 +303,8 @@ export function buildStabilitySuiteCases(params: {
             }
           }
         } else if (mode === "soak") {
-          const concurrency = opts?.concurrency ?? 4;
+          const concurrency =
+            opts?.concurrency ?? DEFAULT_STABILITY_CONCURRENCY;
           const soakDurationMs = opts?.soakDurationMs ?? 3000;
           const deadline = Date.now() + soakDurationMs;
           const soakSignal = AbortSignal.any([
@@ -323,7 +317,7 @@ export function buildStabilitySuiteCases(params: {
           while (Date.now() < deadline && !soakSignal.aborted) {
             const batch = await runConcurrentBatch({
               concurrency,
-              requestCount: Math.max(concurrency, opts?.requestsPerWave ?? 4),
+              requestCount: resolveStabilityRequestsPerWave(opts),
               promptPrefix,
               tag: `SOAK_B${waveIdx}`,
               signal: soakSignal,
@@ -343,8 +337,9 @@ export function buildStabilitySuiteCases(params: {
           soakLatencyDriftSlope =
             computeLinearRegression(bucketAvgLatencies)?.slope;
         } else {
-          const concurrency = opts?.concurrency ?? 4;
-          const requestsPerWave = opts?.requestsPerWave ?? 6;
+          const concurrency =
+            opts?.concurrency ?? DEFAULT_STABILITY_CONCURRENCY;
+          const requestsPerWave = resolveStabilityRequestsPerWave(opts);
           const waves = opts?.waves ?? 1;
           for (let w = 0; w < waves; w++) {
             if (ctx.signal.aborted) break;

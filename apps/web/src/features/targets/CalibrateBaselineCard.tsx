@@ -99,10 +99,7 @@ export function CalibrateBaselineCard({
   const [startErrors, setStartErrors] = useState<string[]>([]);
   const [jobs, setJobs] = useState<CalibrationJobRecord[]>([]);
   const [expandedJobId, setExpandedJobId] = useState<string | null>(null);
-  const batch = useRef<{
-    controller: AbortController;
-    concurrency: number;
-  } | null>(null);
+  const batch = useRef<AbortController | null>(null);
   const [streamError, setStreamError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
   const releases = useRef(new Map<string, () => void>());
@@ -110,7 +107,11 @@ export function CalibrateBaselineCard({
   const historyJobs = jobs.filter((job) => job.status !== "running");
   const models = parseCsvModels(calModel);
   const busy = pending > 0 || running.length > 0;
-  const { concurrency, field } = useConcurrency({
+  const {
+    concurrency,
+    field,
+    valid: concurrencyValid,
+  } = useConcurrency({
     scope: "operations",
     disabled: busy,
   });
@@ -131,7 +132,7 @@ export function CalibrateBaselineCard({
       });
     return () => {
       ac.abort();
-      batch.current?.controller.abort();
+      batch.current?.abort();
       for (const release of activeWorkers.values()) release();
       activeWorkers.clear();
     };
@@ -212,7 +213,7 @@ export function CalibrateBaselineCard({
     setStartErrors([]);
     setPending(models.length);
     const ac = new AbortController();
-    batch.current = { controller: ac, concurrency };
+    batch.current = ac;
     let stale = false;
     await runCalibrationBatch(
       models,
@@ -389,7 +390,13 @@ export function CalibrateBaselineCard({
         <button
           type="button"
           className="btn btn-primary"
-          disabled={loading || busy || !hasEndpoint || !models.length}
+          disabled={
+            !concurrencyValid ||
+            loading ||
+            busy ||
+            !hasEndpoint ||
+            !models.length
+          }
           onClick={() => void handleCalibrate()}
         >
           <span>
@@ -405,12 +412,12 @@ export function CalibrateBaselineCard({
           </span>
           {!busy && <Icons.ArrowRight size={14} />}
         </button>
-        {pending > 0 && running.length === batch.current?.concurrency && (
+        {pending > 0 && (
           <button
             type="button"
             className="btn btn-secondary btn-sm"
             onClick={() => {
-              batch.current?.controller.abort();
+              batch.current?.abort();
               setPending(0);
             }}
           >

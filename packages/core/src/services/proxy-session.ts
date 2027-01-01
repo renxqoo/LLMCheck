@@ -22,7 +22,7 @@ import {
 export interface ProxySessionManagerOptions {
   readonly proxy: WireAuditProxy;
   readonly connectionResolver: ConnectionResolver;
-  readonly maxConcurrentRuns: number;
+  readonly maxConcurrentRuns?: number;
   readonly blockPrivateNetwork: boolean;
 }
 
@@ -134,10 +134,11 @@ function redactThrownError(
 export class ProxySessionManager {
   private readonly proxy: WireAuditProxy;
   private readonly connectionResolver: ConnectionResolver;
-  readonly maxConcurrentRuns: number;
+  readonly maxConcurrentRuns?: number;
   readonly blockPrivateNetwork: boolean;
 
   private activeSlots = 0;
+  private readonly slotWaiters = new Set<() => void>();
   private proxyStartPromise: Promise<void> | null = null;
   private disposed = false;
 
@@ -152,6 +153,13 @@ export class ProxySessionManager {
     return this.activeSlots;
   }
 
+  private get atCapacity(): boolean {
+    return (
+      this.maxConcurrentRuns !== undefined &&
+      this.activeSlots >= this.maxConcurrentRuns
+    );
+  }
+
   /**
    * Synchronously reserves a concurrency slot BEFORE any `await` so concurrent
    * callers cannot race past `maxConcurrentRuns`.
@@ -160,7 +168,7 @@ export class ProxySessionManager {
     if (this.disposed) {
       throw new LLMCheckError("CANCELLED", "Proxy session has been disposed");
     }
-    if (this.activeSlots >= this.maxConcurrentRuns) {
+    if (this.atCapacity) {
       throw new LLMCheckError(
         "RATE_LIMITED",
         errorMessage ??
@@ -170,8 +178,40 @@ export class ProxySessionManager {
     this.activeSlots += 1;
   }
 
+  // Batch launches reserve synchronously in tryReserveSlot. Check again after
+  // waking: a standalone operation may have taken the released slot first.
+  async whenAvailable<T>(
+    signal: AbortSignal,
+    launch: () => T | Promise<T>,
+  ): Promise<T> {
+    while (!this.disposed && !signal.aborted && this.atCapacity) {
+      await new Promise<void>((resolve) => {
+        const wake = () => {
+          this.slotWaiters.delete(wake);
+          signal.removeEventListener("abort", wake);
+          resolve();
+        };
+        this.slotWaiters.add(wake);
+        signal.addEventListener("abort", wake, { once: true });
+      });
+    }
+    try {
+      if (signal.aborted || this.disposed)
+        throw new LLMCheckError("CANCELLED", "Batch cancelled");
+      return launch();
+    } finally {
+      // Cancellation, invalid input or an idempotency hit may skip reservation.
+      this.wakeNext();
+    }
+  }
+
+  private wakeNext() {
+    if (!this.atCapacity) this.slotWaiters.values().next().value?.();
+  }
+
   releaseSlot(): void {
     this.activeSlots = Math.max(0, this.activeSlots - 1);
+    this.wakeNext();
   }
 
   async ensureProxyStarted(): Promise<void> {
@@ -224,6 +264,7 @@ export class ProxySessionManager {
 
   async stop(): Promise<void> {
     this.disposed = true;
+    for (const wake of this.slotWaiters) wake();
     const pendingStart = this.proxyStartPromise;
     this.proxyStartPromise = null;
     if (pendingStart) {

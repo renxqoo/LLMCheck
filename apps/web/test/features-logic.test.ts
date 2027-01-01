@@ -568,7 +568,17 @@ describe("Channel Checks validation", () => {
   test("every concurrency choice survives preview and launch without changing the pair count or budget", () => {
     const set = { name: "custom", id: "ts_a", version: 1 };
     for (const testSet of [null, set]) {
-      for (let concurrency = 1; concurrency <= 20; concurrency++) {
+      for (const concurrency of [
+        1,
+        2,
+        3,
+        8,
+        20,
+        21,
+        101,
+        1024,
+        Number.MAX_SAFE_INTEGER,
+      ]) {
         const result = validateChannelCheck(
           createValidCheckInput({
             models: ["a", "b", "c", "d"],

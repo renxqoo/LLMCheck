@@ -1,3 +1,4 @@
+import { fetchProbe } from "@llmcheck/wire-proxy";
 import type { AuthScheme } from "@llmcheck/spec";
 import { buildAuthHeaders, probeUrl } from "../adapters/helpers.ts";
 import { readResponseBytesWithLimit } from "../http/transport.ts";
@@ -20,7 +21,7 @@ export async function callAudioTts(params: {
 }> {
   const started = performance.now();
   const url = probeUrl(params, "/v1/audio/speech");
-  const resp = await fetch(url, {
+  const resp = await fetchProbe(url, {
     method: "POST",
     headers: buildAuthHeaders(params.apiKey, params.authScheme, "bearer", {
       "content-type": "application/json",
@@ -75,7 +76,7 @@ export async function callAudioStt(params: {
     new Blob([Buffer.from(params.wavBytes)], { type: "audio/wav" }),
     "probe.wav",
   );
-  const resp = await fetch(url, {
+  const resp = await fetchProbe(url, {
     method: "POST",
     headers: buildAuthHeaders(params.apiKey, params.authScheme, "bearer"),
     body: form,

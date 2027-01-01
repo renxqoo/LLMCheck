@@ -2,8 +2,14 @@ import { expect, spyOn, test } from "bun:test";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { SequenceDetectorAnalysis } from "@llmcheck/spec";
-import {buildRunPayload, createInitialWorkbenchState} from "../src/features/workbench/buildRunPayload.ts";
-import {ConcurrencyProvider,useConcurrency} from "../src/shared/ui/ConcurrencyField.tsx";
+import {
+  buildRunPayload,
+  createInitialWorkbenchState,
+} from "../src/features/workbench/buildRunPayload.ts";
+import {
+  ConcurrencyProvider,
+  useConcurrency,
+} from "../src/shared/ui/ConcurrencyField.tsx";
 import { ConcurrencySchema, DetectorBatchSchema } from "@llmcheck/spec";
 import { ModelCatalog } from "../src/shared/ui/ModelDiscoveryPicker.tsx";
 import {
@@ -101,14 +107,15 @@ test("cancellation preserves completed results, suppresses late replies and neve
       const ac = new AbortController();
       const started: string[] = [];
       const settled: string[] = [];
-      const release=Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
       if (!cutoff) ac.abort();
       await runModelBatch(
         ids,
         async (model) => {
           started.push(model);
           // Hold all but the first worker so completion order is deterministic.
-          if (model !== "a" && limit>1 && model!==ids[limit]) await release.promise;
+          if (model !== "a" && limit > 1 && model !== ids[limit])
+            await release.promise;
           return model;
         },
         (model) => {
@@ -121,7 +128,7 @@ test("cancellation preserves completed results, suppresses late replies and neve
         { concurrency: limit, signal: ac.signal },
       );
       expect(started).toEqual(ids.slice(0, cutoff ? cutoff + limit - 1 : 0));
-      expect(settled).toEqual(["a",ids[limit]!].slice(0, cutoff));
+      expect(settled).toEqual(["a", ids[limit]!].slice(0, cutoff));
     }
 });
 
@@ -162,16 +169,35 @@ test("quick detection keeps claims, reports and errors attached to the originati
     mode: "standard",
   } as const;
   const ac = new AbortController();
-  const fixture = spyOn(globalThis,"fetch").mockImplementation(Object.assign(async (_url: RequestInfo|URL,init?:RequestInit)=>{
-    const body=JSON.parse(String(init?.body));
-    requests.push(...body.models);
-    const frame=(event:string,data:unknown)=>`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
-    return new Response(models.map(model=>frame("running",{model})).join("")+
-      [...models].reverse().map(model=>model==="stale" ?
-        frame("failed",{model,status:409,error:{message:"changed",code:"RUN_CONFLICT"}}):
-        frame("result",{model,value:{analysis:reply(model)}})
-      ).join(""));
-  },{preconnect:fetch.preconnect}));
+  const fixture = spyOn(globalThis, "fetch").mockImplementation(
+    Object.assign(
+      async (_url: RequestInfo | URL, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body));
+        requests.push(...body.models);
+        const frame = (event: string, data: unknown) =>
+          `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+        return new Response(
+          models.map((model) => frame("running", { model })).join("") +
+            [...models]
+              .reverse()
+              .map((model) =>
+                model === "stale"
+                  ? frame("failed", {
+                      model,
+                      status: 409,
+                      error: { message: "changed", code: "RUN_CONFLICT" },
+                    })
+                  : frame("result", {
+                      model,
+                      value: { analysis: reply(model) },
+                    }),
+              )
+              .join(""),
+        );
+      },
+      { preconnect: fetch.preconnect },
+    ),
+  );
   try {
     for (let offset = 0; offset < models.length; offset++) {
       const order = models.slice(offset).concat(models.slice(0, offset));
@@ -186,10 +212,15 @@ test("quick detection keeps claims, reports and errors attached to the originati
       );
       expect(summary).toEqual({ flagged: 1, failed: 2, conflict: true });
       expect(requests).toEqual(order);
-      const [url,init]=fixture.mock.calls[offset]!;
+      const [url, init] = fixture.mock.calls[offset]!;
       expect(url).toBe("/api/detector/batch");
       expect(init?.signal).toBe(ac.signal);
-      expect(JSON.parse(String(init?.body))).toEqual({kind:"check",models:order,settings:options,concurrency:4});
+      expect(JSON.parse(String(init?.body))).toEqual({
+        kind: "check",
+        models: order,
+        settings: options,
+        concurrency: 4,
+      });
       for (const model of order) {
         const rows = results.filter((row) => row.model === model);
         expect(rows.map((row) => row.status)).toEqual([
@@ -219,42 +250,100 @@ test("quick detection keeps claims, reports and errors attached to the originati
   }
 });
 
-test("a disconnected batch preserves delivered results and reports pending IDs without replaying the POST", async()=>{
- const fixture=spyOn(globalThis,"fetch").mockResolvedValue(new Response(
-   'event: result\ndata: '+JSON.stringify({model:"done",value:{analysis:reply("done")}})+'\n\nevent: running\ndata: {"model":"active"}\n\n'
- ));
- try{
-   const results:QuickResult[]=[];
-   const summary=await runQuickBatch(["done","active","queued"],{protocol:"openai-chat",targetName:"saved"},1,new AbortController().signal,row=>results.push(row));
-   expect(fixture).toHaveBeenCalledTimes(1);
-   expect(summary.failed).toBe(2);
-   expect(results.map(({model,status})=>[model,status])).toEqual([["done","completed"],["active","running"],["active","failed"],["queued","failed"]]);
- } finally{fixture.mockRestore();}
+test("a disconnected batch preserves delivered results and reports pending IDs without replaying the POST", async () => {
+  const fixture = spyOn(globalThis, "fetch").mockResolvedValue(
+    new Response(
+      "event: result\ndata: " +
+        JSON.stringify({ model: "done", value: { analysis: reply("done") } }) +
+        '\n\nevent: running\ndata: {"model":"active"}\n\n',
+    ),
+  );
+  try {
+    const results: QuickResult[] = [];
+    const summary = await runQuickBatch(
+      ["done", "active", "queued"],
+      { protocol: "openai-chat", targetName: "saved" },
+      1,
+      new AbortController().signal,
+      (row) => results.push(row),
+    );
+    expect(fixture).toHaveBeenCalledTimes(1);
+    expect(summary.failed).toBe(2);
+    expect(results.map(({ model, status }) => [model, status])).toEqual([
+      ["done", "completed"],
+      ["active", "running"],
+      ["active", "failed"],
+      ["queued", "failed"],
+    ]);
+  } finally {
+    fixture.mockRestore();
+  }
 });
 
-test("the workspace supports every run concurrency and inherits playbook defaults until overridden",()=>{
-  const state={...createInitialWorkbenchState(""),modelsText:"a,b"};
-  const playbook={id:"ts",name:"test",version:1};
-  for(const plan of [null,playbook]){
-    const input={...state,testSetName:plan?.name??""};
-    const automatic=buildRunPayload(input,plan,null);
-    if(plan) expect(automatic).not.toHaveProperty("concurrency");
+test("the workspace supports every run concurrency and inherits playbook defaults until overridden", () => {
+  const state = { ...createInitialWorkbenchState(""), modelsText: "a,b" };
+  const playbook = { id: "ts", name: "test", version: 1 };
+  for (const plan of [null, playbook]) {
+    const input = { ...state, testSetName: plan?.name ?? "" };
+    const automatic = buildRunPayload(input, plan, null);
+    if (plan) expect(automatic).not.toHaveProperty("concurrency");
     else expect(automatic.concurrency).toBe(3);
-    for(let n=1;n<=20;n++){
-      expect(buildRunPayload(input,plan,null,n).concurrency).toBe(n);
+    for (const n of [
+      1,
+      2,
+      3,
+      8,
+      20,
+      21,
+      51,
+      301,
+      65536,
+      Number.MAX_SAFE_INTEGER,
+    ]) {
+      expect(buildRunPayload(input, plan, null, n).concurrency).toBe(n);
     }
   }
-  for(const n of [0,1.25,-1,21,Infinity,NaN,"5"]){
+  for (const n of [
+    0,
+    1.25,
+    -1,
+    Number.MAX_SAFE_INTEGER + 1,
+    Infinity,
+    NaN,
+    "5",
+  ]) {
     expect(ConcurrencySchema.safeParse(n).success).toBe(false);
-    expect(DetectorBatchSchema.safeParse({kind:"check",settings:{targetName:"saved"},models:["a"],concurrency:n}).success).toBe(false);
+    expect(
+      DetectorBatchSchema.safeParse({
+        kind: "check",
+        settings: { targetName: "saved" },
+        models: ["a"],
+        concurrency: n,
+      }).success,
+    ).toBe(false);
   }
-  function Fixture({scope}:{scope:"operations"|"cases"}){
-    const {concurrency,field}=useConcurrency({scope,defaultValue:9});
-    return React.createElement("div",{"data-limit":concurrency},field);
+  function Fixture({ scope }: { scope: "operations" | "cases" }) {
+    const { concurrency, field } = useConcurrency({ scope, defaultValue: 101 });
+    return React.createElement("div", { "data-limit": concurrency }, field);
   }
-  for(const scope of ["operations","cases"] as const){
-    const html=renderToStaticMarkup(React.createElement(ConcurrencyProvider,{capacity:5,children:React.createElement(Fixture,{scope})}));
-    expect(html).toContain('data-limit="'+(scope==="operations"?5:9)+'"');
-    expect(html.match(/<option /g)).toHaveLength(21);
+  for (const scope of ["operations", "cases"] as const) {
+    for (const capacity of [undefined, 5, 200]) {
+      const html = renderToStaticMarkup(
+        React.createElement(ConcurrencyProvider, {
+          capacity,
+          children: React.createElement(Fixture, { scope }),
+        }),
+      );
+      expect(html).toContain(
+        'data-limit="' +
+          (scope === "operations" && capacity === 5 ? 5 : 101) +
+          '"',
+      );
+      expect(html).toContain('type="number"');
+      expect(html).toContain('min="1"');
+      expect(html).toContain('step="1"');
+      expect(html).not.toContain(" max=");
+      expect(html).not.toContain("<select");
+    }
   }
 });

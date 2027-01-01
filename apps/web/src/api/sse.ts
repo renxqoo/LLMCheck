@@ -38,20 +38,22 @@ export function parseSseErrorData(data: string): SseErrorPayload {
   return { message: data || "SSE stream error" };
 }
 
-export async function* readSseFrames(body:ReadableStream<Uint8Array>){
-  const reader=body.getReader();
-  const decoder=new TextDecoder();
-  const frames=new SseDecoder();
-  try{
-    while(true){
-      const {done,value}=await reader.read();
-      if(done)return;
-      for (const frame of frames.push(decoder.decode(value,{stream:true}))) {
-        if(!frame.isComment) yield frame;
+export async function* readSseFrames(body: ReadableStream<Uint8Array>) {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  const frames = new SseDecoder();
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) return;
+      for (const frame of frames.push(
+        decoder.decode(value, { stream: true }),
+      )) {
+        if (!frame.isComment) yield frame;
       }
     }
-  } finally{
-    await reader.cancel().catch(()=>undefined);
+  } finally {
+    await reader.cancel().catch(() => undefined);
   }
 }
 
@@ -154,7 +156,7 @@ export function subscribeEvents(
       }
 
       if (resp.body) {
-        for await (const frame of readSseFrames(resp.body)){
+        for await (const frame of readSseFrames(resp.body)) {
           if (ac.signal.aborted) return;
           const result = deliver(frame, lastSeq);
           if (result === "done") return finish();

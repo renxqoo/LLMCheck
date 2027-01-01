@@ -2,6 +2,8 @@ import { createInterface } from "node:readline/promises";
 import { stdin as defaultIn, stdout as defaultOut } from "node:process";
 import {
   ALL_PROTOCOLS,
+  ConcurrencySchema,
+  DEFAULT_CONCURRENCY,
   DriverIdSchema,
   PresetIdSchema,
   ProtocolIdSchema,
@@ -100,6 +102,13 @@ export async function runInteractiveWizard(
     const budgetRaw =
       (await ask("Max budget cap in USD [1.00]: ")).trim() || "1.00";
 
+    const concurrency = ConcurrencySchema.parse(
+      Number(
+        (
+          await ask(`Concurrency (positive integer) [${DEFAULT_CONCURRENCY}]: `)
+        ).trim() || DEFAULT_CONCURRENCY,
+      ),
+    );
     const planInput: RunPlanInput = {
       targetName,
       baseUrl,
@@ -109,7 +118,7 @@ export async function runInteractiveWizard(
       crossProtocolMatrix: false,
       drivers,
       preset,
-      concurrency: 3,
+      concurrency,
       budget: {
         maxUsd: Math.max(0.01, Number(budgetRaw) || 1.0),
       },

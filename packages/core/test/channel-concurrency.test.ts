@@ -20,14 +20,21 @@ const input = {
   maxUsd: 0.25,
 };
 
-test("channel checks use the shared bounds, keeping each child run serial even for a custom playbook", () => {
+test("channel checks accept positive integer limits, keeping each child run serial even for a custom playbook", () => {
   expect(ChannelCheckSchema.parse(input).concurrency).toBe(DEFAULT_CONCURRENCY);
-  for (const concurrency of [0, 1.1, -1, 21, "8", null]) {
+  for (const concurrency of [
+    0,
+    1.1,
+    -1,
+    Number.MAX_SAFE_INTEGER + 1,
+    "8",
+    null,
+  ]) {
     expect(
       ChannelCheckSchema.safeParse({ ...input, concurrency }).success,
     ).toBe(false);
   }
-  for (let concurrency = 1; concurrency <= 20; concurrency++) {
+  for (const concurrency of [1, 8, 20, 21, 51, 500, Number.MAX_SAFE_INTEGER]) {
     for (const testSetName of [undefined, "custom"]) {
       const check = ChannelCheckSchema.parse({
         ...input,
@@ -47,6 +54,72 @@ async function until(done: () => boolean) {
   while (!done() && Date.now() < deadline) await Bun.sleep(3);
   expect(done()).toBe(true);
 }
+
+test("default capacity lets three batches run together and only evicts finished reports", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "channel-shared-"));
+  const engine = new RelayAuditEngine({
+    storeOptions: { dataDir, dbPath: ":memory:" },
+  });
+  const checks = new ChannelCheckService(engine, { maxRetainedBatches: 2 });
+  const batchSizes = [23, 1, 2];
+  const gates = batchSizes.map(() => Promise.withResolvers<void>());
+  const started = new Set<string>();
+  const relay = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      const { model } = (await req.json()) as { model: string };
+      started.add(model);
+      await gates[Number(model[0])]!.promise;
+      return Response.json({
+        id: "fixture",
+        choices: [
+          {
+            message: { role: "assistant", content: "66" },
+            finish_reason: "stop",
+          },
+        ],
+      });
+    },
+  });
+  try {
+    const reports = await Promise.all(
+      batchSizes.map((size, i) =>
+        checks.start({
+          ...input,
+          connections: [{ baseUrl: relay.url.origin, apiKey: "fixture" }],
+          models: Array.from({ length: size }, (_, j) => i + "-model-" + j),
+          rounds: 1,
+          concurrency: Number.MAX_SAFE_INTEGER,
+        }),
+      ),
+    );
+    // Hold all first requests until the full set is in flight, including a batch larger than 20.
+    const count = batchSizes.reduce((sum, n) => sum + n, 0);
+    await until(() => started.size === count);
+    expect(checks.list()).toHaveLength(3);
+    for (const i of [1, 2, 0]) {
+      const id = reports[i]!.id;
+      gates[i]!.resolve();
+      await until(() => checks.report(id).status === "completed");
+      expect(
+        checks.report(id).samples.every((s) => s.state === "completed"),
+      ).toBe(true);
+    }
+    expect(
+      checks
+        .list()
+        .map((r) => r.id)
+        .sort(),
+    ).toEqual([reports[0]!.id, reports[2]!.id].sort());
+  } finally {
+    for (const gate of gates) gate.resolve();
+    await checks.close();
+    await engine.dispose();
+    await relay.stop(true);
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
 
 test("channel pairs fill the chosen number of slots, wait between rounds and share capacity across batches", async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "channel-slots-"));
@@ -89,7 +162,7 @@ test("channel pairs fill the chosen number of slots, wait between rounds and sha
         protocols: ["openai-chat"],
       });
     }
-    for (const concurrency of [1, 3, 5, 8, 20]) {
+    for (const concurrency of [1, 3, 5, 8, 20, 51, Number.MAX_SAFE_INTEGER]) {
       const connections =
         concurrency === 5
           ? [{ targetName: "east" }, { targetName: "west" }]
@@ -118,6 +191,36 @@ test("channel pairs fill the chosen number of slots, wait between rounds and sha
       expect(requests).toBe(pairs * 2);
       expect(peak).toBe(limit);
     }
+
+    // A standalone run shares the engine with this batch. No pair may
+    // be reported as a failed upstream just because the engine is busy.
+    hold = Promise.withResolvers<void>();
+    requests = peak = 0;
+    const standalone = await engine.startRun(
+      channelPlan(
+        ChannelCheckSchema.parse(input),
+        input.connections[0]!,
+        "standalone",
+      ),
+    );
+    await until(() => active === 1);
+    const mixed = await checks.start({
+      ...input,
+      concurrency: capacity,
+      rounds: 1,
+    });
+    await until(() => active === capacity);
+    expect(
+      checks.report(mixed.id).samples.filter((s) => s.state === "pending"),
+    ).toHaveLength(1);
+    hold.resolve();
+    await standalone.done;
+    await until(() => checks.report(mixed.id).status === "completed");
+    expect(
+      checks.report(mixed.id).samples.every((s) => s.state === "completed"),
+    ).toBe(true);
+    expect(peak).toBe(capacity);
+    expect(requests).toBe(input.models.length + 1);
 
     // A slow first model must not block idle workers within its round. It
     // must prevent another round from overlapping this one.

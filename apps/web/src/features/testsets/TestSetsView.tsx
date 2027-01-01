@@ -1,4 +1,4 @@
-import { ConcurrencySelect } from "../../shared/ui/ConcurrencyField.tsx";
+import { PositiveIntegerInput } from "../../shared/ui/ConcurrencyField.tsx";
 import React, {
   useCallback,
   useEffect,
@@ -8,6 +8,7 @@ import React, {
 } from "react";
 import {
   ALL_PROTOCOLS,
+  DEFAULT_CONCURRENCY,
   TestSetCreateInputSchema,
   type AiJudgeRef,
   type BaselineRecord,
@@ -1934,7 +1935,7 @@ export function TestSetsView({
                     <div className="field-row-3 mb-0">
                       <label className="field">
                         {t("方案默认并发数", "Default concurrency")}
-                        <ConcurrencySelect
+                        <PositiveIntegerInput
                           value={defaults.concurrency}
                           onChange={(value) =>
                             patchDraft((prev) => ({
@@ -1943,7 +1944,7 @@ export function TestSetsView({
                                 ...prev.definition,
                                 defaults: {
                                   ...prev.definition.defaults,
-                                  concurrency: value!,
+                                  concurrency: value ?? DEFAULT_CONCURRENCY,
                                 },
                               },
                             }))

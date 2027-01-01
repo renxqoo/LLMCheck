@@ -1,3 +1,4 @@
+import { fetchProbe } from "@llmcheck/wire-proxy";
 import type { AuthScheme, ProtocolId } from "@llmcheck/spec";
 import { asRecord, buildAuthHeaders, probeUrl } from "../adapters/helpers.ts";
 import { parseJsonObject } from "../json.ts";
@@ -36,7 +37,7 @@ export async function callModelsList(params: {
     headers = buildAuthHeaders(params.apiKey, params.authScheme, "bearer");
   }
 
-  const resp = await fetch(url, {
+  const resp = await fetchProbe(url, {
     method: "GET",
     headers,
     signal: params.signal,
@@ -147,7 +148,7 @@ export async function callCountTokens(params: {
     };
   }
 
-  const resp = await fetch(url, {
+  const resp = await fetchProbe(url, {
     method: "POST",
     headers,
     body: JSON.stringify(body),
@@ -202,7 +203,7 @@ export async function callModeration(params: {
 }> {
   const started = performance.now();
   const url = probeUrl(params, "/v1/moderations");
-  const resp = await fetch(url, {
+  const resp = await fetchProbe(url, {
     method: "POST",
     headers: buildAuthHeaders(params.apiKey, params.authScheme, "bearer", {
       "content-type": "application/json",
@@ -261,7 +262,7 @@ export async function callRerank(params: {
 }> {
   const started = performance.now();
   const url = probeUrl(params, "/v1/rerank");
-  const resp = await fetch(url, {
+  const resp = await fetchProbe(url, {
     method: "POST",
     headers: buildAuthHeaders(params.apiKey, params.authScheme, "bearer", {
       "content-type": "application/json",
@@ -348,7 +349,7 @@ export async function callFilesLifecycle(params: {
     "llmcheck-probe.jsonl",
   );
 
-  const uploadResp = await fetch(probeUrl(params, "/v1/files"), {
+  const uploadResp = await fetchProbe(probeUrl(params, "/v1/files"), {
     method: "POST",
     headers,
     body: form,
@@ -384,7 +385,7 @@ export async function callFilesLifecycle(params: {
   let deleteOk = false;
   let lifecycleError: string | undefined;
   try {
-    const getResp = await fetch(
+    const getResp = await fetchProbe(
       probeUrl(params, `/v1/files/${encodeURIComponent(fileId)}`),
       {
         method: "GET",
@@ -403,7 +404,7 @@ export async function callFilesLifecycle(params: {
   } finally {
     try {
       // Independent short cleanup timeout so even aborted runs delete the uploaded probe file
-      const delResp = await fetch(
+      const delResp = await fetchProbe(
         probeUrl(params, `/v1/files/${encodeURIComponent(fileId)}`),
         {
           method: "DELETE",
@@ -454,7 +455,7 @@ export async function callBatchesListProbe(params: {
 }> {
   const started = performance.now();
   const url = probeUrl(params, "/v1/batches", "?limit=1");
-  const resp = await fetch(url, {
+  const resp = await fetchProbe(url, {
     method: "GET",
     headers: buildAuthHeaders(params.apiKey, params.authScheme, "bearer"),
     signal: params.signal,

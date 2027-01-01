@@ -1,5 +1,10 @@
 import { randomUUID } from "node:crypto";
-import type { AlertWebhook, MonitorRecord, MonitorTick } from "@llmcheck/spec";
+import {
+  forEachConcurrent,
+  type AlertWebhook,
+  type MonitorRecord,
+  type MonitorTick,
+} from "@llmcheck/spec";
 import {
   redactSecretsInText,
   redactUrl,
@@ -217,21 +222,16 @@ export async function dispatchMonitorAlerts(
   const maxConcurrency = Number.isFinite(params.maxConcurrency)
     ? Math.max(1, Math.floor(params.maxConcurrency!))
     : DEFAULT_WEBHOOK_CONCURRENCY;
-  const workerCount = Math.min(maxConcurrency, webhooks.length);
-
-  let nextIndex = 0;
-  const workers = Array.from({ length: workerCount }, async () => {
-    while (nextIndex < webhooks.length) {
-      if (params.signal?.aborted) break;
-      const webhook = webhooks[nextIndex++];
-      if (!webhook) break;
+  await forEachConcurrent(
+    webhooks,
+    maxConcurrency,
+    async (webhook) => {
       try {
         await deliverSingleWebhook(webhook, params, delays, doFetch);
       } catch {
-        // Isolate single-webhook failure so sibling webhooks continue delivering
+        // Isolate a failed delivery from the other webhooks.
       }
-    }
-  });
-
-  await Promise.allSettled(workers);
+    },
+    params.signal,
+  );
 }

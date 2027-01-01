@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { ConcurrencySchema } from "./concurrency.ts";
 import { SequenceChallengeProtocolSchema } from "./fingerprint.ts";
 import {
   LongTaskTemplateSchema,
@@ -160,21 +161,36 @@ export const MultimodalOptionsSchema = z.object({
 });
 export type MultimodalOptions = z.infer<typeof MultimodalOptionsSchema>;
 
+export const DEFAULT_STABILITY_CONCURRENCY = 4;
+export const DEFAULT_RAMP_CONCURRENCY_STEPS = [2, 4, 8, 16] as const;
+
 export const StabilityOptionsSchema = z.object({
   mode: z.enum(["waves", "ramp-up", "soak"]).optional(),
-  concurrency: z.number().int().min(1).max(50).default(4),
-  requestsPerWave: z.number().int().min(1).max(200).optional(),
+  concurrency: ConcurrencySchema.default(DEFAULT_STABILITY_CONCURRENCY),
+  requestsPerWave: z.number().int().positive().optional(),
   waves: z.number().int().min(1).max(10).default(1),
-  rampConcurrencySteps: z
-    .array(z.number().int().min(1).max(64))
-    .min(1)
-    .max(20)
-    .optional(),
+  rampConcurrencySteps: z.array(ConcurrencySchema).min(1).max(20).optional(),
   soakDurationMs: z.number().int().min(100).max(3_600_000).optional(),
   contextPressureTokens: z.number().int().min(0).max(200_000).optional(),
   maxP95TtftMs: z.number().positive().default(5000),
 });
 export type StabilityOptions = z.infer<typeof StabilityOptionsSchema>;
+
+/** Keep the workload independent of user-supplied parallelism. */
+export function resolveStabilityRequestsPerWave(
+  options?: Partial<StabilityOptions>,
+  rampStep?: number,
+): number {
+  if (options?.requestsPerWave !== undefined) return options.requestsPerWave;
+  if (options?.mode === "soak") return 4;
+  if (options?.mode !== "ramp-up") return 6;
+  // The built-in ladder samples each level twice. Custom ladders get a fixed
+  // request count by default, even if a caller specifies a very large level.
+  const level = DEFAULT_RAMP_CONCURRENCY_STEPS.find(
+    (step) => step === rampStep,
+  );
+  return !options.rampConcurrencySteps && level ? level * 2 : 16;
+}
 
 export const ModelParamsSchema = z.object({
   temperature: z.number().min(0).max(2).optional(),

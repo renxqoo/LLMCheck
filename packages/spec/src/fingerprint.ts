@@ -1,5 +1,5 @@
 import { z } from "zod";
-import {ConcurrencySchema} from "./concurrency.ts";
+import { ConcurrencySchema } from "./concurrency.ts";
 import { HttpUrlSchema, ProtocolIdSchema } from "./protocols.ts";
 import { TargetConnectionSchema } from "./target.ts";
 
@@ -490,18 +490,25 @@ export type DetectorEnrollInput = z.infer<typeof DetectorEnrollInputSchema>;
 // One HTTP stream per batch. Individual IDs are checked against the single-model
 // schema at dispatch, so one unsupported ID does not reject its siblings.
 const BatchModelId = z.string().trim().min(1);
-export const DetectorBatchSchema = z.discriminatedUnion("kind",[
+export const DetectorBatchSchema = z.discriminatedUnion("kind", [
   z.strictObject({
-    kind:z.literal("check"),
-    settings:DetectorCheckSettings,
-    models:z.array(BatchModelId).min(1),
-    concurrency:ConcurrencySchema,
+    kind: z.literal("check"),
+    settings: DetectorCheckSettings,
+    models: z.array(BatchModelId).min(1),
+    concurrency: ConcurrencySchema,
   }),
   z.strictObject({
-    kind:z.literal("enroll"),
-    settings:DetectorEnrollSettings,
-    models:z.array(z.object({modelId:BatchModelId,family:DetectorEnrollInputSchema.shape.family})).min(1),
-    concurrency:ConcurrencySchema,
+    kind: z.literal("enroll"),
+    settings: DetectorEnrollSettings,
+    models: z
+      .array(
+        z.object({
+          modelId: BatchModelId,
+          family: DetectorEnrollInputSchema.shape.family,
+        }),
+      )
+      .min(1),
+    concurrency: ConcurrencySchema,
   }),
 ]);
 export type DetectorBatchRequest = z.input<typeof DetectorBatchSchema>;

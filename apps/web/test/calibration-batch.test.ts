@@ -1,9 +1,5 @@
 import { expect, spyOn, test } from "bun:test";
-import {
-  DEFAULT_CONCURRENCY,
-  MAX_CONCURRENCY,
-  type CalibrateInput,
-} from "@llmcheck/spec";
+import { DEFAULT_CONCURRENCY, type CalibrateInput } from "@llmcheck/spec";
 import { api } from "../src/api/index.ts";
 import { runCalibrationBatch } from "../src/features/targets/CalibrateBaselineCard.tsx";
 import { buildRunConnection } from "../src/shared/utils/runConnection.ts";
@@ -110,11 +106,8 @@ test("stopping the calibration queue does not submit the pending models", async 
   const requests: CalibrateInput[] = [];
   const fixture = startFixture(requests);
   try {
-    const models = Array.from(
-      { length: MAX_CONCURRENCY + 1 },
-      (_, idx) => "model-" + idx,
-    );
-    for (let concurrency = 1; concurrency <= MAX_CONCURRENCY; concurrency++) {
+    const models = Array.from({ length: 66 }, (_, idx) => "model-" + idx);
+    for (const concurrency of [1, 2, 3, 8, 19, 20, 21, 32, 51, 65]) {
       requests.length = 0;
       const ac = new AbortController();
       await runCalibrationBatch(

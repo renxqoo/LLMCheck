@@ -1,5 +1,9 @@
 import type { AuthScheme, ProtocolId } from "@llmcheck/spec";
-import { joinGeminiUrl, validateOutboundUrl } from "@llmcheck/wire-proxy";
+import {
+  fetchProbe,
+  joinGeminiUrl,
+  validateOutboundUrl,
+} from "@llmcheck/wire-proxy";
 import { asRecord, buildAuthHeaders, probeUrl } from "../adapters/helpers.ts";
 import {
   abortableSleep,
@@ -128,7 +132,7 @@ export async function pollAsyncJob<TState>(
       await abortableSleep(options.pollIntervalMs, signal);
       if (signal.aborted || performance.now() >= deadline) return interrupted();
       pollCount += 1;
-      const pollResp = await fetch(options.pollUrl, {
+      const pollResp = await fetchProbe(options.pollUrl, {
         headers: options.headers,
         signal,
         redirect: "manual",
@@ -191,7 +195,7 @@ export async function callGeminiVideoLro(
     `/models/${encodeURIComponent(bareModel)}:predictLongRunning`,
     keyQs,
   );
-  const submitResp = await fetch(submitUrl, {
+  const submitResp = await fetchProbe(submitUrl, {
     method: "POST",
     headers: { ...authHeaders, "content-type": "application/json" },
     body: JSON.stringify({ instances: [{ prompt: params.prompt }] }),
@@ -392,7 +396,7 @@ export async function callOpenAiVideoJob(
     "bearer",
   );
   const submitUrl = probeUrl(params, "/v1/videos");
-  const submitResp = await fetch(submitUrl, {
+  const submitResp = await fetchProbe(submitUrl, {
     method: "POST",
     headers: { ...authHeaders, "content-type": "application/json" },
     body: JSON.stringify({
@@ -481,7 +485,7 @@ export async function callOpenAiVideoJob(
   }
 
   const { state: finalStatus, pollCount } = pollOutcome;
-  const dlResp = await fetch(
+  const dlResp = await fetchProbe(
     probeUrl(params, `/v1/videos/${encodeURIComponent(jobId)}/content`),
     {
       headers: authHeaders,

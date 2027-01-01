@@ -10,8 +10,8 @@ import {
   SequenceAnalyzeInputSchema,
   SequenceChallengeRequestSchema,
 } from "@llmcheck/spec";
-import {eventStream} from "./event-stream.ts";
-import {handleServerError} from "../middleware/error-handler.ts";
+import { eventStream } from "./event-stream.ts";
+import { handleServerError } from "../middleware/error-handler.ts";
 import { parseJsonObject } from "../middleware/json-body.ts";
 
 export interface DetectorRoutesDeps {
@@ -64,30 +64,64 @@ export function createDetectorRoutes(deps: DetectorRoutesDeps): Hono {
   });
 
   routes.post("/batch", async (c) => {
-    const batch=DetectorBatchSchema.parse(await parseJsonObject(c));
-    const limit=Math.min(batch.concurrency,engine.getRuntimeInfo().maxConcurrentRuns);
+    const batch = DetectorBatchSchema.parse(await parseJsonObject(c));
     const models = new Map<string, string>();
-    for(const item of batch.models) {
-      if(typeof item==="string") models.set(item,"");
-      else models.set(item.modelId,item.family);
+    for (const item of batch.models) {
+      if (typeof item === "string") models.set(item, "");
+      else if (!models.has(item.modelId)) models.set(item.modelId, item.family);
     }
-    return eventStream(c, async(stream,signal)=>{
-      const options={allowEnvRefs:allowRemoteEnvRefs,signal};
-      await forEachConcurrent([...models.keys()],limit,async model=>{
-        await stream.writeSSE({event:"running",data:JSON.stringify({model})});
-        if(signal.aborted) return;
-        try{
-          const value=batch.kind==="check"
-            ? {analysis:await engine.runDetectorCheck(DetectorCheckInputSchema.parse({...batch.settings,claimedModel:model}),options)}
-            : await engine.enrollDetectorModel(DetectorEnrollInputSchema.parse({...batch.settings,modelId:model,family:models.get(model)}),options);
-          if(!signal.aborted) await stream.writeSSE({event:"result",data:JSON.stringify({model,value})});
-        }catch(err){
-          if(signal.aborted)return;
-          const failure=handleServerError(err,c,{knownSecrets:batch.settings.apiKey?[batch.settings.apiKey]:[]});
-          const {error}=await failure.json();
-          await stream.writeSSE({event:"failed",data:JSON.stringify({model,status:failure.status,error})});
-        }
-      },signal);
+    return eventStream(c, async (stream, signal) => {
+      const options = { allowEnvRefs: allowRemoteEnvRefs, signal };
+      await forEachConcurrent(
+        [...models.keys()],
+        batch.concurrency,
+        async (model) => {
+          try {
+            const value = await engine.whenAvailable(signal, async () => {
+              void stream.writeSSE({
+                event: "running",
+                data: JSON.stringify({ model }),
+              });
+              return batch.kind === "check"
+                ? {
+                    analysis: await engine.runDetectorCheck(
+                      DetectorCheckInputSchema.parse({
+                        ...batch.settings,
+                        claimedModel: model,
+                      }),
+                      options,
+                    ),
+                  }
+                : await engine.enrollDetectorModel(
+                    DetectorEnrollInputSchema.parse({
+                      ...batch.settings,
+                      modelId: model,
+                      family: models.get(model),
+                    }),
+                    options,
+                  );
+            });
+            if (!signal.aborted)
+              await stream.writeSSE({
+                event: "result",
+                data: JSON.stringify({ model, value }),
+              });
+          } catch (err) {
+            if (signal.aborted) return;
+            const failure = handleServerError(err, c, {
+              knownSecrets: batch.settings.apiKey
+                ? [batch.settings.apiKey]
+                : [],
+            });
+            const { error } = await failure.json();
+            await stream.writeSSE({
+              event: "failed",
+              data: JSON.stringify({ model, status: failure.status, error }),
+            });
+          }
+        },
+        signal,
+      );
     });
   });
 

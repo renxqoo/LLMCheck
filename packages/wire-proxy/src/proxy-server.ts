@@ -52,6 +52,34 @@ interface ActiveRoute extends ProxyRouteConfig {
   readonly routeId: string;
 }
 
+// Going over loopback for in-process probes consumes a second HTTP client
+// slot. A full pool can then leave every proxy request waiting for itself.
+// Use the exact same wire handler as external drivers and SDKs.
+const localProxies = new Map<string, (req: Request) => Promise<Response>>();
+
+function localTransport(server: Bun.Server<WsBridgeData>) {
+  // A cold burst can fill the upstream TCP listen queue. Give it a turn
+  // to accept connections without waiting for any probe to finish.
+  let starts = 0;
+  let ready = Promise.resolve();
+  return async (req: Request) => {
+    if (starts && starts % 32 === 0) ready = ready.then(() => Bun.sleep(1));
+    starts++;
+    await ready;
+    req.signal.throwIfAborted();
+    return server.fetch(req);
+  };
+}
+
+export async function fetchProbe(
+  url: string,
+  init: RequestInit,
+): Promise<Response> {
+  const proxy = localProxies.get(new URL(url).origin);
+  if (!proxy) return fetch(url, init);
+  return proxy(new Request(url, init));
+}
+
 export class WireAuditProxy {
   private server: ReturnType<typeof Bun.serve<WsBridgeData>> | null = null;
   private readonly routes = new Map<string, ActiveRoute>();
@@ -77,6 +105,7 @@ export class WireAuditProxy {
       },
     });
 
+    localProxies.set(this.getOrigin(), localTransport(this.server));
     const port = this.server.port ?? 0;
     return { port, origin: `http://127.0.0.1:${port}` };
   }
@@ -130,6 +159,7 @@ export class WireAuditProxy {
       this.unregisterRoute(id);
     }
     if (this.server) {
+      localProxies.delete(this.getOrigin());
       this.server.stop(true);
       this.server = null;
     }

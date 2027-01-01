@@ -12,7 +12,15 @@ import { createLLMCheckRuntime, RelayAuditEngine } from "../src/index.ts";
 const input = { name: "check", targetName: "relay", model: "m" };
 
 test("monitor concurrency rejects invalid limits rather than silently discarding them", () => {
-  for (const concurrency of [0, -1, 0.5, 1.9, 21, "4", null]) {
+  for (const concurrency of [
+    0,
+    -1,
+    0.5,
+    1.9,
+    Number.MAX_SAFE_INTEGER + 1,
+    "4",
+    null,
+  ]) {
     expect(
       MonitorCreateInputSchema.safeParse({ ...input, concurrency }).success,
     ).toBe(false);
@@ -63,15 +71,30 @@ test("stored monitor overrides survive restart, while automatic ticks inherit th
         model: input.model,
         target: input.targetName,
         testSet: set.name,
-        concurrency: 9,
+        concurrency: 127,
       },
     });
     expect(added.ok).toBe(true);
     expect(
       engine.listMonitors().find((m) => m.name === "through-tool")?.concurrency,
-    ).toBe(9);
-    const fixed = Array.from({ length: 20 }, (_, i) =>
-      create("fixed-" + (i + 1), i + 1, i % 2 ? set.name : undefined),
+    ).toBe(127);
+    const settings = [
+      1,
+      2,
+      3,
+      8,
+      19,
+      20,
+      21,
+      50,
+      51,
+      100,
+      257,
+      65536,
+      Number.MAX_SAFE_INTEGER,
+    ];
+    const fixed = settings.map((value, i) =>
+      create("fixed-" + value, value, i % 2 ? set.name : undefined),
     );
     await engine.dispose();
     engine = new RelayAuditEngine({ storeOptions });
@@ -82,14 +105,14 @@ test("stored monitor overrides survive restart, while automatic ticks inherit th
     };
     expect(await runLimit(builtin.id)).toBe(3);
     expect(await runLimit(inherited.id)).toBe(6);
-    engine.updateTestSet(set.id, { definition: definition(11) });
-    expect(await runLimit(inherited.id)).toBe(11);
+    engine.updateTestSet(set.id, { definition: definition(101) });
+    expect(await runLimit(inherited.id)).toBe(101);
     const limits = new Map(
       engine.listMonitors().map((m) => [m.id, m.concurrency]),
     );
     for (const [i, monitor] of fixed.entries()) {
-      expect(limits.get(monitor.id)).toBe(i + 1);
-      expect(await runLimit(monitor.id)).toBe(i + 1);
+      expect(limits.get(monitor.id)).toBe(settings[i]!);
+      expect(await runLimit(monitor.id)).toBe(settings[i]!);
     }
   } finally {
     await engine.dispose();

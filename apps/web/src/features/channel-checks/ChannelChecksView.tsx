@@ -5,13 +5,14 @@ import React, {
   useRef,
   useState,
 } from "react";
-import type {
-  ChannelCheckInput,
-  ChannelConnection,
-  CursorDriver,
-  ProtocolId,
-  TargetSummary,
-  TestSetSummary,
+import {
+  forEachConcurrent,
+  type ChannelCheckInput,
+  type ChannelConnection,
+  type CursorDriver,
+  type ProtocolId,
+  type TargetSummary,
+  type TestSetSummary,
 } from "@llmcheck/spec";
 import { api, type DriverStatusItem } from "../../api/index.ts";
 import {
@@ -35,6 +36,29 @@ import {
   parseManualModels,
   validateChannelCheck,
 } from "./validation.ts";
+
+export async function discoverChannelModels(
+  connections: readonly ChannelConnection[],
+  protocol: ProtocolId,
+  concurrency: number,
+  signal: AbortSignal,
+) {
+  const lists: PromiseSettledResult<{ models: string[] }>[] = [];
+  await forEachConcurrent(
+    [...connections.entries()],
+    concurrency,
+    async ([index, connection]) => {
+      try {
+        const value = await api.discover(connection, protocol, signal);
+        lists[index] = { status: "fulfilled", value };
+      } catch (reason) {
+        lists[index] = { status: "rejected", reason };
+      }
+    },
+    signal,
+  );
+  return lists;
+}
 
 export interface ChannelChecksViewProps {
   targets: TargetSummary[];
@@ -103,7 +127,11 @@ export function ChannelChecksView({
 
   const { report, recent, setReport, setRecent, active } =
     useChannelCheckPolling(setError);
-  const { concurrency, field } = useConcurrency({
+  const {
+    concurrency,
+    field,
+    valid: concurrencyValid,
+  } = useConcurrency({
     scope: "operations",
     disabled: busy || active,
   });
@@ -214,6 +242,9 @@ export function ChannelChecksView({
     () => buildChannelConnections(saved, temporary, url, apiKey),
     [saved, temporary, url, apiKey],
   );
+  // A preference change alone should not trigger another automatic discovery.
+  const discoveryLimit = useRef(concurrency);
+  discoveryLimit.current = concurrency;
   const runDiscovery = useCallback(
     async (
       connections: readonly ChannelConnection[],
@@ -228,8 +259,11 @@ export function ChannelChecksView({
         setError("");
       }
       try {
-        const lists = await Promise.allSettled(
-          connections.map((c) => api.discover(c, protocol, ac.signal)),
+        const lists = await discoverChannelModels(
+          connections,
+          protocol,
+          discoveryLimit.current,
+          ac.signal,
         );
         if (ac.signal.aborted) return;
         if (
@@ -277,7 +311,7 @@ export function ChannelChecksView({
   }, []);
 
   useEffect(() => {
-    if (!validation.ready || temporary || active) return;
+    if (!validation.ready || temporary || active || !concurrencyValid) return;
     const timer = window.setTimeout(() => {
       if (!discoverAbortRef.current)
         void runDiscovery(discoveryConnections, catalogProtocol, true);
@@ -285,6 +319,7 @@ export function ChannelChecksView({
     return () => window.clearTimeout(timer);
   }, [
     validation.ready,
+    concurrencyValid,
     active,
     temporary,
     discoveryConnections,
@@ -417,7 +452,7 @@ export function ChannelChecksView({
             models={validation.selectedModels}
             manual={manual}
             connectionCount={validation.connections.length}
-            ready={validation.ready}
+            ready={validation.ready && concurrencyValid}
             discovering={discovering}
             onToggleSaved={(target) => {
               userTouchedChannelsRef.current = true;
@@ -474,7 +509,7 @@ export function ChannelChecksView({
             maxUsd={maxUsd}
             includePromptCache={includePromptCache}
             totalRuns={validation.totalRuns}
-            valid={validation.valid}
+            valid={validation.valid && concurrencyValid}
             issues={validation.issues}
             estimate={activeEstimate}
             onSelectTestSet={(next) => {

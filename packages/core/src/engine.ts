@@ -15,8 +15,8 @@ import {
   setDefaultTokenizersDir,
 } from "@llmcheck/protocols";
 import {
+  ConcurrencySchema,
   LLMCheckError,
-  MAX_CONCURRENCY,
   type BaselineRecord,
   type BlindTestAnalysis,
   type BlindTestPacket,
@@ -97,7 +97,7 @@ export interface EngineRuntimeInfo {
   readonly sandboxesDir: string;
   readonly targetCount: number;
   readonly testSetCount: number;
-  readonly maxConcurrentRuns: number;
+  readonly maxConcurrentRuns?: number;
   readonly fingerprintProfileCount: number;
   readonly customSandboxEnabled: boolean;
 }
@@ -155,9 +155,9 @@ export class RelayAuditEngine {
   private disposePromise: Promise<void> | null = null;
 
   constructor(options: RelayAuditEngineOptions = {}) {
-    const maxConcurrentRuns = options.maxConcurrentRuns ?? MAX_CONCURRENCY;
-    if(!Number.isSafeInteger(maxConcurrentRuns) || maxConcurrentRuns < 1)
-      throw new RangeError("maxConcurrentRuns must be a positive integer");
+    const maxConcurrentRuns = ConcurrencySchema.optional().parse(
+      options.maxConcurrentRuns,
+    );
     this.store = options.store ?? new SqliteStore(options.storeOptions);
     setDefaultTokenizersDir(join(this.store.dataDir, "tokenizers"));
     const uid =
@@ -250,6 +250,14 @@ export class RelayAuditEngine {
         // isolate listener failure
       }
     }
+  }
+
+  /** Batch operations wait for shared capacity. Standalone launches fail fast. */
+  whenAvailable<T>(
+    signal: AbortSignal,
+    launch: () => T | Promise<T>,
+  ): Promise<T> {
+    return this.proxySession.whenAvailable(signal, launch);
   }
 
   getRuntimeInfo(): EngineRuntimeInfo {
@@ -493,9 +501,12 @@ export class RelayAuditEngine {
 
   startRun(
     rawInput: RunRequest,
-    opts?: { allowEnvRefs?: boolean },
+    opts?: { allowEnvRefs?: boolean; waitForSlot?: AbortSignal },
   ): Promise<RunHandle> {
-    return this.runOrchestrator.startRun(rawInput, opts);
+    const launch = () => this.runOrchestrator.startRun(rawInput, opts);
+    return opts?.waitForSlot
+      ? this.whenAvailable(opts.waitForSlot, launch)
+      : launch();
   }
 
   getActiveRun(runId: string): RunHandle | undefined {

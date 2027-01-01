@@ -630,7 +630,7 @@ export const HealthResponseSchema = z.object({
   bunVersion: z.string(),
   authRequired: z.boolean().optional(),
   customSandboxEnabled: z.boolean().optional(),
-  maxConcurrentRuns: z.number().int().positive().optional(),
+  maxConcurrentRuns: ConcurrencySchema.optional(),
   targets: z.number().int().nonnegative(),
   monitors: z.number().int().nonnegative(),
   testSets: z.number().int().nonnegative().optional(),

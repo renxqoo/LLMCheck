@@ -3,12 +3,12 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { RelayAuditEngine } from "@llmcheck/core";
-import { MAX_CONCURRENCY, SseDecoder } from "@llmcheck/spec";
+import { SseDecoder } from "@llmcheck/spec";
 import { createFingerprintRoutes } from "../src/routes/fingerprints.ts";
 
 test("calibration events cover each subscribed job once, even across missing IDs and mixed outcomes", async () => {
   const dir = mkdtempSync(join(tmpdir(), "cal-sse-"));
-  const jobs = Array.from({ length: MAX_CONCURRENCY }, (_, i) => ({
+  const jobs = Array.from({ length: 32 }, (_, i) => ({
     id: "cal_" + i,
     modelId: "model-" + i,
     createdAt: new Date(i).toISOString(),
@@ -23,7 +23,7 @@ test("calibration events cover each subscribed job once, even across missing IDs
       engine,
       allowRemoteEnvRefs: false,
     });
-    for (const n of [1, 2, 8, MAX_CONCURRENCY]) {
+    for (const n of [1, 2, 8, 21, jobs.length]) {
       const selected = jobs.slice(0, n);
       const ids = ["absent", ...selected.map((j) => j.id), "cal_0", "absent"];
       const response = await routes.request(
